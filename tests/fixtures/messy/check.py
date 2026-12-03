@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independently check a generated repoindex messy fixture."""
+"""Independently check a generated repoprobe messy fixture."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any
 import xml.etree.ElementTree as ET
 
 
-MARKER = ".repoindex-fixture"
+MARKER = ".repoprobe-fixture"
 CPP_PROJECT_GUID = "{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}"
 
 
@@ -189,7 +189,7 @@ def check_category(path: str, item: dict[str, Any], data: bytes,
 
 def check_manifest(root: Path, manifest: dict[str, Any],
                    errors: list[str]) -> None:
-    if manifest.get("fixture_version") != 1:
+    if manifest.get("fixture_version") != 2:
         error(errors, "unsupported fixture_version")
     actual = outside_git_files(root)
     expected_total = manifest.get("totals", {}).get("files")
@@ -300,7 +300,7 @@ def condition_matches(condition: str | None, configuration: str) -> bool:
     ) if "==" in condition else True
 
 
-def parse_project(project: Path, repo_root: Path,
+def parse_project(project: Path, repo_root: Path, fixture_root: Path,
                   errors: list[str]) -> dict[str, Any] | None:
     try:
         tree = ET.parse(project)
@@ -353,7 +353,16 @@ def parse_project(project: Path, repo_root: Path,
         target = project.parent / Path(
             element.attrib["Include"].replace("\\", "/")
         )
-        relative = target.resolve().relative_to(repo_root.resolve()).as_posix()
+        try:
+            relative = target.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            try:
+                relative = target.resolve().relative_to(
+                    fixture_root.resolve()
+                ).as_posix()
+            except ValueError:
+                error(errors, f"{project}: item leaves fixture root: {include}")
+                continue
         built = tag == "ClInclude"
         if tag == "ClCompile":
             built = any(
@@ -446,7 +455,7 @@ def check_msbuild(root: Path, manifest: dict[str, Any], errors: list[str]) -> No
         parsed_projects = {}
         for project in repo_root.rglob("*.vcxproj"):
             project_items(project, errors, manifest, repo_root)
-            parsed = parse_project(project, repo_root, errors)
+            parsed = parse_project(project, repo_root, root, errors)
             if parsed is not None:
                 parsed_projects[parsed["path"]] = parsed
         expected_solutions = {
@@ -505,7 +514,7 @@ def check_msbuild(root: Path, manifest: dict[str, Any], errors: list[str]) -> No
             for path in repo_root.rglob(pattern)
             if ".git" not in path.parts and trap5c(path.read_bytes())
         }
-        if repo["path"] in {"src/リポB", "src/外部SDK"} and actual_5c != expected_5c:
+        if repo["path"] in {"src/リポB", "src/外部SDK", "src/共有ソース"} and actual_5c != expected_5c:
             error(errors, f"{repo['path']}: cp932-5c file set differs")
 
         for relative in repo.get("expect", {}).get("long_names", []):
@@ -548,16 +557,30 @@ def check_msbuild(root: Path, manifest: dict[str, Any], errors: list[str]) -> No
                 }
                 if solution_projects != expected_projects:
                     error(errors, f"{solution}: unit project list differs")
-                solution_configs = {
-                    match.replace("x86", "Win32")
-                    for match in re.findall(
+                solution_configs = set(re.findall(
                         r"^\t\t([^=\r\n]+) = \1$", text, re.MULTILINE
-                    )
-                }
+                    ))
                 if solution_configs and solution_configs != set(
                     unit.get("configurations", [])
                 ):
                     error(errors, f"{solution}: unit configurations differ")
+                builds: dict[str, set[str]] = {}
+                for guid_value, config, value in re.findall(
+                    r'\t+\{([^}]+)\}\.([^ .]+(?:\|[^ .]+)?)[.]Build[.]0 = ([^\r\n]+)',
+                    text,
+                ):
+                    project = project_guids.get(guid_value)
+                    if project is not None and project.is_file():
+                        builds.setdefault(config, set()).add(
+                            project.resolve().relative_to(
+                                repo_root.resolve()
+                            ).as_posix()
+                        )
+                if builds != {
+                    config: set(paths)
+                    for config, paths in unit.get("builds", {}).items()
+                }:
+                    error(errors, f"{solution}: Build.0 lists differ")
             for project_guid, _, active in re.findall(
                 r'\t+\{([^}]+)\}\.([^ .]+(?:\|[^ .]+)?)[.]ActiveCfg = ([^\r\n]+)',
                 text,
@@ -620,11 +643,141 @@ def check_msbuild(root: Path, manifest: dict[str, Any], errors: list[str]) -> No
                         if local_tag(element) == "Platform"
                     ]
                     actual_configs = {
-                        f"{build_type}|{platform.replace('x86', 'Win32')}"
+                        f"{build_type}|{platform}"
                         for build_type in build_types for platform in platforms
                     }
                     if actual_configs != set(unit.get("configurations", [])):
                         error(errors, f"{solution}: unit configurations differ")
+
+
+def check_outside_references(root: Path, manifest: dict[str, Any],
+                             errors: list[str]) -> None:
+    repo_b = next(
+        (repo for repo in manifest.get("repos", []) if repo["path"] == "src/リポB"),
+        None,
+    )
+    if repo_b is None:
+        error(errors, "src/リポB: missing manifest entry")
+        return
+    repo_b_root = root / repo_b["path"]
+    outside_items = repo_b.get("expect", {}).get("outside_repo_files", [])
+    expected_shapes = {
+        ("src/共通ライブラリ/include/common/common.h", "include-dir",
+         "registered-repo"),
+        ("src/共通ライブラリ/include/common/common.h", "relative-include",
+         "registered-repo"),
+        ("src/共有ソース/shared_util.cpp", "compile-item",
+         "unregistered-folder"),
+        ("src/共有ソース/共有_設定.cpp", "compile-item",
+         "unregistered-folder"),
+        ("src/共有ソース/shared_util.h", "relative-include",
+         "unregistered-folder"),
+        ("src/外部SDK/include/vendor/vendor_001.h", "env-property",
+         "unregistered-folder"),
+    }
+    actual_shapes = {
+        (item.get("path"), item.get("via"), item.get("owner"))
+        for item in outside_items
+    }
+    if actual_shapes != expected_shapes:
+        error(errors, "src/リポB: outside_repo_files differs")
+    for item in outside_items:
+        relative = item.get("path")
+        if not isinstance(relative, str):
+            continue
+        target = root / relative
+        if not target.is_file():
+            error(errors, f"{relative}: outside_repo_files target missing")
+        try:
+            target.resolve().relative_to(repo_b_root.resolve())
+            error(errors, f"{relative}: outside_repo_files target is inside リポB")
+        except ValueError:
+            pass
+
+    project = repo_b_root / "src/モジュール003/モジュール003.vcxproj"
+    try:
+        project_tree = ET.parse(project)
+    except (ET.ParseError, OSError) as exc:
+        error(errors, f"{project}: cannot inspect external ClCompile items: {exc}")
+        return
+    compile_targets = {
+        (project.parent / include.replace("\\", "/")).resolve()
+        for element in project_tree.iter()
+        if local_tag(element) == "ClCompile"
+        for include in [element.attrib.get("Include")]
+        if include
+    }
+    for relative in repo_b.get("expect", {}).get("outside_translation_units", []):
+        target = (root / relative).resolve()
+        if target not in compile_targets or not target.is_file():
+            error(errors, f"{relative}: external ClCompile item missing")
+
+    include_line = (
+        '#include "../../../共通ライブラリ/include/common/common.h"\n'
+    ).encode("cp932")
+    for number in range(1, 6):
+        source = (
+            repo_b_root / f"src/モジュール{number:03d}/source_000.cpp"
+        )
+        if not source.is_file() or include_line not in source.read_bytes():
+            error(errors, f"{source}: direct outside relative include missing")
+            continue
+        target = (
+            source.parent
+            / "../../../共通ライブラリ/include/common/common.h"
+        ).resolve()
+        if not target.is_file():
+            error(errors, f"{source}: direct outside relative include does not resolve")
+
+    props = repo_b_root / "Directory.Build.props"
+    try:
+        props_text = props.read_text(encoding="utf-8")
+        props_tree = ET.fromstring(props_text)
+    except (OSError, UnicodeError, ET.ParseError) as exc:
+        error(errors, f"{props}: invalid VendorSdkDir props: {exc}")
+        return
+    vendor = next(
+        (
+            element for element in props_tree.iter()
+            if local_tag(element) == "VendorSdkDir"
+        ),
+        None,
+    )
+    if vendor is None or "'$(VendorSdkDir)'==''" not in vendor.attrib.get(
+        "Condition", ""
+    ) or (vendor.text or "") != "$(MSBuildThisFileDirectory)..\\外部SDK\\":
+        error(errors, f"{props}: VendorSdkDir default differs")
+    default_include = (repo_b_root / "../外部SDK/include").resolve()
+    if not default_include.is_dir():
+        error(errors, f"{props}: default VendorSdkDir include is missing")
+    for project_path in repo_b_root.rglob("*.vcxproj"):
+        text = project_path.read_text(encoding="utf-8")
+        if "..\\..\\..\\外部SDK\\include" in text:
+            error(errors, f"{project_path}: hard-coded external SDK path remains")
+    module3_text = project.read_text(encoding="utf-8")
+    if "$(VendorSdkDir)include" not in module3_text:
+        error(errors, f"{project}: environment VendorSdkDir include missing")
+
+    module1_project = repo_b_root / "src/モジュール001/モジュール001.vcxproj"
+    module1_source = module1_project.parent / "source_000.cpp"
+    module1_text = module1_project.read_text(encoding="utf-8")
+    module1_data = module1_source.read_bytes()
+    common_dir = (
+        module1_project.parent / "../../../共通ライブラリ/include"
+    ).resolve()
+    sdk_dir = (repo_b_root / "../外部SDK/include").resolve()
+    if (
+        "..\\..\\..\\共通ライブラリ\\include"
+        not in module1_text
+        or b'#include "common/common.h"' not in module1_data
+        or not (common_dir / "common/common.h").is_file()
+    ):
+        error(errors, f"{module1_project}: include-dir external file is not readable")
+    if (
+        b'#include "vendor/vendor_001.h"' not in module1_data
+        or not (sdk_dir / "vendor/vendor_001.h").is_file()
+    ):
+        error(errors, f"{module1_project}: env-property external file is not readable")
 
 
 def check_workspaces(root: Path, manifest: dict[str, Any],
@@ -682,7 +835,7 @@ def check(root: Path) -> tuple[list[str], dict[str, Any] | None]:
     errors: list[str] = []
     if not root.is_dir() or not (root / MARKER).is_file():
         return [f"not a generated fixture: {root}"], None
-    if (root / MARKER).read_bytes() != b"repoindex messy fixture v1\n":
+    if (root / MARKER).read_bytes() != b"repoprobe messy fixture v2\n":
         error(errors, "fixture marker has unexpected bytes")
     try:
         manifest = json.loads((root / "expected.json").read_text(encoding="utf-8"))
@@ -691,6 +844,7 @@ def check(root: Path) -> tuple[list[str], dict[str, Any] | None]:
     check_manifest(root, manifest, errors)
     check_git(root, manifest, errors)
     check_msbuild(root, manifest, errors)
+    check_outside_references(root, manifest, errors)
     check_workspaces(root, manifest, errors)
     return errors, manifest
 

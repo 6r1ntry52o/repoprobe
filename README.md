@@ -1,4 +1,4 @@
-# repoindex (working name)
+# repoprobe (working name)
 
 One place for people and AI agents to see, build and analyse every configuration of every
 repository in a VS Code workspace, and to know whether clangd can analyse them without gaps.

@@ -1,4 +1,4 @@
-# Messy synthetic workspace
+# Messy synthetic workspace for repoprobe
 
 This fixture stresses repository indexing, Git discovery, mixed encodings, multi-root
 VS Code workspaces, and Visual Studio/MSBuild projects. Everything is synthetic. The
@@ -20,8 +20,9 @@ identity and dates. CRLF is the default; selected traps use LF, mixed line endin
 UTF-16, ISO-2022-JP, or binary bytes.
 
 A non-empty output is refused with exit code 2. To recreate an existing fixture,
-pass `--force`; this is allowed only when `.repoindex-fixture` contains the
-`repoindex messy fixture v1` marker:
+pass `--force`; this is allowed only when either `.repoprobe-fixture` with the
+`repoprobe messy fixture v2` marker or the previous `.repoindex-fixture` marker is
+present:
 
 ```console
 python -I tests/fixtures/messy/gen.py --out C:\temp\messy-s --scale small --force
@@ -61,6 +62,16 @@ other modules do not use that option. Subdirectory solutions own their projects:
 `tools/Tools.sln` and `samples/Demo.sln` use local Tool/Demo projects, while
 `third_party/zlibish/zlibish.sln` contains its local C library. `expected.json`
 lists every solution as a unit with resolved project paths and effective UTF-8 flags.
+Solution `configurations` preserve the names written in `.sln`/`.slnx` files
+(`x86`, not project-platform `Win32`), and `builds` lists each configuration's
+projects having `Build.0`.
+
+The fixture's external-file cases are relative-only: an MSBuild include directory,
+a direct relative `#include`, project compile items, and a `VendorSdkDir` property
+that can be supplied by the environment. No absolute paths or UNC paths are
+generated for these cases; locations are therefore independent of the machine.
+`build_fails_here` means the build fails on the current machine because its tools
+are unavailable; creating a repository database is still possible and measured.
 
 ## Verify
 
@@ -74,7 +85,9 @@ trap structure, counts, Git tracking, JSONC workspaces, and MSBuild items. It re
 solution paths from each solution's directory, derives build/reading mismatches from
 the project options and file bytes, verifies every CP932 `0x5c` trap and long-name
 item, and checks that solution configurations name configurations present in their
-projects. Errors are reported one per line and return exit code 1. The second compares
+projects. It also checks the external-file reference forms independently, including
+external translation units and the CP932 `0x5c` trap in `src/共有ソース`. Errors are
+reported one per line and return exit code 1. The second compares
 every file outside `.git` byte-for-byte; the single absolute wiki workspace path is
 normalized because it necessarily names the output root.
 

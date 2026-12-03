@@ -16,9 +16,10 @@ import sys
 import uuid
 
 
-VERSION = 1
-MARKER = ".repoindex-fixture"
-MARKER_TEXT = b"repoindex messy fixture v1\n"
+VERSION = 2
+MARKER = ".repoprobe-fixture"
+OLD_MARKER = ".repoindex-fixture"
+MARKER_TEXT = b"repoprobe messy fixture v2\n"
 NAMESPACE = uuid.UUID("c0a7b1da-50e4-42e0-a21e-69adcf1d5d90")
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "fixture",
@@ -330,7 +331,8 @@ class Fixture:
 
     def project_xml(self, root: Path, project_name: str, project_type: str,
                     files: list[tuple[str, str]], *, utf8: bool = False,
-                    arm64: bool = False, extra: str = "") -> bytes:
+                    arm64: bool = False, extra: str = "",
+                    include_shared_sources: bool = False) -> bytes:
         compile = []
         include = []
         for path, disposition in files:
@@ -363,6 +365,9 @@ class Fixture:
         )
         nmake = ("<NMakeBuildCommandLine>cmake --build build</NMakeBuildCommandLine>"
                  if project_type == "Makefile" else "")
+        shared_include = (
+            "..\\..\\..\\共有ソース;" if include_shared_sources else ""
+        )
         text = f"""<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
@@ -385,7 +390,7 @@ class Fixture:
   </ItemDefinitionGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(SolutionDir)include;$(SolutionDir)gen;..\\..\\..\\共通ライブラリ\\include;..\\..\\..\\外部SDK\\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SolutionDir)include;$(SolutionDir)gen;..\\..\\..\\共通ライブラリ\\include;$(VendorSdkDir)include;{shared_include}%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       {options}
     </ClCompile>
   </ItemDefinitionGroup>
@@ -401,7 +406,7 @@ class Fixture:
                        configurations: list[str] | None = None,
                        arm64: bool = False) -> None:
         configs = configurations or [
-            "Debug|x64", "Release|x64", "Debug|Win32", "Release|Win32"
+            "Debug|x64", "Release|x64", "Debug|x86", "Release|x86"
         ]
         solution_parent = Path(name).parent
         lines = [
@@ -424,18 +429,16 @@ class Fixture:
             lines.append("EndProject")
         lines += ["Global", "\tGlobalSection(SolutionConfigurationPlatforms) = preSolution"]
         for config in configs:
-            solution_name = config.replace("Win32", "x86")
-            lines.append(f"\t\t{solution_name} = {solution_name}")
+            lines.append(f"\t\t{config} = {config}")
         if arm64:
             lines.append("\t\tDebug|ARM64 = Debug|ARM64")
         lines += ["\tEndGlobalSection",
                   "\tGlobalSection(ProjectConfigurationPlatforms) = postSolution"]
         for path, project_guid in project_guids:
             for config in configs:
-                solution_name = config.replace("Win32", "x86")
-                active = config
-                lines.append(f"\t\t{{{project_guid}}}.{solution_name}.ActiveCfg = {active}")
-                lines.append(f"\t\t{{{project_guid}}}.{solution_name}.Build.0 = {active}")
+                active = config.replace("x86", "Win32")
+                lines.append(f"\t\t{{{project_guid}}}.{config}.ActiveCfg = {active}")
+                lines.append(f"\t\t{{{project_guid}}}.{config}.Build.0 = {active}")
             if arm64:
                 value = "Debug|ARM64" if path == "src/本体/本体.vcxproj" else "Debug|x64"
                 lines.append(f"\t\t{{{project_guid}}}.Debug|ARM64.ActiveCfg = {value}")
@@ -444,6 +447,20 @@ class Fixture:
         lines += ["\tEndGlobalSection", "EndGlobal"]
         self.generic(repo, name, "\n".join(lines) + "\n", category="solution",
                      newline="crlf")
+
+    @staticmethod
+    def solution_builds(
+        projects: list[tuple[str, str]], arm64_project: str | None = None
+    ) -> dict[str, list[str]]:
+        paths = [path for path, _ in projects]
+        result = {
+            f"{build_type}|{platform}": sorted(paths)
+            for build_type in ("Debug", "Release")
+            for platform in ("x64", "x86")
+        }
+        if arm64_project is not None:
+            result["Debug|ARM64"] = [arm64_project]
+        return result
 
     def note_build_reading_mismatch(self, repo: str, relative: str,
                                     category: str, utf8: bool) -> None:
@@ -509,7 +526,10 @@ class Fixture:
         repo = "src/リポB"
         self.gitignore(repo)
         self.generic(repo, "Directory.Build.props",
-                     '<Project><PropertyGroup><RepoRoot>$(MSBuildThisFileDirectory)</RepoRoot></PropertyGroup></Project>\n',
+                     '<Project><PropertyGroup><RepoRoot>$(MSBuildThisFileDirectory)</RepoRoot>'
+                     '<VendorSdkDir Condition="\'$(VendorSdkDir)\'==\'\'">'
+                     '$(MSBuildThisFileDirectory)..\\外部SDK\\</VendorSdkDir>'
+                     '</PropertyGroup></Project>\n',
                      category="msbuild")
         total_sources = self.module_count * sum(self.source_per_module)
         assignments = self.category_assignments(total_sources)
@@ -540,7 +560,13 @@ class Fixture:
                     relative = f"{module_dir}/設定 (旧)_{number:03d}.cpp"
                 if number == 1 and index == 7:
                     relative = f"{module_dir}/" + ("a" * 231) + ".cpp"
+                if number <= 5 and index == 0:
+                    category = "cp932"
                 data = self.source_bytes(category, cursor)
+                if number <= 5 and index == 0:
+                    data += (
+                        '#include "../../../共通ライブラリ/include/common/common.h"\n'
+                    ).encode("cp932")
                 if number == 1 and index == 0:
                     data += (
                         '#include "does_not_exist.h"\n#include "common/common.h"\n'
@@ -570,6 +596,11 @@ class Fixture:
                 category_paths.setdefault(category, []).append(relative)
             if number == 1:
                 items.append(("新規_未登録.cpp", "compile"))
+            if number == 3:
+                items.extend([
+                    ("..\\..\\..\\共有ソース\\shared_util.cpp", "compile"),
+                    ("..\\..\\..\\共有ソース\\共有_設定.cpp", "compile"),
+                ])
             for index in range(self.source_per_module[1]):
                 category = assignments[cursor]
                 cursor += 1
@@ -595,12 +626,35 @@ class Fixture:
                 self.output / repo / module_dir, module, "StaticLibrary", items,
                 utf8=utf8,
                 extra='<ItemGroup><ResourceCompile Include="resources.rc" /></ItemGroup>',
+                include_shared_sources=number == 3,
             )
             self.record(repo, project, "vcxproj", project_data)
             module_projects.append({
                 "path": project, "type": "StaticLibrary",
                 "utf8_flag": utf8,
             })
+        shared_repo = "src/共有ソース"
+        (self.output / shared_repo).mkdir(parents=True)
+        self.generic(
+            shared_repo, "shared_util.h",
+            "#pragma once\nint shared_util();\n",
+            category="utf8-nobom",
+        )
+        self.generic(
+            shared_repo, "shared_util.cpp",
+            '#include "shared_util.h"\nint shared_util() { return 1; }\n',
+            category="utf8-nobom",
+            projects=["src/モジュール003/モジュール003.vcxproj"],
+        )
+        self.record(
+            shared_repo, "共有_設定.cpp", "cp932-5c",
+            self.source_bytes("cp932-5c", 999999),
+            projects=["src/モジュール003/モジュール003.vcxproj"],
+            symbols=["trap5c_999999"],
+        )
+        self.note_build_reading_mismatch(
+            repo, "src/共有ソース/shared_util.cpp", "utf8-nobom", False
+        )
         # Special top-level projects.
         main_file = "src/本体/main.cpp"
         self.generic(repo, main_file, "int main() { return 0; }\n",
@@ -723,6 +777,24 @@ class Fixture:
             "missing_generated": ["gen/Legacy_h.h", "gen/Legacy.tlb"],
             "missing_includes": ["does_not_exist.h"],
             "outside_workspace_includes": ["src/外部SDK/include/vendor/vendor_001.h"],
+            "outside_repo_files": [
+                {"path": "src/共通ライブラリ/include/common/common.h",
+                 "via": "include-dir", "owner": "registered-repo"},
+                {"path": "src/共通ライブラリ/include/common/common.h",
+                 "via": "relative-include", "owner": "registered-repo"},
+                {"path": "src/共有ソース/shared_util.cpp",
+                 "via": "compile-item", "owner": "unregistered-folder"},
+                {"path": "src/共有ソース/共有_設定.cpp",
+                 "via": "compile-item", "owner": "unregistered-folder"},
+                {"path": "src/共有ソース/shared_util.h",
+                 "via": "relative-include", "owner": "unregistered-folder"},
+                {"path": "src/外部SDK/include/vendor/vendor_001.h",
+                 "via": "env-property", "owner": "unregistered-folder"},
+            ],
+            "outside_translation_units": [
+                "src/共有ソース/shared_util.cpp",
+                "src/共有ソース/共有_設定.cpp",
+            ],
             "clang_unreadable": sorted(
                 [
                     "src/CLIブリッジ/bridge.cpp",
@@ -754,8 +826,8 @@ class Fixture:
             "units": [{
                 "path": "B本体.sln", "kind": "sln",
                 "configurations": [
-                    "Debug|ARM64", "Debug|Win32", "Debug|x64",
-                    "Release|Win32", "Release|x64",
+                    "Debug|ARM64", "Debug|x86", "Debug|x64",
+                    "Release|x86", "Release|x64",
                 ],
                 "projects": [
                     {"path": path, "type": kind,
@@ -764,36 +836,47 @@ class Fixture:
                          False)}
                     for path, kind in projects
                 ],
-                "unbuildable_here": ["Debug|ARM64"],
+                "builds": self.solution_builds(
+                    projects, arm64_project="src/本体/本体.vcxproj"
+                ),
+                "build_fails_here": ["Debug|ARM64"],
             }, {
                 "path": "tools/Tools.sln", "kind": "sln",
                 "configurations": [
-                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                    "Debug|x86", "Debug|x64", "Release|x86", "Release|x64"
                 ],
                 "projects": [{"path": path, "type": kind, "utf8_flag": False}
                              for path, kind in tool_projects],
-                "unbuildable_here": [],
+                "builds": self.solution_builds(tool_projects),
+                "build_fails_here": [],
             }, {
                 "path": "samples/Demo.sln", "kind": "sln",
                 "configurations": [
-                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                    "Debug|x86", "Debug|x64", "Release|x86", "Release|x64"
                 ],
                 "projects": [{"path": path, "type": kind, "utf8_flag": False}
                              for path, kind in demo_projects],
-                "unbuildable_here": [],
+                "builds": self.solution_builds(demo_projects),
+                "build_fails_here": [],
             }, {
                 "path": "third_party/zlibish/zlibish.sln", "kind": "sln",
                 "configurations": [
-                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                    "Debug|x86", "Debug|x64", "Release|x86", "Release|x64"
                 ],
                 "projects": [{"path": path, "type": kind, "utf8_flag": False}
                              for path, kind in zlib_projects],
-                "unbuildable_here": [],
+                "builds": self.solution_builds(zlib_projects),
+                "build_fails_here": [],
             }],
             "categories": self.repo_categories(repo),
             "files": [],
             "expect": expect,
             "answer_limits": {},
+        })
+        self.repos.append({
+            "path": shared_repo, "git": False, "registered_in": [],
+            "units": [], "categories": self.repo_categories(shared_repo),
+            "files": [], "expect": {}, "answer_limits": {},
         })
 
     def create_repo_a(self, other: bool = False) -> None:
@@ -854,10 +937,10 @@ class Fixture:
                                          items, utf8=other or project_index != 1))
             projects.append((project_path, "DynamicLibrary"))
         self.write_solution(repo, "XX.sln", projects[:],
-                            ["Debug|x64", "Release|x64", "Debug|Win32", "Release|Win32"])
+                            ["Debug|x64", "Release|x64", "Debug|x86", "Release|x86"])
         if not other:
             self.write_solution(repo, "YY.sln", projects[:],
-                                ["Debug|x64", "Release|x64", "Debug|Win32", "Release|Win32"])
+                                ["Debug|x64", "Release|x64", "Debug|x86", "Release|x86"])
             demo_projects = self.create_small_projects(
                 repo, "samples", "Demo", 2, 10, 5, "utf8-nobom", utf8=True
             )
@@ -867,31 +950,34 @@ class Fixture:
         all_units = [{
             "path": "XX.sln", "kind": "sln",
             "configurations": [
-                "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                "Debug|x86", "Debug|x64", "Release|x86", "Release|x64"
             ],
             "projects": [{"path": p, "type": t,
                           "utf8_flag": other or i != 1}
                          for i, (p, t) in enumerate(projects)],
-            "unbuildable_here": [],
+            "builds": self.solution_builds(projects),
+            "build_fails_here": [],
         }]
         if not other:
             all_units += [{
                 "path": "YY.sln", "kind": "sln",
                 "configurations": [
-                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                    "Debug|x86", "Debug|x64", "Release|x86", "Release|x64"
                 ],
                 "projects": [{"path": p, "type": t,
                               "utf8_flag": other or i != 1}
                              for i, (p, t) in enumerate(projects)],
-                "unbuildable_here": [],
+                "builds": self.solution_builds(projects),
+                "build_fails_here": [],
             }, {
                 "path": "samples/Demo.sln", "kind": "sln",
                 "configurations": [
-                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                    "Debug|x86", "Debug|x64", "Release|x86", "Release|x64"
                 ],
                 "projects": [{"path": p, "type": t, "utf8_flag": True}
                              for p, t in demo_projects],
-                "unbuildable_here": [],
+                "builds": self.solution_builds(demo_projects),
+                "build_fails_here": [],
             }]
         entry = {
             "path": repo, "git": True,
@@ -1007,11 +1093,12 @@ void Example() {
             "registered_in": ["ws/〇〇開発.code-workspace"],
             "units": [{
                 "path": "共通.slnx", "kind": "slnx",
-                "configurations": ["Debug|Win32", "Debug|x64",
-                                   "Release|Win32", "Release|x64"],
+                "configurations": ["Debug|x86", "Debug|x64",
+                                   "Release|x86", "Release|x64"],
                 "projects": [{"path": p, "type": t, "utf8_flag": True}
                              for p, t in projects],
-                "unbuildable_here": [],
+                "builds": {},
+                "build_fails_here": [],
             }],
             "categories": self.repo_categories(repo), "files": [],
             "expect": {}, "answer_limits": {},
@@ -1261,14 +1348,14 @@ def prepare_output(output: Path, force: bool) -> None:
     if output.exists():
         if not output.is_dir():
             raise SystemExit("output exists and is not a directory")
-        marker = output / MARKER
+        has_marker = (output / MARKER).is_file() or (output / OLD_MARKER).is_file()
         if any(output.iterdir()):
-            if not marker.is_file() or not force:
+            if not has_marker or not force:
                 print("output is non-empty; refusing without fixture marker and --force",
                       file=sys.stderr)
                 raise SystemExit(2)
             _remove_tree(output)
-        elif marker.is_file():
+        elif has_marker:
             _remove_tree(output)
     output.mkdir(parents=True, exist_ok=True)
 
