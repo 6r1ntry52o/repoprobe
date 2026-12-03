@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -54,8 +55,7 @@ SPECIAL_COUNTS_FULL = {
     "binary": 40,
     "binary-cpp-ext": 1,
 }
-PROJECT_TYPE_GUID = "{F184B08F-C81C-45F6-A57F-5ABD9991F28F}"
-CPP_PROJECT_GUID = "{BC8A1FFA-BEE3-4634-8014-F334798102B3}"
+CPP_PROJECT_GUID = "{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}"
 
 
 def guid(name: str) -> str:
@@ -151,6 +151,8 @@ class Fixture:
         self.module_count = 6 if scale == "small" else 117
         self.source_per_module = (20, 15) if scale == "small" else (55, 40)
         self.cp932_ordinal = 0
+        self.build_reading_mismatch: dict[str, set[str]] = {}
+        self.utf8_modules = set()
 
     def record(self, repo: str, relative: str, category: str, data: bytes, *,
                projects: list[str] | None = None, symbols: list[str] | None = None,
@@ -216,7 +218,6 @@ class Fixture:
             while not any(value.endswith(ch) for ch in chars):
                 value += self.rng.choice(chars)
             raw = value.encode("cp932")
-            raw = raw[:raw.rfind(raw[-2:])] + raw[-2:]
             body = b"// " + raw + b"\r\n"
             return body + f"int trap5c_{index} = {index};\r\n".encode()
         if category in {"utf8-nobom", "utf8-nobom-no-utf8-flag",
@@ -262,41 +263,74 @@ class Fixture:
         raise AssertionError(category)
 
     def category_assignments(self, count: int) -> list[str]:
-        values: list[str] = []
-        for category in (
-            "cp932-5c", "utf8-nobom-no-utf8-flag", "utf8-nobom", "utf8-bom",
-            "cp932-in-utf8-project", "ambiguous-utf8-cp932", "eucjp-ambiguous",
-            "eucjp-certain", "cp932-hankaku", "mixed", "broken",
-        ):
-            values.extend([category] * self.counts[category])
-        values.extend(["cp932"] * (count - len(values)))
-        # The requested parity constraints are enforced while retaining all categories.
+        per_module = sum(self.source_per_module)
+        utf8_required = [
+            category
+            for category, amount in (
+                ("utf8-nobom", self.counts["utf8-nobom"]),
+                ("cp932-in-utf8-project",
+                 self.counts["cp932-in-utf8-project"]),
+            )
+            for _ in range(amount)
+        ]
+        utf8_module_count = math.ceil(len(utf8_required) / per_module)
+        self.utf8_modules = {
+            2 * (index + 1) for index in range(utf8_module_count)
+        }
+        if max(self.utf8_modules) > self.module_count:
+            raise RuntimeError("not enough even modules for UTF-8 files")
+
+        utf8_bom = ["utf8-bom"] * self.counts["utf8-bom"]
+        utf8_capacity = len(self.utf8_modules) * per_module
+        utf8_used_bom = min(
+            utf8_capacity - len(utf8_required), len(utf8_bom)
+        )
+        utf8_pool = list(utf8_required) + utf8_bom[:utf8_used_bom]
+        while len(utf8_pool) < utf8_capacity:
+            utf8_pool.append("utf8-nobom")
+            self.counts["utf8-nobom"] += 1
+
+        other_counts = {
+            category: amount
+            for category, amount in self.counts.items()
+            if category not in {
+                "utf8-nobom", "utf8-bom", "cp932-in-utf8-project",
+            }
+        }
+        other_counts["utf8-bom"] = max(
+            0, self.counts["utf8-bom"] - utf8_used_bom
+        )
+        values = [
+            category
+            for category in (
+                "cp932-5c", "utf8-nobom-no-utf8-flag", "ambiguous-utf8-cp932",
+                "eucjp-ambiguous", "eucjp-certain", "cp932-hankaku", "mixed",
+                "broken", "utf8-bom",
+            )
+            for _ in range(other_counts.get(category, 0))
+        ]
+        other_capacity = count - utf8_capacity
+        if len(values) > other_capacity:
+            raise RuntimeError("too many non-UTF-8 categories")
+        values.extend(["cp932"] * (other_capacity - len(values)))
+
         result: list[str] = []
-        even_required = [x for x in values if x in {"utf8-nobom", "cp932-in-utf8-project"}]
-        odd_required = [x for x in values if x in {"utf8-nobom-no-utf8-flag",
-                                                    "cp932", "cp932-5c"}]
-        other = [x for x in values if x not in {*even_required, *odd_required}]
+        utf8_cursor = 0
+        other_cursor = 0
         for module in range(1, self.module_count + 1):
-            per = self.source_per_module[0] + self.source_per_module[1]
-            for _ in range(per):
-                if module % 2 == 0 and even_required:
-                    result.append(even_required.pop(0))
-                elif module % 2 and odd_required:
-                    result.append(odd_required.pop(0))
-                elif other:
-                    result.append(other.pop(0))
-                else:
-                    result.append("cp932")
-        result.extend(even_required + odd_required + other)
-        if len(result) > count:
-            result = result[:count]
-        if len(result) != count:
+            if module in self.utf8_modules:
+                result.extend(utf8_pool[utf8_cursor:utf8_cursor + per_module])
+                utf8_cursor += per_module
+            else:
+                result.extend(values[other_cursor:other_cursor + per_module])
+                other_cursor += per_module
+        if utf8_cursor != len(utf8_pool) or other_cursor != len(values):
             raise RuntimeError("category allocation failed")
         return result
 
     def project_xml(self, root: Path, project_name: str, project_type: str,
                     files: list[tuple[str, str]], *, utf8: bool = False,
-                    extra: str = "") -> bytes:
+                    arm64: bool = False, extra: str = "") -> bytes:
         compile = []
         include = []
         for path, disposition in files:
@@ -322,6 +356,11 @@ class Fixture:
         refs = ""
         options = ("<AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>"
                    if utf8 else "")
+        arm64_config = (
+            "    <ProjectConfiguration Include=\"Debug|ARM64\">"
+            "<Configuration>Debug</Configuration><Platform>ARM64</Platform>"
+            "</ProjectConfiguration>\n" if arm64 else ""
+        )
         nmake = ("<NMakeBuildCommandLine>cmake --build build</NMakeBuildCommandLine>"
                  if project_type == "Makefile" else "")
         text = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -331,6 +370,7 @@ class Fixture:
     <ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration>
     <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
     <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+{arm64_config}\
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{{{guid(f"project/{project_name}")}}}</ProjectGuid>
@@ -341,12 +381,12 @@ class Fixture:
   <PropertyGroup><ConfigurationType>{config_type}</ConfigurationType>{clr}{nmake}</PropertyGroup>
   <Import Project="$(VCTargetsPath)\\Microsoft.Cpp.props" />
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
-    <ClCompile><PreprocessorDefinitions>FEATURE_NET;%(PreprocessorDefinitions)</PreprocessorDefinitions>{options}</ClCompile>
+    <ClCompile><PreprocessorDefinitions>FEATURE_NET;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(SolutionDir)include;..\\..\\..\\共通ライブラリ\\include;..\\..\\..\\外部SDK\\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      {options if not utf8 else ""}
+      <AdditionalIncludeDirectories>$(SolutionDir)include;$(SolutionDir)gen;..\\..\\..\\共通ライブラリ\\include;..\\..\\..\\外部SDK\\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      {options}
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>{compile_xml}\n{include_xml}</ItemGroup>
@@ -363,6 +403,7 @@ class Fixture:
         configs = configurations or [
             "Debug|x64", "Release|x64", "Debug|Win32", "Release|Win32"
         ]
+        solution_parent = Path(name).parent
         lines = [
             "Microsoft Visual Studio Solution File, Format Version 12.00",
             "# Visual Studio Version 17",
@@ -372,34 +413,97 @@ class Fixture:
         for path, project_type in projects:
             project_guid = guid(f"project/{Path(path).stem}")
             project_guids.append((path, project_guid))
-            kind = CPP_PROJECT_GUID if project_type != "CLR" else PROJECT_TYPE_GUID
+            kind = CPP_PROJECT_GUID
             display = Path(path).stem
+            solution_path = os.path.relpath(
+                path, start=str(solution_parent)
+            )
             lines.append(
-                f'Project("{kind}") = "{display}", "{path.replace("/", chr(92))}", "{{{project_guid}}}"'
+                f'Project("{kind}") = "{display}", "{solution_path}", "{{{project_guid}}}"'
             )
             lines.append("EndProject")
-        lines += ["Global", "  GlobalSection(SolutionConfigurationPlatforms) = preSolution"]
+        lines += ["Global", "\tGlobalSection(SolutionConfigurationPlatforms) = preSolution"]
         for config in configs:
             solution_name = config.replace("Win32", "x86")
-            lines.append(f"    {solution_name} = {solution_name}")
+            lines.append(f"\t\t{solution_name} = {solution_name}")
         if arm64:
-            lines.append("    Debug|ARM64 = Debug|ARM64")
-        lines += ["  EndGlobalSection",
-                  "  GlobalSection(ProjectConfigurationPlatforms) = postSolution"]
+            lines.append("\t\tDebug|ARM64 = Debug|ARM64")
+        lines += ["\tEndGlobalSection",
+                  "\tGlobalSection(ProjectConfigurationPlatforms) = postSolution"]
         for path, project_guid in project_guids:
             for config in configs:
                 solution_name = config.replace("Win32", "x86")
                 active = config
-                lines.append(f"    {{{project_guid}}}.{solution_name}.ActiveCfg = {active}")
-                lines.append(f"    {{{project_guid}}}.{solution_name}.Build.0 = {active}")
+                lines.append(f"\t\t{{{project_guid}}}.{solution_name}.ActiveCfg = {active}")
+                lines.append(f"\t\t{{{project_guid}}}.{solution_name}.Build.0 = {active}")
             if arm64:
                 value = "Debug|ARM64" if path == "src/本体/本体.vcxproj" else "Debug|x64"
-                lines.append(f"    {{{project_guid}}}.Debug|ARM64.ActiveCfg = {value}")
+                lines.append(f"\t\t{{{project_guid}}}.Debug|ARM64.ActiveCfg = {value}")
                 if path == "src/本体/本体.vcxproj":
-                    lines.append(f"    {{{project_guid}}}.Debug|ARM64.Build.0 = {value}")
-        lines += ["  EndGlobalSection", "EndGlobal"]
+                    lines.append(f"\t\t{{{project_guid}}}.Debug|ARM64.Build.0 = {value}")
+        lines += ["\tEndGlobalSection", "EndGlobal"]
         self.generic(repo, name, "\n".join(lines) + "\n", category="solution",
                      newline="crlf")
+
+    def note_build_reading_mismatch(self, repo: str, relative: str,
+                                    category: str, utf8: bool) -> None:
+        if (
+            utf8 and category not in {"utf8-nobom", "utf8-bom"}
+            or not utf8 and category in {
+                "utf8-nobom-no-utf8-flag", "eucjp-ambiguous",
+                "eucjp-certain", "mixed",
+            }
+        ):
+            self.build_reading_mismatch.setdefault(repo, set()).add(relative)
+
+    def create_small_projects(self, repo: str, base: str, prefix: str,
+                              project_count: int, cpp_count: int,
+                              header_count: int, category: str, *,
+                              utf8: bool = False) -> list[tuple[str, str]]:
+        projects = []
+        for index in range(1, project_count + 1):
+            name = f"{prefix}{index:02d}"
+            folder = f"{base}/{name}"
+            items = []
+            for source_index in range(cpp_count):
+                relative = f"{folder}/source_{source_index:03d}.cpp"
+                if category == "cp932":
+                    data = self.source_bytes("cp932", source_index + index * 100)
+                else:
+                    data = btext(
+                        f"// {sentence(self.rng)}\n"
+                        f"int {prefix.lower()}_{index}_{source_index} = {source_index};\n"
+                    )
+                self.record(
+                    repo, relative, category, data,
+                    projects=[f"{folder}/{name}.vcxproj"],
+                )
+                items.append((Path(relative).name, "compile"))
+                if category == "utf8-nobom":
+                    self.note_build_reading_mismatch(
+                        repo, relative, category, utf8
+                    )
+            for header_index in range(header_count):
+                relative = f"{folder}/header_{header_index:03d}.h"
+                if category == "cp932":
+                    data = self.source_bytes("cp932", header_index + index * 1000)
+                else:
+                    data = b"#pragma once\n// fixed sample header\n"
+                self.record(
+                    repo, relative, category, data,
+                    projects=[f"{folder}/{name}.vcxproj"],
+                )
+                items.append((Path(relative).name, "include"))
+            project = f"{folder}/{name}.vcxproj"
+            self.record(
+                repo, project, "vcxproj",
+                self.project_xml(
+                    self.output / repo / folder, name, "StaticLibrary", items,
+                    utf8=utf8,
+                ),
+            )
+            projects.append((project, "StaticLibrary"))
+        return projects
 
     def create_repo_b(self) -> None:
         repo = "src/リポB"
@@ -423,30 +527,24 @@ class Fixture:
             all_projects.append((project, "StaticLibrary"))
             items: list[tuple[str, str]] = []
             module_dir = f"src/{module}"
+            utf8 = number in self.utf8_modules
             for index in range(self.source_per_module[0]):
                 category = assignments[cursor]
                 cursor += 1
-                if category in {"utf8-nobom-no-utf8-flag", "cp932", "cp932-5c"}:
-                    expected_odd = number % 2
-                    if not expected_odd:
-                        number2 = number - 1 if number > 1 else 2
                 disposition = "compile"
-                special = 0
-                if index < 5 and number == 1 and self.scale == "full":
-                    special = index + 1
                 relative = f"{module_dir}/source_{index:03d}.cpp"
                 cpp_ordinal = (number - 1) * self.source_per_module[0] + index + 1
                 if cpp_ordinal % 100 == 0:
                     relative = f"{module_dir}/通信処理_{index:03d}.cpp"
                 if number in (1, 2, 3) and index == 3:
                     relative = f"{module_dir}/設定 (旧)_{number:03d}.cpp"
-                if number == 1 and index == 1:
+                if number == 1 and index == 7:
                     relative = f"{module_dir}/" + ("a" * 231) + ".cpp"
                 data = self.source_bytes(category, cursor)
                 if number == 1 and index == 0:
                     data += (
                         '#include "does_not_exist.h"\n#include "common/common.h"\n'
-                        '#include "vendor/vendor_001.h"\n#include "gen/../gen/version_gen.h"\n'
+                        '#include "vendor/vendor_001.h"\n#include "version_gen.h"\n'
                         "#ifdef FEATURE_NET\nint feature_net_b() { return 1; }\n#endif\n"
                         "#ifdef FEATURE_LEGACY_UI\nint legacy_b() { return 1; }\n#endif\n"
                         "#if 0\nint disabled_b() { return 1; }\n#endif\n"
@@ -465,6 +563,10 @@ class Fixture:
                 symbols = [f"trap5c_{cursor}"] if category == "cp932-5c" else []
                 self.record(repo, relative, category, data,
                             projects=[project], symbols=symbols)
+                if disposition != "compile-all-excluded":
+                    self.note_build_reading_mismatch(
+                        repo, relative, category, utf8
+                    )
                 category_paths.setdefault(category, []).append(relative)
             if number == 1:
                 items.append(("新規_未登録.cpp", "compile"))
@@ -474,6 +576,9 @@ class Fixture:
                 relative = f"{module_dir}/header_{index:03d}.h"
                 data = self.source_bytes(category, cursor)
                 self.record(repo, relative, category, data, projects=[project])
+                self.note_build_reading_mismatch(
+                    repo, relative, category, utf8
+                )
                 category_paths.setdefault(category, []).append(relative)
                 items.append((relative.removeprefix(f"{module_dir}/"), "include"))
             rc = f"{module_dir}/resources.rc"
@@ -488,13 +593,13 @@ class Fixture:
                 unassigned.append(unused)
             project_data = self.project_xml(
                 self.output / repo / module_dir, module, "StaticLibrary", items,
-                utf8=number % 2 == 0,
+                utf8=utf8,
                 extra='<ItemGroup><ResourceCompile Include="resources.rc" /></ItemGroup>',
             )
             self.record(repo, project, "vcxproj", project_data)
             module_projects.append({
                 "path": project, "type": "StaticLibrary",
-                "utf8_flag": number % 2 == 0,
+                "utf8_flag": utf8,
             })
         # Special top-level projects.
         main_file = "src/本体/main.cpp"
@@ -503,7 +608,7 @@ class Fixture:
         self.record(repo, "src/本体/本体.vcxproj", "vcxproj",
                     self.project_xml(self.output / repo / "src/本体", "本体",
                                      "Application", [("main.cpp", "compile")],
-                                     utf8=False,
+                                     utf8=False, arm64=True,
                                      extra="<ItemGroup>" + "".join(
                                          f'<ProjectReference Include="..\\{project.removeprefix("src/").replace("/", chr(92))}" />'
                                          for project, _ in all_projects
@@ -551,7 +656,7 @@ class Fixture:
             self.generic(repo, f"docs/jis_{index:02d}.txt", sentence(self.rng) + "\n",
                          codec="iso2022_jp", category="iso2022jp")
         self.record(repo, "docs/jis_broken.txt", "iso2022jp-broken",
-                    b"// \x1b$B0{;z\xff\x0a")
+                    b"\x1b$B0{;z\r\nplain line\r\n")
         self.generic(repo, "docs/README.md", "# Synthetic documentation\n",
                      category="special")
         for index in range(self.counts["binary"]):
@@ -568,15 +673,43 @@ class Fixture:
             ("src/IDL/IDL.vcxproj", "StaticLibrary"),
         ]
         self.write_solution(repo, "B本体.sln", projects, arm64=True)
-        self.write_solution(repo, "tools/Tools.sln", [
-            (path, "StaticLibrary") for path, _ in projects[0:3]
-        ])
-        self.write_solution(repo, "samples/Demo.sln", [
-            (path, "StaticLibrary") for path, _ in projects[3:5]
-        ])
-        self.write_solution(repo, "third_party/zlibish/zlibish.sln", [
-            (projects[0][0].replace("src/../", "src/"), "StaticLibrary")
-        ])
+        tool_projects = self.create_small_projects(
+            repo, "tools", "Tool", 3, 5, 3, "cp932"
+        )
+        self.write_solution(repo, "tools/Tools.sln", tool_projects)
+        demo_projects = self.create_small_projects(
+            repo, "samples", "Demo", 2, 10, 5, "cp932"
+        )
+        self.write_solution(repo, "samples/Demo.sln", demo_projects)
+        zlib_folder = "third_party/zlibish"
+        zlib_items = []
+        for index in range(20):
+            relative = f"{zlib_folder}/source_{index:03d}.c"
+            self.generic(
+                repo, relative,
+                f"/* ASCII C source */\nint z_{index} = {index};\n",
+                category="special",
+                projects=[f"{zlib_folder}/zlibish.vcxproj"],
+            )
+            zlib_items.append((Path(relative).name, "compile"))
+        for index in range(10):
+            relative = f"{zlib_folder}/header_{index:03d}.h"
+            self.generic(repo, relative, "#pragma once\n",
+                         category="special",
+                         projects=[f"{zlib_folder}/zlibish.vcxproj"])
+            zlib_items.append((Path(relative).name, "include"))
+        zlib_project = f"{zlib_folder}/zlibish.vcxproj"
+        self.record(
+            repo, zlib_project, "vcxproj",
+            self.project_xml(
+                self.output / repo / zlib_folder, "zlibish",
+                "StaticLibrary", zlib_items,
+            ),
+        )
+        zlib_projects = [(zlib_project, "StaticLibrary")]
+        self.write_solution(
+            repo, f"{zlib_folder}/zlibish.sln", zlib_projects
+        )
         pending = "src/モジュール001/新規_未登録.cpp"
         self.pending_after_commit.setdefault(repo, set()).add(pending)
         expect = {
@@ -584,19 +717,22 @@ class Fixture:
             "excluded_everywhere": sorted(excluded),
             "excluded_release_only": sorted(excluded_release),
             "build_reading_mismatch": sorted(
-                category_paths["utf8-nobom-no-utf8-flag"] +
-                category_paths["cp932-in-utf8-project"]
+                self.build_reading_mismatch.get(repo, set())
             ),
             "unbuildable_projects": ["src/外部ビルド/外部ビルド.vcxproj"],
             "missing_generated": ["gen/Legacy_h.h", "gen/Legacy.tlb"],
             "missing_includes": ["does_not_exist.h"],
             "outside_workspace_includes": ["src/外部SDK/include/vendor/vendor_001.h"],
             "clang_unreadable": sorted(
-                category_paths["broken"] + category_paths["mixed"]
+                [
+                    "src/CLIブリッジ/bridge.cpp",
+                    "src/モジュール002/source_000.cpp",
+                ]
             ),
             "long_names": sorted(
-                relative for relative in category_paths.get("cp932", [])
-                if len(Path(relative).name) == 235
+                note["relative"] for note in self.file_notes.values()
+                if note["repo"] == repo
+                and len(Path(note["relative"]).name) == 235
             ),
             "untracked": [pending],
             "gitignored_but_used": ["gen/version_gen.h"],
@@ -629,6 +765,30 @@ class Fixture:
                     for path, kind in projects
                 ],
                 "unbuildable_here": ["Debug|ARM64"],
+            }, {
+                "path": "tools/Tools.sln", "kind": "sln",
+                "configurations": [
+                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                ],
+                "projects": [{"path": path, "type": kind, "utf8_flag": False}
+                             for path, kind in tool_projects],
+                "unbuildable_here": [],
+            }, {
+                "path": "samples/Demo.sln", "kind": "sln",
+                "configurations": [
+                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                ],
+                "projects": [{"path": path, "type": kind, "utf8_flag": False}
+                             for path, kind in demo_projects],
+                "unbuildable_here": [],
+            }, {
+                "path": "third_party/zlibish/zlibish.sln", "kind": "sln",
+                "configurations": [
+                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                ],
+                "projects": [{"path": path, "type": kind, "utf8_flag": False}
+                             for path, kind in zlib_projects],
+                "unbuildable_here": [],
             }],
             "categories": self.repo_categories(repo),
             "files": [],
@@ -649,7 +809,10 @@ class Fixture:
             name = "Engine" if project_index == 0 else f"App{number:02d}"
             folder = f"src/{name}"
             items: list[tuple[str, str]] = []
-            for source_index in range(40 if not other else 2):
+            source_count = (
+                2 if other else 20 if project_index == 1 else 40
+            )
+            for source_index in range(source_count):
                 relative = f"{folder}/source_{source_index:03d}.cpp"
                 text = (
                     f"// {sentence(self.rng)}\n"
@@ -660,47 +823,89 @@ class Fixture:
                              category=("utf8-nobom-no-utf8-flag"
                                        if not other and project_index == 1 and source_index < 20
                                        else "utf8-nobom"))
+                category = (
+                    "utf8-nobom-no-utf8-flag"
+                    if not other and project_index == 1 and source_index < 20
+                    else "utf8-nobom"
+                )
                 items.append((Path(relative).name, "compile"))
-            for header_index in range(30 if not other else 1):
+                self.note_build_reading_mismatch(
+                    repo, relative, category, other or project_index != 1
+                )
+            header_count = 0 if project_index == 1 and not other else (
+                1 if other else 30
+            )
+            for header_index in range(header_count):
                 relative = f"{folder}/header_{header_index:03d}.h"
                 self.generic(repo, relative,
                              f"#pragma once\n// {sentence(self.rng)}\n",
                              projects=[f"{folder}/{name}.vcxproj"],
                              category="utf8-nobom")
                 items.append((Path(relative).name, "include"))
+                self.note_build_reading_mismatch(
+                    repo, relative, "utf8-nobom", other or project_index != 1
+                )
             if not other and project_index == 0:
                 self.write_engine(repo, folder, items)
             project_path = f"{folder}/{name}.vcxproj"
             self.record(repo, project_path, "vcxproj",
                         self.project_xml(self.output / repo / folder, name,
                                          "DynamicLibrary",
-                                         items, utf8=project_index != 1))
+                                         items, utf8=other or project_index != 1))
             projects.append((project_path, "DynamicLibrary"))
         self.write_solution(repo, "XX.sln", projects[:],
                             ["Debug|x64", "Release|x64", "Debug|Win32", "Release|Win32"])
         if not other:
             self.write_solution(repo, "YY.sln", projects[:],
                                 ["Debug|x64", "Release|x64", "Debug|Win32", "Release|Win32"])
-            self.write_solution(repo, "samples/Demo.sln", projects[:2])
+            demo_projects = self.create_small_projects(
+                repo, "samples", "Demo", 2, 10, 5, "utf8-nobom", utf8=True
+            )
+            self.write_solution(repo, "samples/Demo.sln", demo_projects)
+        else:
+            demo_projects = []
+        all_units = [{
+            "path": "XX.sln", "kind": "sln",
+            "configurations": [
+                "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+            ],
+            "projects": [{"path": p, "type": t,
+                          "utf8_flag": other or i != 1}
+                         for i, (p, t) in enumerate(projects)],
+            "unbuildable_here": [],
+        }]
+        if not other:
+            all_units += [{
+                "path": "YY.sln", "kind": "sln",
+                "configurations": [
+                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                ],
+                "projects": [{"path": p, "type": t,
+                              "utf8_flag": other or i != 1}
+                             for i, (p, t) in enumerate(projects)],
+                "unbuildable_here": [],
+            }, {
+                "path": "samples/Demo.sln", "kind": "sln",
+                "configurations": [
+                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
+                ],
+                "projects": [{"path": p, "type": t, "utf8_flag": True}
+                             for p, t in demo_projects],
+                "unbuildable_here": [],
+            }]
         entry = {
             "path": repo, "git": True,
             "registered_in": (
                 ["ws/〇〇開発.code-workspace"] if not other
                 else ["ws/✕✕開発.code-workspace"]
             ),
-            "units": [{
-                "path": "XX.sln", "kind": "sln",
-                "configurations": [
-                    "Debug|Win32", "Debug|x64", "Release|Win32", "Release|x64"
-                ],
-                "projects": [{"path": p, "type": t,
-                              "utf8_flag": i != 1}
-                             for i, (p, t) in enumerate(projects)],
-                "unbuildable_here": [],
-            }],
+            "units": all_units,
             "categories": self.repo_categories(repo),
             "files": [],
             "expect": {
+                "build_reading_mismatch": sorted(
+                    self.build_reading_mismatch.get(repo, set())
+                ),
                 "hide_candidates": [] if other else ["samples/Demo.sln"],
                 "untracked": [],
             },
@@ -715,6 +920,7 @@ class Engine : public IEngine {{ public: void Init() override; }};
 """
         body = """#include "IEngine.h"
 #include "common/common.h"
+#define INIT_CALL() value->Init()
 void Engine::Init() {}
 void OnTick() {}
 int Engine_Create();
@@ -756,9 +962,15 @@ void Example() {
                 "callers": [f"src/Engine/Engine.cpp:{engine('cb();')[0]}"],
             },
             "never_compiled": [
-                f"src/Engine/Engine.cpp:{engine('  value->Init();')[2]}",
+                f"src/Engine/Engine.cpp:{engine('#ifdef FEATURE_X')[0] + 1}",
                 f"src/Engine/Engine.cpp:{engine('#if 0')[0] + 1}",
             ],
+            "macro": {
+                "symbol": "Engine::Init",
+                "via_macro": [
+                    f"src/Engine/Engine.cpp:{engine('INIT_CALL();')[0]}"
+                ],
+            },
             "outside_cpp": [f"src/Engine/loader.cpp:2"],
             "cross_repo": {"symbol": "Common_Log",
                            "callers": [f"src/Engine/Engine.cpp:{engine('Common_Log')[0]}"]},
@@ -811,7 +1023,15 @@ void Example() {
             f'  <Project Path="{path}" />' for path, _ in projects
         )
         self.generic(repo, name,
-                     f'<?xml version="1.0" encoding="utf-8"?>\n<Solution>\n{items}\n</Solution>\n',
+                     '<?xml version="1.0" encoding="utf-8"?>\n'
+                     '<Solution>\n'
+                     '  <Configurations>\n'
+                     '    <BuildType Name="Debug" />\n'
+                     '    <BuildType Name="Release" />\n'
+                     '    <Platform Name="x64" />\n'
+                     '    <Platform Name="x86" />\n'
+                     '  </Configurations>\n'
+                     f'{items}\n</Solution>\n',
                      category="solution")
 
     def create_sdk(self) -> None:
@@ -893,7 +1113,7 @@ void Example() {
             self.git(repo, ["config", "core.autocrlf", "false"], env)
             self.git(repo, ["config", "core.longpaths", "true"], env)
             self.git(repo, ["add", "-A"], env)
-            ignored = self.git(repo, ["status", "--ignored", "--porcelain"], env)
+            self.git(repo, ["status", "--ignored", "--porcelain"], env)
             self.git(repo, ["commit", "-m", "Synthetic fixture"], env)
             tracked = set(filter(None, self.git(
                 repo, ["ls-files"], env, text=True).splitlines()))
@@ -906,7 +1126,7 @@ void Example() {
         pending = self.pending_after_commit.get("src/リポB", set())
         for relative in pending:
             key = f"src/リポB/{relative}"
-            data = btext(f"// {sentence(self.rng)}\nint newly_added() {{ return 1; }}\n")
+            data = b"// newly added\nint newly_added() { return 1; }\n"
             self.file_notes[key] = {
                 "repo": "src/リポB", "relative": relative,
                 "category": "special", "data": data,

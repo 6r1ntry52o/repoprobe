@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 
 
 MARKER = ".repoindex-fixture"
+CPP_PROJECT_GUID = "{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}"
 
 
 def error(errors: list[str], message: str) -> None:
@@ -285,11 +286,237 @@ def project_items(project: Path, errors: list[str], manifest: dict[str, Any],
                 error(errors, f"{project}: missing project reference {include}")
 
 
+def local_tag(element: ET.Element) -> str:
+    return element.tag.rsplit("}", 1)[-1]
+
+
+def condition_matches(condition: str | None, configuration: str) -> bool:
+    if not condition:
+        return True
+    config, platform = configuration.split("|", 1)
+    return (
+        f"'$(Configuration)'=='{config}'" in condition
+        or f"'$(Platform)'=='{platform}'" in condition
+    ) if "==" in condition else True
+
+
+def parse_project(project: Path, repo_root: Path,
+                  errors: list[str]) -> dict[str, Any] | None:
+    try:
+        tree = ET.parse(project)
+    except (ET.ParseError, OSError) as exc:
+        error(errors, f"{project}: invalid project XML: {exc}")
+        return None
+    configurations = {
+        element.attrib["Include"]
+        for element in tree.iter()
+        if local_tag(element) == "ProjectConfiguration"
+        and "Include" in element.attrib
+    }
+    groups = [
+        element for element in tree.iter()
+        if local_tag(element) == "ItemDefinitionGroup"
+    ]
+    unconditional_utf8 = False
+    for group in groups:
+        if "Condition" in group.attrib:
+            continue
+        for element in group.iter():
+            if (
+                local_tag(element) == "AdditionalOptions"
+                and "/utf-8" in (element.text or "")
+            ):
+                unconditional_utf8 = True
+    effective_utf8 = {}
+    for configuration in configurations:
+        enabled = False
+        for group in groups:
+            if not condition_matches(
+                group.attrib.get("Condition"), configuration
+            ):
+                continue
+            for element in group.iter():
+                if (
+                    local_tag(element) == "AdditionalOptions"
+                    and "/utf-8" in (element.text or "")
+                ):
+                    enabled = True
+        effective_utf8[configuration] = enabled
+    if effective_utf8 and len(set(effective_utf8.values())) != 1:
+        error(errors, f"{project}: /utf-8 differs by configuration")
+
+    items = []
+    for element in tree.iter():
+        tag = local_tag(element)
+        if tag not in {"ClCompile", "ClInclude"} or "Include" not in element.attrib:
+            continue
+        target = project.parent / Path(
+            element.attrib["Include"].replace("\\", "/")
+        )
+        relative = target.resolve().relative_to(repo_root.resolve()).as_posix()
+        built = tag == "ClInclude"
+        if tag == "ClCompile":
+            built = any(
+                not any(
+                    local_tag(child) == "ExcludedFromBuild"
+                    and (child.text or "").strip().lower() == "true"
+                    and condition_matches(
+                        child.attrib.get("Condition"), configuration
+                    )
+                    for child in element
+                )
+                for configuration in configurations
+            )
+        items.append({
+            "path": relative,
+            "target": target,
+            "kind": tag,
+            "built": built,
+        })
+    return {
+        "path": project.resolve().relative_to(repo_root.resolve()).as_posix(),
+        "configurations": configurations,
+        "utf8": unconditional_utf8,
+        "items": items,
+    }
+
+
+def line_mixed_encoding(data: bytes) -> bool:
+    kinds = set()
+    for line in data.splitlines():
+        if not line.startswith(b"//") or line in {b"//", b"// "}:
+            continue
+        if can_decode(line, "utf-8"):
+            text = line.decode("utf-8")
+            if any(ord(char) >= 0x800 for char in text):
+                kinds.add("utf8")
+                continue
+        if can_decode(line, "cp932"):
+            kinds.add("cp932")
+    return kinds == {"utf8", "cp932"}
+
+
+def reading_mismatch(data: bytes, utf8_project: bool) -> bool:
+    facts = decoding_facts(data)
+    has_bom = data.startswith(b"\xef\xbb\xbf")
+    mixed = line_mixed_encoding(data)
+    has_non_ascii = any(byte >= 0x80 for byte in data)
+    ambiguous = False
+    if facts["utf8"] and facts["cp932"]:
+        text = data.decode("utf-8")
+        non_ascii = [char for char in text if ord(char) >= 0x80]
+        ambiguous = bool(non_ascii) and all(ord(char) < 0x800 for char in non_ascii)
+    euc_jp_kana = False
+    if facts["euc_jp"]:
+        euc_jp_kana = any(
+            0x3040 <= ord(char) <= 0x30FF
+            for char in data.decode("euc_jp")
+        )
+    if utf8_project:
+        clean_utf8 = facts["utf8"] and not (not has_bom and ambiguous)
+        return not clean_utf8
+    utf8_without_flag = (
+        facts["utf8"] and not has_bom and has_non_ascii and not ambiguous
+    )
+    euc_jp = (
+        facts["euc_jp"] and not facts["utf8"]
+        and euc_jp_kana
+        and (
+            not facts["cp932"]
+            or not any(0x81 <= byte <= 0x9f for byte in data)
+        )
+    )
+    return utf8_without_flag or euc_jp or mixed
+
+
+def trap5c(data: bytes) -> bool:
+    lines = data.splitlines()
+    return any(
+        len(line) >= 2
+        and line[-1] == 0x5C
+        and (0x81 <= line[-2] <= 0x9F or 0xE0 <= line[-2] <= 0xFC)
+        and index + 1 < len(lines)
+        for index, line in enumerate(lines)
+    )
+
+
 def check_msbuild(root: Path, manifest: dict[str, Any], errors: list[str]) -> None:
     for repo in manifest.get("repos", []):
         repo_root = root / repo["path"]
+        parsed_projects = {}
         for project in repo_root.rglob("*.vcxproj"):
             project_items(project, errors, manifest, repo_root)
+            parsed = parse_project(project, repo_root, errors)
+            if parsed is not None:
+                parsed_projects[parsed["path"]] = parsed
+        expected_solutions = {
+            unit["path"] for unit in repo.get("units", [])
+            if unit.get("kind") == "sln"
+        }
+        actual_solutions = {
+            path.relative_to(repo_root).as_posix()
+            for path in repo_root.rglob("*.sln")
+        }
+        if expected_solutions != actual_solutions:
+            error(errors, f"{repo_root}: solution units differ from files")
+        units = {unit["path"]: unit for unit in repo.get("units", [])}
+        for unit in units.values():
+            for expected_project in unit.get("projects", []):
+                parsed = parsed_projects.get(expected_project["path"])
+                if parsed is None:
+                    error(
+                        errors,
+                        f"{repo['path']}/{unit['path']}: missing expected project "
+                        f"{expected_project['path']}",
+                    )
+                elif parsed["utf8"] != expected_project.get("utf8_flag", False):
+                    error(
+                        errors,
+                        f"{repo['path']}/{expected_project['path']}: utf8_flag differs",
+                    )
+
+        actual_mismatch = set()
+        built_items: dict[str, set[str]] = {}
+        for project_path, parsed in parsed_projects.items():
+            built_items[project_path] = set()
+            for item in parsed["items"]:
+                if item["built"]:
+                    built_items[project_path].add(item["path"])
+                    if item["target"].is_file() and reading_mismatch(
+                        item["target"].read_bytes(), parsed["utf8"]
+                    ):
+                        actual_mismatch.add(item["path"])
+        expected_mismatch = set(repo.get("expect", {}).get(
+            "build_reading_mismatch", []
+        ))
+        if actual_mismatch != expected_mismatch:
+            for path in sorted(actual_mismatch - expected_mismatch):
+                error(errors, f"{repo['path']}/{path}: unexpected build/reading mismatch")
+            for path in sorted(expected_mismatch - actual_mismatch):
+                error(errors, f"{repo['path']}/{path}: missing build/reading mismatch")
+
+        expected_5c = {
+            item["path"] for item in repo.get("files", [])
+            if item.get("category") == "cp932-5c"
+        }
+        actual_5c = {
+            path.relative_to(repo_root).as_posix()
+            for pattern in ("*.cpp", "*.h")
+            for path in repo_root.rglob(pattern)
+            if ".git" not in path.parts and trap5c(path.read_bytes())
+        }
+        if repo["path"] in {"src/リポB", "src/外部SDK"} and actual_5c != expected_5c:
+            error(errors, f"{repo['path']}: cp932-5c file set differs")
+
+        for relative in repo.get("expect", {}).get("long_names", []):
+            path = repo_root / relative
+            if (
+                not path.is_file()
+                or len(path.name) != 235
+                or not any(relative in items for items in built_items.values())
+            ):
+                error(errors, f"{repo['path']}/{relative}: invalid long-name build item")
+
         for solution in list(repo_root.rglob("*.sln")):
             try:
                 text = solution.read_text(encoding="utf-8-sig")
@@ -297,24 +524,107 @@ def check_msbuild(root: Path, manifest: dict[str, Any], errors: list[str]) -> No
                 error(errors, f"{solution}: solution is not UTF-8: {exc}")
                 continue
             refs = re.findall(
-                r'^Project\("[^"]+"\) = "[^"]+", "([^"]+)"',
+                r'^Project\("([^"]+)"\) = "[^"]+", "([^"]+)", "\{([^}]+)\}"',
                 text, re.MULTILINE,
             )
-            for reference in refs:
+            project_guids = {}
+            solution_projects = set()
+            for kind, reference, project_guid in refs:
+                if kind != CPP_PROJECT_GUID:
+                    error(errors, f"{solution}: non-C++ project type GUID")
                 relative = reference.replace("\\", "/")
-                target = repo_root / relative
+                target = (solution.parent / relative).resolve()
+                project_guids[project_guid] = target
                 if not target.is_file():
                     error(errors, f"{solution}: missing project {reference}")
+                else:
+                    solution_projects.add(
+                        target.relative_to(repo_root.resolve()).as_posix()
+                    )
+            unit = units.get(solution.relative_to(repo_root).as_posix())
+            if unit is not None:
+                expected_projects = {
+                    project["path"] for project in unit.get("projects", [])
+                }
+                if solution_projects != expected_projects:
+                    error(errors, f"{solution}: unit project list differs")
+                solution_configs = {
+                    match.replace("x86", "Win32")
+                    for match in re.findall(
+                        r"^\t\t([^=\r\n]+) = \1$", text, re.MULTILINE
+                    )
+                }
+                if solution_configs and solution_configs != set(
+                    unit.get("configurations", [])
+                ):
+                    error(errors, f"{solution}: unit configurations differ")
+            for project_guid, _, active in re.findall(
+                r'\t+\{([^}]+)\}\.([^ .]+(?:\|[^ .]+)?)[.]ActiveCfg = ([^\r\n]+)',
+                text,
+            ):
+                project = project_guids.get(project_guid)
+                if project is None:
+                    error(errors, f"{solution}: unknown project GUID {project_guid}")
+                    continue
+                parsed = parsed_projects.get(
+                    project.relative_to(repo_root.resolve()).as_posix()
+                ) if project.is_file() else None
+                if parsed is not None and active.strip() not in parsed["configurations"]:
+                    error(
+                        errors,
+                        f"{solution}: configuration {active.strip()} missing in {project}",
+                    )
+            if not all(
+                line.startswith("\t") for line in text.splitlines()
+                if "GlobalSection(" in line or "EndGlobalSection" in line
+            ):
+                error(errors, f"{solution}: Global sections are not tab-indented")
         for solution in repo_root.rglob("*.slnx"):
             try:
                 tree = ET.parse(solution)
             except (ET.ParseError, OSError) as exc:
                 error(errors, f"{solution}: invalid slnx: {exc}")
                 continue
+            solution_projects = set()
             for project in tree.iter():
                 relative = project.attrib.get("Path")
-                if relative and not (repo_root / relative).is_file():
-                    error(errors, f"{solution}: missing project {relative}")
+                if relative:
+                    target = solution.parent / relative
+                    if not target.is_file():
+                        error(errors, f"{solution}: missing project {relative}")
+                    else:
+                        solution_projects.add(
+                            target.resolve().relative_to(
+                                repo_root.resolve()
+                            ).as_posix()
+                        )
+            configurations = tree.getroot().find(
+                "{*}Configurations"
+            )
+            unit = units.get(solution.relative_to(repo_root).as_posix())
+            if unit is not None:
+                expected_projects = {
+                    project["path"] for project in unit.get("projects", [])
+                }
+                if solution_projects != expected_projects:
+                    error(errors, f"{solution}: unit project list differs")
+                if configurations is not None:
+                    build_types = [
+                        element.attrib["Name"]
+                        for element in configurations
+                        if local_tag(element) == "BuildType"
+                    ]
+                    platforms = [
+                        element.attrib["Name"]
+                        for element in configurations
+                        if local_tag(element) == "Platform"
+                    ]
+                    actual_configs = {
+                        f"{build_type}|{platform.replace('x86', 'Win32')}"
+                        for build_type in build_types for platform in platforms
+                    }
+                    if actual_configs != set(unit.get("configurations", [])):
+                        error(errors, f"{solution}: unit configurations differ")
 
 
 def check_workspaces(root: Path, manifest: dict[str, Any],

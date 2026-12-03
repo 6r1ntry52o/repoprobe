@@ -32,7 +32,7 @@ python -I tests/fixtures/messy/gen.py --out C:\temp\messy-s --scale small --forc
 | Category | Purpose |
 | --- | --- |
 | `cp932` | Normal Japanese Shift-JIS/CP932 input, including LF and mixed-newline variants. |
-| `cp932-5c` | A CP932 second byte equal to `0x5c` at the end of a comment line. |
+| `cp932-5c` | A CP932 lead byte followed by `0x5c` at the end of a comment line. |
 | `utf8-nobom-no-utf8-flag` | BOM-less UTF-8 in a project read by MSVC without `/utf-8`. |
 | `utf8-nobom` | BOM-less UTF-8 in a project with `/utf-8`. |
 | `utf8-bom` | UTF-8 with BOM. |
@@ -54,6 +54,14 @@ and imported files; disabled preprocessor branches; excluded build items; missin
 external includes; a Makefile project; CLR; IDL; solution configuration traps; long
 paths/names; duplicate repository names; and JSONC comments and trailing commas.
 
+The first even-numbered UTF-8 modules contain every `utf8-nobom` and
+`cp932-in-utf8-project` file required by the profile, plus `utf8-bom` padding.
+`/utf-8` is unconditional in those projects and Debug/Release use the same value;
+other modules do not use that option. Subdirectory solutions own their projects:
+`tools/Tools.sln` and `samples/Demo.sln` use local Tool/Demo projects, while
+`third_party/zlibish/zlibish.sln` contains its local C library. `expected.json`
+lists every solution as a unit with resolved project paths and effective UTF-8 flags.
+
 ## Verify
 
 ```console
@@ -62,10 +70,13 @@ python -I tests/fixtures/messy/check.py C:\temp\messy-s --same-as C:\temp\messy-
 ```
 
 The first form independently checks strict decoding, BOMs, newline forms, encoding
-trap structure, counts, Git tracking, JSONC workspaces, and MSBuild items. Errors are
-reported one per line and return exit code 1. The second compares every file outside
-`.git` byte-for-byte; the single absolute wiki workspace path is normalized because
-it necessarily names the output root.
+trap structure, counts, Git tracking, JSONC workspaces, and MSBuild items. It resolves
+solution paths from each solution's directory, derives build/reading mismatches from
+the project options and file bytes, verifies every CP932 `0x5c` trap and long-name
+item, and checks that solution configurations name configurations present in their
+projects. Errors are reported one per line and return exit code 1. The second compares
+every file outside `.git` byte-for-byte; the single absolute wiki workspace path is
+normalized because it necessarily names the output root.
 
 `expected.json` is UTF-8 JSON containing `fixture_version`, scale/seed, file totals,
 workspace descriptions, and one record per repository. Each repository record
