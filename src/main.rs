@@ -1,0 +1,367 @@
+use anyhow::{Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use repoprobe::model::Policy;
+use repoprobe::status::{build_status, delete_orphan, discover_units, find_orphans};
+use repoprobe::storage::*;
+use repoprobe::workspace::{move_repo_setting, parse_workspace};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Parser)]
+#[command(name = "repoprobe", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Print or configure the repoprobe data root.
+    Root {
+        #[arg(long, value_name = "DIR")]
+        set: Option<PathBuf>,
+    },
+    /// Manage registered VS Code workspaces.
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommand,
+    },
+    /// Set a unit or pattern policy.
+    Set(SetArgs),
+    /// Add or remove a repository-relative skip glob.
+    Skip(SkipArgs),
+    /// Mark all current patterns in a repository as seen.
+    Ack { repo: String },
+    /// Manage registered repositories.
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommand,
+    },
+    /// Show the repository and pattern ledger.
+    Status(StatusArgs),
+    /// List orphaned repository data.
+    Orphans {
+        #[arg(long, value_name = "ID")]
+        delete: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkspaceCommand {
+    /// Register a JSONC .code-workspace and its folders.
+    Add { file: PathBuf },
+    /// List registered workspaces.
+    List,
+    /// Unregister a workspace without deleting repository data.
+    Remove { file: PathBuf },
+}
+
+#[derive(Debug, Subcommand)]
+enum RepoCommand {
+    /// Point an existing repository ID at a moved folder.
+    Move { id: String, path: PathBuf },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PolicyArg {
+    Target,
+    Excluded,
+    Hidden,
+}
+
+impl From<PolicyArg> for Policy {
+    fn from(value: PolicyArg) -> Self {
+        match value {
+            PolicyArg::Target => Self::Target,
+            PolicyArg::Excluded => Self::Excluded,
+            PolicyArg::Hidden => Self::Hidden,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct SetArgs {
+    repo: String,
+    unit: String,
+    pattern: Option<String>,
+    #[arg(long, value_enum)]
+    policy: PolicyArg,
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct SkipArgs {
+    repo: String,
+    glob: String,
+    #[arg(long)]
+    remove: bool,
+}
+
+#[derive(Debug, Args)]
+struct StatusArgs {
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    refresh: bool,
+}
+
+fn main() {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            error.print().ok();
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = run(cli) {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    if let Command::Root { set } = cli.command {
+        let root = match set {
+            Some(path) => {
+                let path = set_root(&path)?;
+                eprintln!(
+                    "root set to {}; existing data was not moved",
+                    path.display()
+                );
+                path
+            }
+            None => root_dir()?,
+        };
+        println!("{}", display_path(&root));
+        return Ok(());
+    }
+
+    let root = root_dir()?;
+    ensure_layout(&root)?;
+    match cli.command {
+        Command::Root { .. } => unreachable!(),
+        Command::Workspace { command } => workspace_command(&root, command),
+        Command::Set(args) => set_command(&root, args),
+        Command::Skip(args) => skip_command(&root, args),
+        Command::Ack { repo } => ack_command(&root, &repo),
+        Command::Repo { command } => match command {
+            RepoCommand::Move { id, path } => move_repo_setting(&root, &id, &path),
+        },
+        Command::Status(args) => status_command(&root, args),
+        Command::Orphans { delete } => orphan_command(&root, delete.as_deref()),
+    }
+}
+
+fn workspace_command(root: &Path, command: WorkspaceCommand) -> Result<()> {
+    match command {
+        WorkspaceCommand::List => {
+            let list = workspace_list(root)?;
+            for workspace in list.workspaces {
+                println!("{}\t{}", workspace.file, workspace.added_at);
+            }
+            Ok(())
+        }
+        WorkspaceCommand::Remove { file } => {
+            let file = absolute(&file)?;
+            let mut list = workspace_list(root)?;
+            let before = list.workspaces.len();
+            list.workspaces
+                .retain(|workspace| !paths_equal(Path::new(&workspace.file), &file));
+            if list.workspaces.len() == before {
+                bail!("workspace is not registered: {}", file.display());
+            }
+            save_workspace_list(root, &list)?;
+            println!("unregistered {}", display_path(&file));
+            Ok(())
+        }
+        WorkspaceCommand::Add { file } => workspace_add(root, &file),
+    }
+}
+
+fn workspace_add(root: &Path, file: &Path) -> Result<()> {
+    let (workspace, paths) = parse_workspace(file)?;
+    let file = absolute(file)?;
+    let mut registered = Vec::new();
+    for path in paths {
+        registered.push(register_repo(root, &path)?);
+    }
+    let mut list = workspace_list(root)?;
+    if let Some(existing) = list
+        .workspaces
+        .iter_mut()
+        .find(|item| paths_equal(Path::new(&item.file), &file))
+    {
+        existing.file = display_path(&file);
+    } else {
+        list.workspaces.push(registered_workspace(&file));
+    }
+    save_workspace_list(root, &list)?;
+
+    println!("Registered {}", display_path(&file));
+    for settings in &registered {
+        let units = match discover_units(root, settings, true) {
+            Ok(units) => units,
+            Err(error) => {
+                println!("    discovery error: {error:#}; repository remains registered");
+                Vec::new()
+            }
+        };
+        let mut updated = settings.clone();
+        for unit in &units {
+            for pattern in &unit.patterns {
+                let key = format!("{}|{}", unit.path, pattern.profile);
+                if !updated.seen.contains(&key) {
+                    updated.seen.push(key);
+                }
+            }
+        }
+        save_repo_settings(root, &updated)?;
+        println!("  {} <- {}", updated.id, updated.path);
+        if units.is_empty() {
+            println!("    (no build units)");
+        }
+        for unit in units {
+            println!("    {}", unit.path);
+            for pattern in unit.patterns {
+                println!(
+                    "      {}  repoprobe set {} {} {} --policy hidden --reason <text>",
+                    pattern.profile, updated.id, unit.path, pattern.profile
+                );
+            }
+            println!(
+                "      unit: repoprobe set {} {} --policy hidden --reason <text>",
+                updated.id, unit.path
+            );
+        }
+    }
+    println!("{} folders registered", workspace.folders.len());
+    Ok(())
+}
+
+fn set_command(root: &Path, args: SetArgs) -> Result<()> {
+    let mut settings = resolve_setting(root, &args.repo)?;
+    set_policy(
+        &mut settings,
+        &args.unit,
+        args.pattern.as_deref(),
+        args.policy.into(),
+        args.reason,
+    )?;
+    save_repo_settings(root, &settings)?;
+    println!("updated {}", settings.id);
+    Ok(())
+}
+
+fn skip_command(root: &Path, args: SkipArgs) -> Result<()> {
+    let mut settings = resolve_setting(root, &args.repo)?;
+    if args.remove {
+        let before = settings.skip_folders.len();
+        settings.skip_folders.retain(|item| item != &args.glob);
+        if settings.skip_folders.len() == before {
+            bail!("skip glob is not configured: {}", args.glob);
+        }
+    } else if !settings.skip_folders.contains(&args.glob) {
+        settings.skip_folders.push(args.glob);
+    }
+    save_repo_settings(root, &settings)?;
+    println!("updated {}", settings.id);
+    Ok(())
+}
+
+fn ack_command(root: &Path, repo: &str) -> Result<()> {
+    let mut settings = resolve_setting(root, repo)?;
+    let units = discover_units(root, &settings, true)?;
+    for unit in units {
+        for pattern in unit.patterns {
+            let key = format!("{}|{}", unit.path, pattern.profile);
+            if !settings.seen.contains(&key) {
+                settings.seen.push(key);
+            }
+        }
+    }
+    save_repo_settings(root, &settings)?;
+    println!("acknowledged {}", settings.id);
+    Ok(())
+}
+
+fn status_command(root: &Path, args: StatusArgs) -> Result<()> {
+    let workspace = args.workspace.as_deref().map(absolute).transpose()?;
+    let status = build_status(root, workspace.as_deref(), args.refresh)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
+    println!("root\t{}", status.root);
+    for workspace in status.workspaces {
+        println!("\nworkspace\t{}\t{}", workspace.name, workspace.file);
+        for note in workspace.notes {
+            println!("  note\t{note}");
+        }
+    }
+    for repo in status.repos {
+        println!("\n{}\t{}\t{}", repo.id, repo.kind, repo.path);
+        if let Some(error) = repo.error {
+            println!("  error\t{error}");
+        }
+        println!(
+            "  files\t{} (cpp {}, text {}, binary {}, ignored {}, skipped {})",
+            repo.files.all,
+            repo.files.cpp,
+            repo.files.other_text,
+            repo.files.binary,
+            repo.files.ignored,
+            repo.files.in_skipped_folders
+        );
+        for unit in repo.units {
+            println!(
+                "  unit\t{} [{}]",
+                unit.path,
+                serde_json::to_string(&unit.policy)?
+            );
+            for pattern in unit.patterns {
+                println!(
+                    "    pattern\t{}\t{}\tnew={}\tactive={}\tdb={}",
+                    pattern.profile,
+                    serde_json::to_string(&pattern.policy)?,
+                    pattern.new,
+                    pattern.active,
+                    pattern.db.is_some()
+                );
+            }
+        }
+        for unit in repo.skipped_units {
+            println!("  skipped\t{}\t{}", unit.path, unit.reason);
+        }
+    }
+    for orphan in status.orphans {
+        println!(
+            "orphan\t{}\t{}\t{} bytes",
+            orphan.id, orphan.reason, orphan.size
+        );
+    }
+    Ok(())
+}
+
+fn orphan_command(root: &Path, delete: Option<&str>) -> Result<()> {
+    if let Some(id) = delete {
+        delete_orphan(root, id)?;
+        println!("deleted repos data for {id}");
+        return Ok(());
+    }
+    let orphans = find_orphans(root)?;
+    for orphan in &orphans {
+        println!(
+            "{}\t{}\t{}\t{}",
+            orphan.id,
+            orphan.path.as_deref().unwrap_or(""),
+            orphan.reason,
+            orphan.size
+        );
+    }
+    if orphans.is_empty() {
+        println!("no orphans");
+    }
+    Ok(())
+}

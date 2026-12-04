@@ -1,0 +1,134 @@
+# repoprobe file formats
+
+All files are UTF-8 without a BOM and are written as pretty JSON followed by a newline.
+Updates use a temporary file in the destination directory followed by atomic replacement.
+Paths are absolute except where a field explicitly says otherwise. On Windows, path fields
+use backslashes. Timestamps are RFC 3339 and retain the local offset.
+
+Every persisted and public format has `format_version: 1`. Readers must reject an
+unsupported version rather than guessing. New optional fields may be added to version 1;
+unknown fields must be ignored. Existing field meanings and JSON types change only in a new
+format version.
+
+## Root and layout
+
+`REPOPROBE_HOME` is the home directory, or `%LOCALAPPDATA%\repoprobe` on Windows. If
+`REPOPROBE_HOME/root.json` exists, it contains:
+
+```json
+{"format_version":1,"root":"D:\\repoprobe"}
+```
+
+The configured root contains:
+
+```text
+settings/
+  settings.json
+  workspaces.json
+  <ID>.json
+run/
+repos/
+  <ID>/
+    repo.json
+    manifest.json
+    cache/
+```
+
+`settings.json` is `{ "format_version": 1, "sdk_roots": [], "toolchain_roots": [] }`.
+The root lists are absolute paths used for outside-file classification.
+
+`workspaces.json` is:
+
+```json
+{
+  "format_version": 1,
+  "workspaces": [
+    {"file":"C:\\src\\app.code-workspace","added_at":"2026-12-04T12:00:00.000+09:00"}
+  ]
+}
+```
+
+`repo.json` contains `format_version`, `id`, and absolute source `path`.
+
+Repository IDs are the first 12 Unicode characters of the source folder name, with
+Windows-invalid filename characters replaced by `_`, followed by `-` and six lowercase
+hexadecimal SHA-256 digits. The hash input is the absolute path with backslashes, no
+trailing separator, no `\\?\` prefix, and lower case on Windows.
+
+`settings/<ID>.json` is:
+
+```json
+{
+  "format_version": 1,
+  "id": "リポA-3f9c2a",
+  "path": "C:\\src\\リポA",
+  "skip_folders": ["third_party/**"],
+  "units": {"samples/Demo.sln":{"policy":"hidden","reason":"rarely used"}},
+  "patterns": {"YY.sln|Release|x64":{"policy":"excluded","reason":"x86 only"}},
+  "seen": ["XX.sln|Debug|x64"]
+}
+```
+
+`policy` is `target`, `excluded`, or `hidden`. A pattern entry overrides its unit entry.
+Skip globs are repository-relative and use forward slashes. `seen` contains
+`<unit>|<profile>` keys; first registration records every discovered key.
+
+## `status --json`
+
+The top-level value is:
+
+```json
+{
+  "format_version": 1,
+  "root": "D:\\repoprobe",
+  "generated_at": "2026-12-04T12:00:00.000+09:00",
+  "parts": {
+    "lazymsbuild": {"path":"C:\\tools\\lazymsbuild.exe","version":"lazymsbuild 1.0"}
+  },
+  "workspaces": [],
+  "repos": [],
+  "orphans": []
+}
+```
+
+A workspace has `file`, basename-derived `name`, `notes`, and `folders`. Each folder has
+`name`, absolute `path`, and `repo` (the repository ID, or `null`). Notes currently report
+`clangd.arguments` values containing `--compile-commands-dir`, which would incorrectly
+give every folder in a multi-root window one database.
+
+A repository appears once, even if referenced by several workspaces:
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `path` | Stored repository identity and absolute source path |
+| `kind` | `repo`, `folder`, or `missing` |
+| `error` | `null`, or a path/discovery problem as data |
+| `files` | `all`, `cpp`, `other_text`, `binary`, `ignored`, and `in_skipped_folders` counts |
+| `analysed_translation_units` | Union of translation units in target-pattern databases |
+| `cpp_sources_not_in_any_target_database` | C/C++ source files outside skip globs absent from that union |
+| `skipped_units` | Unit `{path, reason}` pairs omitted by skip globs |
+| `units` | Non-skipped `.sln` and `.slnx` ledgers |
+
+Each unit has repository-relative `path`, `kind` (`sln` or `slnx`), effective `policy`,
+optional `reason`, `new`, and `patterns`.
+
+Each pattern has:
+
+- `configuration`, `platform`, and combined `profile` (`Configuration|Platform`).
+- Effective `policy`, optional `reason`, `new`, and editor/current `active`.
+- `db`: `null`, or `{at, entries, coverage:[covered,total], stale_projects, path}`.
+- `files`: `null` without a database, otherwise `{translation_units, outside_repo, read}`.
+  `read` is `null` in stage 1a. `outside_repo` contains `registered`, `toolchain`, `sdk`,
+  and `other`, each with `translation_units`, `include_folders`, up to 20 distinct `folders`,
+  and `repo_ids` for registered-folder paths when applicable.
+- `index`: `null`, or `{state:"ready", files, at}` for a neighboring clangd index.
+- `build`, `mirror`, and `gaps`: `null` in stage 1a.
+
+An orphan has `id`, optional `path`, `reason`, and recursive `size` in bytes. Orphans are
+`repos/<ID>` directories with no settings, a missing settings source path, or no containing
+registered workspace. `settings/<ID>.json` is never deleted by orphan cleanup.
+
+`repos/<ID>/manifest.json` is exactly that repository's object from the `repos` array.
+Files under `repos/<ID>/cache/` are private caches and have no cross-version compatibility
+guarantee.
+

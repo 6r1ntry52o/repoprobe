@@ -1,0 +1,248 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RootFile {
+    pub format_version: u32,
+    pub root: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GlobalSettings {
+    pub format_version: u32,
+    pub sdk_roots: Vec<String>,
+    pub toolchain_roots: Vec<String>,
+}
+
+impl Default for GlobalSettings {
+    fn default() -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            sdk_roots: Vec::new(),
+            toolchain_roots: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceList {
+    pub format_version: u32,
+    pub workspaces: Vec<RegisteredWorkspace>,
+}
+
+impl Default for WorkspaceList {
+    fn default() -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            workspaces: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegisteredWorkspace {
+    pub file: String,
+    pub added_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    #[default]
+    Target,
+    Excluded,
+    Hidden,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct PolicySetting {
+    pub policy: Policy,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RepoSettings {
+    pub format_version: u32,
+    pub id: String,
+    pub path: String,
+    #[serde(default)]
+    pub skip_folders: Vec<String>,
+    #[serde(default)]
+    pub units: BTreeMap<String, PolicySetting>,
+    #[serde(default)]
+    pub patterns: BTreeMap<String, PolicySetting>,
+    #[serde(default)]
+    pub seen: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RepoFile {
+    pub format_version: u32,
+    pub id: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct WorkspaceFolder {
+    pub name: String,
+    pub path: String,
+    pub repo: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct WorkspaceStatus {
+    pub file: String,
+    pub name: String,
+    pub notes: Vec<String>,
+    pub folders: Vec<WorkspaceFolder>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct FileCounts {
+    pub all: usize,
+    pub cpp: usize,
+    pub other_text: usize,
+    pub binary: usize,
+    pub ignored: usize,
+    pub in_skipped_folders: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DatabaseSummary {
+    pub at: String,
+    pub entries: usize,
+    pub coverage: [usize; 2],
+    pub stale_projects: usize,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OutsideCount {
+    pub translation_units: usize,
+    pub include_folders: usize,
+    pub folders: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repo_ids: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PatternFiles {
+    pub translation_units: usize,
+    pub outside_repo: BTreeMap<String, OutsideCount>,
+    pub read: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IndexSummary {
+    pub state: String,
+    pub files: usize,
+    pub at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PatternStatus {
+    pub configuration: String,
+    pub platform: String,
+    pub profile: String,
+    pub policy: Policy,
+    pub reason: Option<String>,
+    pub new: bool,
+    pub active: bool,
+    pub db: Option<DatabaseSummary>,
+    pub build: Option<serde_json::Value>,
+    pub files: Option<PatternFiles>,
+    pub index: Option<IndexSummary>,
+    pub mirror: Option<serde_json::Value>,
+    pub gaps: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnitStatus {
+    pub path: String,
+    pub kind: String,
+    pub policy: Policy,
+    pub reason: Option<String>,
+    pub new: bool,
+    pub patterns: Vec<PatternStatus>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SkippedUnit {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RepoStatus {
+    pub id: String,
+    pub path: String,
+    pub kind: String,
+    pub error: Option<String>,
+    pub files: FileCounts,
+    pub analysed_translation_units: usize,
+    pub cpp_sources_not_in_any_target_database: usize,
+    pub skipped_units: Vec<SkippedUnit>,
+    pub units: Vec<UnitStatus>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Parts {
+    pub lazymsbuild: LazymsbuildPart,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LazymsbuildPart {
+    pub path: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Orphan {
+    pub id: String,
+    pub path: Option<String>,
+    pub reason: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Status {
+    pub format_version: u32,
+    pub root: String,
+    pub generated_at: String,
+    pub parts: Parts,
+    pub workspaces: Vec<WorkspaceStatus>,
+    pub repos: Vec<RepoStatus>,
+    pub orphans: Vec<Orphan>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct FileClassCache {
+    pub format_version: u32,
+    #[serde(default)]
+    pub files: BTreeMap<String, CachedFileClass>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CachedFileClass {
+    pub size: u64,
+    pub modified_ns: u128,
+    pub class: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct DatabaseCache {
+    pub format_version: u32,
+    #[serde(default)]
+    pub files: BTreeMap<String, CachedDatabase>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CachedDatabase {
+    pub size: u64,
+    pub modified_ns: u128,
+    #[serde(default)]
+    pub context_key: String,
+    pub files: PatternFiles,
+}
