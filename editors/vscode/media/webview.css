@@ -109,8 +109,14 @@ button.danger {
 }
 .workspace-table tr.selected, .workspace-table tbody tr:hover { background: var(--vscode-list-hoverBackground); }
 .workspace-marker { width: 1.5rem; color: var(--vscode-progressBar-background); }
-.number, .numeric, .time { font-family: var(--vscode-editor-font-family, monospace); text-align: right !important; white-space: nowrap; }
-.time { min-width: 8.5rem; }
+.number, .numeric, .time {
+  font-family: var(--vscode-editor-font-family, monospace);
+  white-space: nowrap;
+}
+.number, .numeric { text-align: right !important; }
+.time { min-width: 8.5rem; text-align: left !important; }
+/* Headers keep the UI font; only the values are monospaced. */
+th.number, th.numeric, th.time { font-family: inherit; }
 .path-cell { max-width: 34rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workspace-identity, .orphan-copy { display: flex; min-width: 0; flex-direction: column; gap: var(--space-1); }
 .workspace-heading, .repository-heading { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
@@ -179,7 +185,7 @@ button.danger {
 .repository-table tbody tr { background: var(--vscode-editor-background); }
 .repository-table tbody tr:not(.detail-row):hover { background: var(--vscode-list-hoverBackground); }
 .repository-table tbody tr.selected { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
-.repository-table tbody tr.is-active td:first-child { box-shadow: inset 3px 0 var(--vscode-progressBar-background); }
+.repository-table tbody tr.active-row td:first-child { box-shadow: inset 3px 0 var(--vscode-progressBar-background); }
 .repository-table tbody tr.is-blank { opacity: .72; }
 .repository-table tbody tr.is-blank td:not(.fixed-column) { color: var(--vscode-descriptionForeground); }
 .repository-table .fixed-column {
@@ -203,7 +209,17 @@ button.danger {
 .active-dot { color: var(--vscode-progressBar-background); }
 .detail-row td { padding: var(--space-3); background: var(--vscode-textBlockQuote-background); }
 .repo-heading-row td { padding: 0; background: var(--vscode-sideBar-background); }
-.repo-heading { display: flex; gap: var(--space-3); align-items: baseline; min-width: 58rem; padding: 7px 9px; color: var(--vscode-sideBar-foreground); white-space: nowrap; }
+.repo-heading {
+  position: sticky;
+  left: 0;
+  display: flex;
+  gap: var(--space-3);
+  align-items: baseline;
+  min-width: 58rem;
+  padding: 7px 9px;
+  color: var(--vscode-sideBar-foreground);
+  white-space: nowrap;
+}
 .repo-documents { color: var(--vscode-descriptionForeground); }
 .repo-error, .repo-missing, .mark-bad { color: var(--vscode-errorForeground); }
 .badge { padding: 1px 5px; border: 1px solid var(--vscode-panel-border); border-radius: 2px; color: var(--vscode-descriptionForeground); }

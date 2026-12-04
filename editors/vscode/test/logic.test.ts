@@ -4,6 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   currentRepoRows,
+  japaneseOrphanReason,
   formatSize,
   formatTime,
   managementModel,
@@ -19,8 +20,8 @@ test("workspace rows aggregate policies and mark the current workspace", () => {
   assert.equal(rows.length, 2);
   assert.equal(rows[0]?.current, true);
   assert.equal(rows[0]?.repositoryCount, 4);
-  assert.equal(rows[0]?.targetPatterns, 2);
-  assert.equal(rows[0]?.allPatterns, 3);
+  assert.equal(rows[0]?.targetPatterns, 3);
+  assert.equal(rows[0]?.allPatterns, 4);
   assert.equal(rows[0]?.hiddenCount, 2);
   assert.equal(rows[0]?.moved, true);
   assert.equal(rows[0]?.lastChecked, "12/04 12:34");
@@ -28,7 +29,11 @@ test("workspace rows aggregate policies and mark the current workspace", () => {
 
 test("management model preserves order, blanks repeated left values, and marks cells", () => {
   const model = managementModel(status, "C:\\src\\ws\\一番.code-workspace");
-  assert.equal(model.rows.length, 3);
+  // Hidden.sln is a hidden unit whose Debug|x64 was set back to target: the pattern's own policy
+  // wins (the CLI already applied that), so the row is shown without "show hidden".
+  assert.equal(model.rows.length, 4);
+  assert.equal(model.rows[3]?.unitPath, "Hidden.sln");
+  assert.equal(model.rows[3]?.policy, "target");
   assert.equal(model.rows[0]?.cells[0]?.text, "同名");
   assert.equal(model.rows[1]?.cells[0]?.text, "");
   assert.equal(model.rows[0]?.cells[1]?.text, "XX.sln");
@@ -39,6 +44,7 @@ test("management model preserves order, blanks repeated left values, and marks c
   assert.equal(model.rows[1]?.cells[4]?.mark, "new");
   assert.equal(model.rows[1]?.cells[6]?.mark, "bad");
   assert.equal(model.rows[2]?.cells[4]?.text, "外す");
+  assert.equal(model.headings[1]?.kind, "documents");
   assert.equal(model.headings[2]?.kind, "documents");
   assert.equal(model.headings[3]?.error, "フォルダがありません");
   assert.equal(model.headings[4]?.kind, "error");
@@ -55,8 +61,9 @@ test("management filters hidden patterns and target-only rows", () => {
     targetOnly: true,
     showHidden: true
   });
-  assert.equal(targeted.rows.length, 2);
+  assert.equal(targeted.rows.length, 3);
   assert.ok(targeted.rows.every((row) => row.policy !== "excluded"));
+  assert.ok(targeted.rows.some((row) => row.unitPath === "Hidden.sln" && row.policy === "target"));
 });
 
 test("detail data contains database and every outside folder kind", () => {
@@ -64,13 +71,88 @@ test("detail data contains database and every outside folder kind", () => {
   assert.equal(detail?.entries, 350);
   assert.deepEqual(detail?.coverage, [342, 350]);
   assert.equal(detail?.staleProjects, 1);
-  assert.deepEqual(new Set(detail?.outsideFolders.map((item) => item.kind)), new Set(["registered", "sdk", "other", "toolchain"]));
+  assert.deepEqual(new Set(detail?.outsideFolders.map((item) => item.kind)), new Set(["登録したフォルダ", "SDK", "そのほか", "ツールチェーン"]));
+  assert.equal(detail?.outsideFolders[0]?.folders, 1);
+  assert.equal(detail?.outsideFolders[0]?.translationUnits, 2);
 });
 
 test("formats times and byte sizes", () => {
   assert.equal(formatTime("2026-12-04T01:02:03.000-08:00"), "12/04 01:02");
   assert.equal(formatSize(1536), "1.5 KB");
   assert.equal(formatSize(3328599654), "3.1 GB");
+});
+
+test("uses pattern policies for management counts, filters, and cells", () => {
+  const copy = structuredClone(status);
+  const excludedUnit = copy.repos[0]!.units.find((unit) => unit.path === "YY.slnx")!;
+  excludedUnit.policy = "excluded";
+  const model = managementModel(copy, copy.workspaces[0]!.file, { targetOnly: false, showHidden: true });
+  assert.equal(model.targetCount, 3);
+  assert.equal(model.rows.find((row) => row.unitPath === "Hidden.sln")?.policy, "target");
+  assert.equal(model.rows.find((row) => row.unitPath === "Hidden.sln")?.cells[4]?.text, "✓ 対象");
+});
+
+test("orders patterns by configuration and platform", () => {
+  const copy = structuredClone(status);
+  copy.repos[0]!.units[0]!.patterns = ["Release x86", "Debug x86", "Release x64", "Debug ARM64", "Debug x64"]
+    .map((profile) => {
+      const [configuration, platform] = profile.split(" ");
+      return { ...structuredClone(copy.repos[0]!.units[0]!.patterns[0]!), configuration: configuration!, platform: platform!, profile };
+    });
+  const rows = managementModel(copy, copy.workspaces[0]!.file).rows;
+  assert.deepEqual(rows.slice(0, 5).map((row) => row.patternProfile), [
+    "Debug ARM64", "Debug x64", "Debug x86", "Release x64", "Release x86"
+  ]);
+});
+
+test("does not blank configuration at the first row of a new unit", () => {
+  const copy = structuredClone(status);
+  const firstUnit = copy.repos[0]!.units[0]!;
+  firstUnit.patterns[1]!.configuration = "Release";
+  copy.repos[0]!.units[1]!.patterns[0]!.configuration = "Release";
+  const rows = managementModel(copy, copy.workspaces[0]!.file).rows;
+  assert.equal(rows[2]?.cells[1]?.text, "YY.slnx");
+  assert.equal(rows[2]?.cells[2]?.text, "Release");
+});
+
+test("keeps an active flag when the repository cell is blank", () => {
+  const copy = structuredClone(status);
+  copy.repos[0]!.units[0]!.patterns[0]!.active = false;
+  copy.repos[0]!.units[0]!.patterns[1]!.active = true;
+  const row = managementModel(copy, copy.workspaces[0]!.file).rows[1]!;
+  assert.equal(row.cells[0]?.text, "");
+  assert.equal(row.active, true);
+});
+
+test("recognizes document folders by empty units and skipped state rather than git kind", () => {
+  const docs = managementModel(status, status.workspaces[0]!.file).headings;
+  assert.equal(docs[1]?.kind, "documents");
+  assert.match(docs[2]?.text ?? "", /^文書  ファイル 8（テキスト 8・バイナリ 0）$/);
+  const copy = structuredClone(status);
+  copy.repos[1]!.skipped_units.push({ path: "ignored/sample.sln", reason: "ignored" });
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).headings[1]?.kind, "repo");
+});
+
+test("formats thousands in headings and pattern cells and uses Japanese outside counts", () => {
+  const copy = structuredClone(status);
+  const repo = copy.repos[0]!;
+  repo.files = { ...repo.files, all: 11546, cpp: 11245, other_text: 260, binary: 41 };
+  repo.analysed_translation_units = 6435;
+  repo.cpp_sources_not_in_any_target_database = 60;
+  repo.units[0]!.patterns[0]!.files!.translation_units = 11546;
+  repo.units[0]!.patterns[0]!.db!.coverage = [6436, 6436];
+  const model = managementModel(copy, copy.workspaces[0]!.file);
+  assert.equal(
+    model.headings[0]?.text,
+    "同名  ファイル 11,546（C/C++ 11,245・ほかのテキスト 260・バイナリ 41）・解析する翻訳単位 6,435・DB に無い C/C++ のソース 60・リポの外のフォルダ 登録したフォルダ 1・SDK 1・そのほか 1"
+  );
+  assert.equal(model.rows[0]?.cells[7]?.text, "6,436/6,436");
+  assert.equal(model.rows[0]?.cells[8]?.text, "11,546");
+  assert.match(model.rows[0]?.cells[8]?.title ?? "", /登録したフォルダ（フォルダ 1・翻訳単位 2）/);
+  assert.equal(japaneseOrphanReason("repos ID has no settings file"), "設定が無い");
+  assert.equal(japaneseOrphanReason("settings path does not exist"), "元のフォルダが無い");
+  assert.equal(japaneseOrphanReason("repository is not in any registered workspace"), "どのワークスペースにも無い");
+  assert.equal(japaneseOrphanReason("something else"), "something else");
 });
 
 test("current repository rows show active pattern and moved repository path", () => {

@@ -12,6 +12,7 @@
   const filters = { targetOnly: false, showHidden: false };
   const post = (type, value = {}) => vscode.postMessage({ type, ...value });
   const label = (key) => state?.strings?.[key] ?? key;
+  const number = (value) => Number(value).toLocaleString("en-US");
 
   function node(tag, className, text) {
     const element = document.createElement(tag);
@@ -84,13 +85,18 @@
       row.append(
         name,
         file,
-        node("td", "number", workspace.repositoryCount),
-        node("td", "number", `${workspace.targetPatterns}/${workspace.allPatterns}`),
-        node("td", "number", workspace.hiddenCount),
+        node("td", "number", number(workspace.repositoryCount)),
+        node("td", "number", `${number(workspace.targetPatterns)}/${number(workspace.allPatterns)}`),
+        node("td", "number", number(workspace.hiddenCount)),
         node("td", "number muted", "-"),
         node("td", "time", workspace.lastChecked)
       );
-      row.addEventListener("click", () => {
+      row.addEventListener("click", (event) => {
+        if (event.target.closest("button")) return;
+        focused = index;
+        post("openWorkspace", { file: workspace.file });
+      });
+      row.addEventListener("focus", () => {
         table.querySelectorAll("tbody tr").forEach((item) => item.classList.remove("selected"));
         row.classList.add("selected");
         focused = index;
@@ -111,7 +117,7 @@
     fragment.append(table);
     if (data.orphans?.length > 0) {
       const summary = node("section", "orphan-summary");
-      summary.append(node("strong", "", `${label("orphans")} ${data.orphans.length}（${data.orphanTotal}）`));
+      summary.append(node("strong", "", `${label("orphans")} ${number(data.orphans.length)}（${data.orphanTotal}）`));
       summary.append(button(`[${label("view")}]`, () => {
         showOrphans = !showOrphans;
         renderList();
@@ -162,7 +168,7 @@
     fragment.append(titlebar);
     notices(fragment);
     const toolbar = node("div", "filter-bar");
-    toolbar.append(node("span", "summary", `${label("target")} ${model.targetCount}/${model.patternCount}・${label("hidden")} ${model.hiddenCount}`));
+    toolbar.append(node("span", "summary", `${label("target")} ${number(model.targetCount)}/${number(model.patternCount)}・${label("hidden")} ${number(model.hiddenCount)}`));
     addFilter(toolbar, "targetOnly", label("targetOnly"));
     addFilter(toolbar, "showHidden", label("showHidden"));
     fragment.append(toolbar, renderTable(model));
@@ -187,7 +193,7 @@
     line.append(node("span", "", heading.text));
     if (heading.moved) line.append(node("span", "badge warning", `${label("moved")}: ${heading.path}`));
     if (heading.skippedUnits.length) {
-      const skipped = node("span", "badge", `${label("skippedUnits")} ${heading.skippedUnits.length}`);
+      const skipped = node("span", "badge", `${label("skippedUnits")} ${number(heading.skippedUnits.length)}`);
       skipped.title = heading.skippedUnits.map((unit) => `${unit.path}: ${unit.reason}`).join("\n");
       line.append(skipped);
     }
@@ -198,11 +204,14 @@
     const scroller = node("div", "table-scroll");
     const table = node("table", "repository-table");
     table.tabIndex = 0;
-    const columns = [label("repository"), label("buildUnit"), label("configuration"), label("platform"), label("target"), label("build"), label("database"), label("coverage"), label("analysedFiles"), label("index"), label("matchRate"), label("gaps"), label("copy"), label("clangdDatabase"), label("complete")];
+    const columns = [label("repository"), label("buildUnit"), label("configuration"), label("platform"), label("target"), label("build"), label("database"), label("coverage"), label("analysedFiles"), label("index"), label("matchRate"), label("drift"), label("mirror"), label("clangdDatabase"), label("complete")];
+    const helps = [label("repositoryHelp"), "", "", "", label("targetHelp"), label("buildHelp"), label("databaseHelp"), label("coverageHelp"), label("analysedFilesHelp"), label("indexHelp"), label("matchRateHelp"), label("driftHelp"), label("mirrorHelp"), label("clangdDatabaseHelp"), label("completeHelp")];
     const headerRow = node("tr");
     columns.forEach((value, index) => {
       const th = node("th", index < 4 ? "fixed-column" : "", value);
-      th.title = value;
+      th.title = helps[index] || value;
+      if ([7, 8, 10, 11].includes(index)) th.classList.add("numeric");
+      if ([6, 9].includes(index)) th.classList.add("time");
       if (index === 3) th.append(node("span", "more-columns", "›"));
       if (index < 4) th.style.setProperty("--fixed-index", String(index));
       headerRow.append(th);
@@ -234,10 +243,11 @@
     rowModel.cells.forEach((cell, cellIndex) => {
       const td = node("td", `${cellIndex < 4 ? "fixed-column " : ""}mark-${cell.mark}`);
       if (cellIndex < 4) td.style.setProperty("--fixed-index", String(cellIndex));
-      if (cellIndex === 0 && rowModel.active && cell.text) td.append(node("span", "active-marker", "▶ "));
-      td.append(node("span", "", cell.text));
+      if (cellIndex === 0 && rowModel.active) td.append(node("span", "active-marker", "▶"));
+      if (cell.text) td.append(node("span", "", `${cellIndex === 0 && rowModel.active ? " " : ""}${cell.text}`));
       if (cell.title) td.title = cell.title;
-      if (cellIndex >= 3 && cellIndex <= 9) td.classList.add("numeric");
+      if ([7, 8, 10, 11].includes(cellIndex)) td.classList.add("numeric");
+      if ([6, 9].includes(cellIndex)) td.classList.add("time");
       row.append(td);
     });
     row.addEventListener("click", (event) => selectRow(event, rowModel.key, index, rows));
@@ -295,19 +305,22 @@
     const detail = rowModel.detail;
     cell.append(node("h3", "", `${detail.unit} ${detail.profile}`));
     const grid = node("dl", "detail-grid");
-    [["databasePath", detail.databasePath], ["entries", detail.entries], ["coverage", detail.coverage ? `${detail.coverage[0]}/${detail.coverage[1]}` : null], ["staleProjects", detail.staleProjects]]
+    [["databasePath", detail.databasePath], ["entries", detail.entries === null ? null : number(detail.entries)], ["coverage", detail.coverage ? `${number(detail.coverage[0])}/${number(detail.coverage[1])}` : null], ["staleProjects", detail.staleProjects === null ? null : number(detail.staleProjects)]]
       .forEach(([term, value]) => grid.append(node("dt", "", label(term)), node("dd", "", value ?? "-")));
     cell.append(grid);
     const outside = node("section", "outside-folders");
     outside.append(node("h4", "", label("outsideFolders")));
     detail.outsideFolders.forEach((folder) => {
       const line = node("div", "outside-line");
-      line.append(node("span", "badge", folder.kind), copyButton(folder.path));
+      line.append(
+        node("span", "badge", `${folder.kind} ${number(folder.folders)}・翻訳単位 ${number(folder.translationUnits)}`),
+        copyButton(folder.path)
+      );
       outside.append(line);
     });
     cell.append(outside);
     const index = node("div", "index-summary");
-    index.append(node("strong", "", `${label("indexSummary")}: `), node("span", "", detail.index ? `${detail.index.files} ${label("files")}・${detail.index.at}` : "-"));
+    index.append(node("strong", "", `${label("indexSummary")}: `), node("span", "time", detail.index ? `${number(detail.index.files)} ${label("files")}・${detail.index.at}` : "-"));
     cell.append(index);
     outer.append(cell);
     return outer;

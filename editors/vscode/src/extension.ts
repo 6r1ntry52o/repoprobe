@@ -6,6 +6,7 @@ import {
   Status,
   currentRepoRows,
   formatSize,
+  japaneseOrphanReason,
   managementModel,
   parseStatus,
   workspaceList
@@ -21,6 +22,7 @@ let selectedWorkspace: string | undefined;
 let refreshInFlight: Promise<Status> | undefined;
 let lastFilters: ManagementFilters = { targetOnly: false, showHidden: false };
 let extensionContext: vscode.ExtensionContext;
+let registrationOfferStarted = false;
 
 interface WebviewStrings {
   [key: string]: string;
@@ -66,8 +68,8 @@ function strings(): WebviewStrings {
     analysedFiles: vscode.l10n.t("Files to analyse"),
     index: vscode.l10n.t("Index"),
     matchRate: vscode.l10n.t("Match rate"),
-    gaps: vscode.l10n.t("Gaps"),
-    copy: vscode.l10n.t("Copy"),
+    drift: vscode.l10n.t("Drift"),
+    mirror: vscode.l10n.t("Mirror"),
     clangdDatabase: vscode.l10n.t("clangd database"),
     targetOnly: vscode.l10n.t("Targets only"),
     showHidden: vscode.l10n.t("Show hidden items"),
@@ -75,7 +77,7 @@ function strings(): WebviewStrings {
     loading: vscode.l10n.t("Loading…"),
     moved: vscode.l10n.t("Moved"),
     missing: vscode.l10n.t("Missing"),
-    skippedUnits: vscode.l10n.t("Skipped units"),
+    skippedUnits: vscode.l10n.t("Folders not searched for .sln"),
     details: vscode.l10n.t("Details"),
     databasePath: vscode.l10n.t("Database"),
     entries: vscode.l10n.t("Entries"),
@@ -83,7 +85,19 @@ function strings(): WebviewStrings {
     outsideFolders: vscode.l10n.t("Outside the repository"),
     copyPath: vscode.l10n.t("Copy path"),
     indexSummary: vscode.l10n.t("Index"),
-    files: vscode.l10n.t("Files")
+    files: vscode.l10n.t("Files"),
+    repositoryHelp: vscode.l10n.t("▶ marks the pattern currently read by the user's editor clangd"),
+    targetHelp: vscode.l10n.t("✓ target, excluded (hover for reason), ✱ new (added configuration in a solution; target until decided), or hidden (only when showing hidden items)"),
+    buildHelp: vscode.l10n.t("Result and time of the last build (build comes in a later stage)"),
+    databaseHelp: vscode.l10n.t("Time compile_commands.json was created. ! means an old project; a targeted pattern without it is ✕ missing"),
+    coverageHelp: vscode.l10n.t("Sources compiled by this pattern that have a database entry (not the repository file count)"),
+    analysedFilesHelp: vscode.l10n.t("Files analysed by this pattern. Currently translation units only (included headers are added in a later stage)"),
+    indexHelp: vscode.l10n.t("Time clangd built its index, or - when unavailable"),
+    matchRateHelp: vscode.l10n.t("How much the index matches the current file contents (later stage)"),
+    driftHelp: vscode.l10n.t("Number of stale indexed files and files not yet indexed (later stage)"),
+    mirrorHelp: vscode.l10n.t("mixenc UTF-8 mirror (later stage)"),
+    clangdDatabaseHelp: vscode.l10n.t("Whether clangd reads this repository's files with the current pattern's database (later stage)"),
+    completeHelp: vscode.l10n.t("✓ when no entries are missing (later stage)")
   };
 }
 
@@ -246,7 +260,11 @@ function panelData(): Record<string, unknown> {
   }
   return {
     workspaceRows,
-    orphans: status.orphans.map((orphan) => ({ ...orphan, sizeText: formatSize(orphan.size) })),
+    orphans: status.orphans.map((orphan) => ({
+      ...orphan,
+      reason: japaneseOrphanReason(orphan.reason),
+      sizeText: formatSize(orphan.size)
+    })),
     orphanTotal,
     model
   };
@@ -353,9 +371,18 @@ async function deleteOrphan(id: string, size: number): Promise<void> {
 
 async function suggestRegisterCurrent(): Promise<void> {
   const file = currentWorkspaceFile();
-  if (!file || status === undefined || status.workspaces.some((workspace) =>
-    workspace.file.toLocaleLowerCase() === file.toLocaleLowerCase()
-  )) return;
+  if (!file || !vscode.workspace.isTrusted || registrationOfferStarted) return;
+  registrationOfferStarted = true;
+  let workspaceFiles: string[];
+  try {
+    const output = await runCli(["workspace", "list"]);
+    workspaceFiles = output.split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => line.split("\t", 1)[0] ?? "");
+  } catch {
+    return;
+  }
+  if (workspaceFiles.some((registered) => registered.toLocaleLowerCase() === file.toLocaleLowerCase())) return;
   const registerLabel = vscode.l10n.t("Register");
   const choice = await vscode.window.showInformationMessage(
     vscode.l10n.t("This workspace is not registered with repoprobe. Register it?"),
@@ -393,8 +420,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand(`${ROOT}.registerWorkspace`, registerWorkspace),
     vscode.commands.registerCommand(`${ROOT}.refresh`, refreshAll)
   );
-  await loadAndIgnoreError();
-  await suggestRegisterCurrent();
+  // A view that is already open when the extension starts gets no visibility change.
+  if (workspaceView.visible || currentView.visible) void refreshAll();
+  void suggestRegisterCurrent();
 }
 
 export function deactivate(): void {

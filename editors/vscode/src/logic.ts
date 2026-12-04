@@ -135,6 +135,7 @@ export interface OutsideFolderDetail {
   kind: string;
   path: string;
   translationUnits: number;
+  folders: number;
 }
 
 export interface PatternDetail {
@@ -222,6 +223,29 @@ export function formatSize(bytes: number): string {
   return `${value.toFixed(1)} ${units[unit]}`;
 }
 
+export function formatNumber(value: number): string {
+  return value.toLocaleString("en-US");
+}
+
+export function japaneseOutsideKind(kind: string): string {
+  switch (kind) {
+    case "registered": return "登録したフォルダ";
+    case "toolchain": return "ツールチェーン";
+    case "sdk": return "SDK";
+    case "other": return "そのほか";
+    default: return kind;
+  }
+}
+
+export function japaneseOrphanReason(reason: string): string {
+  switch (reason) {
+    case "repos ID has no settings file": return "設定が無い";
+    case "settings path does not exist": return "元のフォルダが無い";
+    case "repository is not in any registered workspace": return "どのワークスペースにも無い";
+    default: return reason;
+  }
+}
+
 function repoMap(status: Status): Map<string, RepoStatus> {
   return new Map(status.repos.map((repo) => [repo.id, repo]));
 }
@@ -248,14 +272,14 @@ export function workspaceList(status: Status, currentFile?: string): WorkspaceLi
         for (const unit of repo.units) {
           if (unit.policy === "hidden") {
             hiddenCount += 1;
-            continue;
           }
           for (const pattern of unit.patterns) {
-            if (pattern.policy === "hidden") hiddenCount += 1;
-            else {
-              allPatterns += 1;
-              if (pattern.policy === "target") targetPatterns += 1;
+            if (pattern.policy === "hidden") {
+              if (unit.policy !== "hidden") hiddenCount += 1;
+              continue;
             }
+            allPatterns += 1;
+            if (pattern.policy === "target") targetPatterns += 1;
           }
         }
       }
@@ -302,23 +326,25 @@ function basename(path: string): string {
 
 function outsideText(files: PatternFiles | null): string {
   if (!files) return "-";
-  return ["registered", "sdk", "other"]
-    .map((kind) => `${kind}:${files.outside_repo[kind]?.include_folders ?? 0}`)
+  return ["registered", "toolchain", "sdk", "other"]
+    .map((kind) => {
+      const outside = files.outside_repo[kind];
+      return `${japaneseOutsideKind(kind)}（フォルダ ${formatNumber(outside?.include_folders ?? 0)}・翻訳単位 ${formatNumber(outside?.translation_units ?? 0)}）`;
+    })
     .join("・");
 }
 
 function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { unit: UnitStatus; pattern: PatternStatus }): Cell[] {
   const sameUnit = previous?.unit.path === unit.path;
-  const sameConfiguration = previous?.pattern.configuration === pattern.configuration;
-  const effectivePolicy: Policy = unit.policy === "hidden" ? "hidden" : pattern.policy;
-  const policy: Cell = effectivePolicy === "hidden"
-    ? { text: "隠す", mark: "none", title: pattern.reason ?? unit.reason ?? "" }
-    : effectivePolicy === "excluded"
-      ? { text: "外す", mark: "none", title: pattern.reason ?? unit.reason ?? "" }
+  const sameConfiguration = sameUnit && previous?.pattern.configuration === pattern.configuration;
+  const policy: Cell = pattern.policy === "hidden"
+    ? { text: "隠す", mark: "none", title: pattern.reason ?? "" }
+    : pattern.policy === "excluded"
+      ? { text: "外す", mark: "none", title: pattern.reason ?? "" }
       : { text: "✓ 対象", mark: "good" };
   if (pattern.new) policy.text = `✱ ${policy.text.replace(/^✓ /, "")}`;
   if (pattern.new) policy.mark = "new";
-  const db: Cell = effectivePolicy !== "target"
+  const db: Cell = pattern.policy !== "target"
     ? { text: "-", mark: "none" }
     : pattern.db === null
       ? { text: "✕ 無し", mark: "bad" }
@@ -329,10 +355,10 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
         };
   const coverage: Cell = pattern.db === null
     ? { text: "-", mark: "none" }
-    : { text: `${pattern.db.coverage[0]}/${pattern.db.coverage[1]}`, mark: "none", title: "このパターンでコンパイルするソースのうち、DB に項目のあるもの" };
+    : { text: `${formatNumber(pattern.db.coverage[0])}/${formatNumber(pattern.db.coverage[1])}`, mark: "none", title: "このパターンでコンパイルするソースのうち、DB に項目のあるもの" };
   const analysed: Cell = pattern.files === null || pattern.db === null
     ? { text: "-", mark: "none" }
-    : { text: String(pattern.files.translation_units), mark: "none", title: `翻訳単位 ${pattern.files.translation_units}・読まれるヘッダは後の段で数える・${outsideText(pattern.files)}` };
+    : { text: formatNumber(pattern.files.translation_units), mark: "none", title: `翻訳単位 ${formatNumber(pattern.files.translation_units)}・読まれるヘッダは後の段で数える・${outsideText(pattern.files)}` };
   const index: Cell = pattern.index === null
     ? { text: "-", mark: "none" }
     : { text: `✓ ${formatTime(pattern.index.at)}`, mark: "good" };
@@ -373,13 +399,15 @@ function heading(folder: WorkspaceFolder, repo: RepoStatus | undefined): RepoHea
       }
     }
   }
-  const outsideTextPart = ["registered", "sdk", "other"].map((kind) => `${kind === "registered" ? "登録したフォルダ" : kind === "sdk" ? "SDK" : "そのほか"} ${outside.get(kind)?.size ?? 0}`).join("・");
-  const isDocuments = repo.units.length === 0 && repo.kind === "folder";
+  const outsideTextPart = ["registered", "sdk", "other"].map((kind) =>
+    `${japaneseOutsideKind(kind)} ${formatNumber(outside.get(kind)?.size ?? 0)}`
+  ).join("・");
+  const isDocuments = repo.units.length === 0 && repo.skipped_units.length === 0 && repo.error === null;
   const text = repo.error !== null
     ? `${name}: ${repo.error}`
     : isDocuments
-      ? `${name}  ファイル ${repo.files.all}`
-      : `${name}  ファイル ${repo.files.all}（C/C++ ${repo.files.cpp}・ほかのテキスト ${repo.files.other_text}・バイナリ ${repo.files.binary}）・解析する ${repo.analysed_translation_units}・C/C++ のうち DB に無い ${repo.cpp_sources_not_in_any_target_database}・リポの外 ${outsideTextPart}`;
+      ? `${name}  ファイル ${formatNumber(repo.files.all)}（テキスト ${formatNumber(repo.files.cpp + repo.files.other_text)}・バイナリ ${formatNumber(repo.files.binary)}）`
+      : `${name}  ファイル ${formatNumber(repo.files.all)}（C/C++ ${formatNumber(repo.files.cpp)}・ほかのテキスト ${formatNumber(repo.files.other_text)}・バイナリ ${formatNumber(repo.files.binary)}）・解析する翻訳単位 ${formatNumber(repo.analysed_translation_units)}・DB に無い C/C++ のソース ${formatNumber(repo.cpp_sources_not_in_any_target_database)}・リポの外のフォルダ ${outsideTextPart}`;
   return {
     repoId: repo.id,
     name,
@@ -408,12 +436,16 @@ export function managementModel(status: Status, workspaceFile: string, filters: 
     let previous: { unit: UnitStatus; pattern: PatternStatus } | undefined;
     for (const unit of repo.units) {
       if (unit.policy === "hidden") hiddenCount += 1;
-      for (const pattern of unit.patterns) {
+      const patterns = [...unit.patterns].sort((left, right) =>
+        left.configuration.localeCompare(right.configuration, "en", { sensitivity: "base" }) ||
+        left.platform.localeCompare(right.platform, "en", { sensitivity: "base" })
+      );
+      for (const pattern of patterns) {
         if (unit.policy !== "hidden" && pattern.policy === "hidden") hiddenCount += 1;
-        if (unit.policy !== "hidden" && pattern.policy !== "hidden") patternCount += 1;
-        const effectiveTarget = unit.policy === "target" && pattern.policy === "target";
+        if (pattern.policy !== "hidden") patternCount += 1;
+        const effectiveTarget = pattern.policy === "target";
         if (effectiveTarget) targetCount += 1;
-        const hidden = unit.policy === "hidden" || pattern.policy === "hidden";
+        const hidden = pattern.policy === "hidden";
         if ((filters.targetOnly && !effectiveTarget) || (hidden && !filters.showHidden)) continue;
         const cells = patternCells(pattern, unit, previous);
         cells[0] = { text: previous === undefined ? folder.name || basename(folder.path) : "", mark: "none" };
@@ -423,7 +455,7 @@ export function managementModel(status: Status, workspaceFile: string, filters: 
           unitPath: unit.path,
           patternProfile: pattern.profile,
           active: pattern.active,
-          policy: unit.policy === "hidden" ? "hidden" : pattern.policy,
+          policy: pattern.policy,
           new: pattern.new,
           cells,
           detail: {
@@ -434,7 +466,12 @@ export function managementModel(status: Status, workspaceFile: string, filters: 
             coverage: pattern.db?.coverage ?? null,
             staleProjects: pattern.db?.stale_projects ?? null,
             outsideFolders: Object.entries(pattern.files?.outside_repo ?? {}).flatMap(([kind, outside]) =>
-              outside.folders.map((path) => ({ kind, path, translationUnits: outside.translation_units }))
+              outside.folders.map((path) => ({
+                kind: japaneseOutsideKind(kind),
+                path,
+                translationUnits: outside.translation_units,
+                folders: outside.include_folders
+              }))
             ),
             index: pattern.index === null ? null : { files: pattern.index.files, at: formatTime(pattern.index.at) }
           }
