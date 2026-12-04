@@ -1,0 +1,331 @@
+(function () {
+  "use strict";
+
+  const vscode = acquireVsCodeApi();
+  const app = document.getElementById("app");
+  let state = null;
+  let showOrphans = false;
+  let selected = new Set();
+  let focused = 0;
+  let anchor = null;
+  let detailKey = null;
+  const filters = { targetOnly: false, showHidden: false };
+  const post = (type, value = {}) => vscode.postMessage({ type, ...value });
+  const label = (key) => state?.strings?.[key] ?? key;
+
+  function node(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = String(text);
+    return element;
+  }
+
+  function button(text, action, className = "") {
+    const element = node("button", className, text);
+    element.type = "button";
+    element.addEventListener("click", action);
+    return element;
+  }
+
+  function copyButton(path) {
+    const element = button(path, () => post("copyPath", { path }), "link-button");
+    element.title = label("copyPath");
+    return element;
+  }
+
+  function header(title, actions) {
+    const element = node("header", "toolbar");
+    element.append(node("h1", "", title));
+    const controls = node("div", "toolbar-actions");
+    actions.forEach((action) => controls.append(action));
+    element.append(controls);
+    return element;
+  }
+
+  function notices(fragment) {
+    if (state.loading) {
+      const loading = node("div", "notice loading", label("loading"));
+      loading.setAttribute("role", "status");
+      fragment.append(loading);
+    }
+    if (state.error) {
+      const error = node("div", "notice error", state.error);
+      error.setAttribute("role", "alert");
+      fragment.append(error);
+    }
+  }
+
+  function renderList() {
+    const data = state.data ?? {};
+    const rows = data.workspaceRows ?? [];
+    const fragment = document.createDocumentFragment();
+    fragment.append(header(label("workspaces"), [
+      button(`＋ ${label("register")}`, () => post("register")),
+      button(label("refresh"), () => post("refresh"), "secondary")
+    ]));
+    notices(fragment);
+    const table = node("table", "workspace-table");
+    const heading = node("tr");
+    ["", label("name"), label("file"), label("repositories"), label("patterns"), label("hidden"), label("complete"), label("lastChecked")]
+      .forEach((value) => heading.append(node("th", "", value)));
+    const thead = node("thead");
+    thead.append(heading);
+    table.append(thead);
+    const body = node("tbody");
+    rows.forEach((workspace, index) => {
+      const row = node("tr", workspace.current ? "current-workspace selected" : "");
+      row.tabIndex = 0;
+      row.dataset.index = String(index);
+      row.append(node("td", "workspace-marker", workspace.current ? "▶" : ""));
+      const name = node("td");
+      name.append(button(workspace.name, () => post("openWorkspace", { file: workspace.file }), "link-button"));
+      const file = node("td", "path-cell");
+      file.append(copyButton(workspace.file));
+      row.append(
+        name,
+        file,
+        node("td", "number", workspace.repositoryCount),
+        node("td", "number", `${workspace.targetPatterns}/${workspace.allPatterns}`),
+        node("td", "number", workspace.hiddenCount),
+        node("td", "number muted", "-"),
+        node("td", "time", workspace.lastChecked)
+      );
+      row.addEventListener("click", () => {
+        table.querySelectorAll("tbody tr").forEach((item) => item.classList.remove("selected"));
+        row.classList.add("selected");
+        focused = index;
+      });
+      row.addEventListener("keydown", (event) => {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          focused = Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
+          body.querySelector(`[data-index="${focused}"]`)?.focus();
+        } else if (event.key === "Enter") {
+          event.preventDefault();
+          post("openWorkspace", { file: workspace.file });
+        }
+      });
+      body.append(row);
+    });
+    table.append(body);
+    fragment.append(table);
+    if (data.orphans?.length > 0) {
+      const summary = node("section", "orphan-summary");
+      summary.append(node("strong", "", `${label("orphans")} ${data.orphans.length}（${data.orphanTotal}）`));
+      summary.append(button(`[${label("view")}]`, () => {
+        showOrphans = !showOrphans;
+        renderList();
+      }, "secondary"));
+      fragment.append(summary);
+      if (showOrphans) fragment.append(renderOrphanList(data.orphans));
+    }
+    app.replaceChildren(fragment);
+  }
+
+  function renderOrphanList(orphans) {
+    const section = node("section", "orphans-panel");
+    const table = node("table", "orphan-table");
+    const heading = node("tr");
+    ["ID", label("sourcePath"), label("size"), label("reason"), ""].forEach((value) => heading.append(node("th", "", value)));
+    const thead = node("thead");
+    thead.append(heading);
+    table.append(thead);
+    const body = node("tbody");
+    orphans.forEach((orphan) => {
+      const row = node("tr");
+      const path = node("td", "path-cell");
+      path.append(orphan.path ? copyButton(orphan.path) : node("span", "muted", "-"));
+      const action = node("td");
+      action.append(button(label("delete"), () => post("deleteOrphan", { id: orphan.id, size: orphan.size }), "danger"));
+      row.append(node("td", "code", orphan.id), path, node("td", "number", orphan.sizeText), node("td", "", orphan.reason), action);
+      body.append(row);
+    });
+    table.append(body);
+    section.append(table);
+    return section;
+  }
+
+  function renderManagement() {
+    const model = state.data?.model;
+    const fragment = document.createDocumentFragment();
+    if (!model) {
+      fragment.append(header(label("workspaces"), [button(label("refresh"), () => post("refresh"))]));
+      notices(fragment);
+      app.replaceChildren(fragment);
+      return;
+    }
+    const breadcrumb = button(label("workspaces"), () => post("back"), "link-button");
+    const actions = node("div", "toolbar-actions");
+    actions.append(breadcrumb, node("span", "", "＞"), button(label("refresh"), () => post("refresh"), "secondary"));
+    const titlebar = node("header", "toolbar");
+    titlebar.append(node("h1", "", model.workspace.name), actions);
+    fragment.append(titlebar);
+    notices(fragment);
+    const toolbar = node("div", "filter-bar");
+    toolbar.append(node("span", "summary", `${label("target")} ${model.targetCount}/${model.patternCount}・${label("hidden")} ${model.hiddenCount}`));
+    addFilter(toolbar, "targetOnly", label("targetOnly"));
+    addFilter(toolbar, "showHidden", label("showHidden"));
+    fragment.append(toolbar, renderTable(model));
+    app.replaceChildren(fragment);
+  }
+
+  function addFilter(container, key, text) {
+    const wrapper = node("label", "filter-option");
+    const checkbox = node("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = filters[key];
+    checkbox.addEventListener("change", () => {
+      filters[key] = checkbox.checked;
+      post("filters", { filters: { ...filters } });
+    });
+    wrapper.append(checkbox, node("span", "", text));
+    container.append(wrapper);
+  }
+
+  function renderRepoHeading(heading) {
+    const line = node("div", `repo-heading repo-${heading.kind}`);
+    line.append(node("span", "", heading.text));
+    if (heading.moved) line.append(node("span", "badge warning", `${label("moved")}: ${heading.path}`));
+    if (heading.skippedUnits.length) {
+      const skipped = node("span", "badge", `${label("skippedUnits")} ${heading.skippedUnits.length}`);
+      skipped.title = heading.skippedUnits.map((unit) => `${unit.path}: ${unit.reason}`).join("\n");
+      line.append(skipped);
+    }
+    return line;
+  }
+
+  function renderTable(model) {
+    const scroller = node("div", "table-scroll");
+    const table = node("table", "repository-table");
+    table.tabIndex = 0;
+    const columns = [label("repository"), label("buildUnit"), label("configuration"), label("platform"), label("target"), label("build"), label("database"), label("coverage"), label("analysedFiles"), label("index"), label("matchRate"), label("gaps"), label("copy"), label("clangdDatabase"), label("complete")];
+    const headerRow = node("tr");
+    columns.forEach((value, index) => {
+      const th = node("th", index < 4 ? "fixed-column" : "", value);
+      th.title = value;
+      if (index === 3) th.append(node("span", "more-columns", "›"));
+      if (index < 4) th.style.setProperty("--fixed-index", String(index));
+      headerRow.append(th);
+    });
+    const thead = node("thead");
+    thead.append(headerRow);
+    table.append(thead);
+    const body = node("tbody");
+    model.headings.forEach((heading) => {
+      const headingRow = node("tr", "repo-heading-row");
+      const headingCell = node("td");
+      headingCell.colSpan = columns.length;
+      headingCell.append(renderRepoHeading(heading));
+      headingRow.append(headingCell);
+      body.append(headingRow);
+      model.rows.filter((row) => row.repoId === heading.repoId).forEach((rowModel) => appendPatternRow(body, rowModel, model.rows));
+    });
+    table.append(body);
+    scroller.append(table);
+    return scroller;
+  }
+
+  function appendPatternRow(body, rowModel, rows) {
+    const index = rows.indexOf(rowModel);
+    const row = node("tr", selected.has(rowModel.key) ? "selected" : "");
+    row.tabIndex = index === focused ? 0 : -1;
+    row.dataset.index = String(index);
+    if (rowModel.active) row.classList.add("active-row");
+    rowModel.cells.forEach((cell, cellIndex) => {
+      const td = node("td", `${cellIndex < 4 ? "fixed-column " : ""}mark-${cell.mark}`);
+      if (cellIndex < 4) td.style.setProperty("--fixed-index", String(cellIndex));
+      if (cellIndex === 0 && rowModel.active && cell.text) td.append(node("span", "active-marker", "▶ "));
+      td.append(node("span", "", cell.text));
+      if (cell.title) td.title = cell.title;
+      if (cellIndex >= 3 && cellIndex <= 9) td.classList.add("numeric");
+      row.append(td);
+    });
+    row.addEventListener("click", (event) => selectRow(event, rowModel.key, index, rows));
+    row.addEventListener("keydown", (event) => rowKeydown(event, rowModel, index, rows));
+    body.append(row);
+    if (detailKey === rowModel.key) body.append(detailRow(rowModel));
+  }
+
+  function selectRow(event, key, index, rows) {
+    if (event.ctrlKey || event.metaKey) {
+      if (selected.has(key)) selected.delete(key);
+      else selected.add(key);
+      anchor = index;
+    } else if (event.shiftKey && anchor !== null) {
+      selected.clear();
+      for (let cursor = Math.min(anchor, index); cursor <= Math.max(anchor, index); cursor += 1) selected.add(rows[cursor].key);
+    } else {
+      selected.clear();
+      selected.add(key);
+      anchor = index;
+    }
+    focused = index;
+    renderManagement();
+    document.querySelector(`.repository-table tbody tr[data-index="${index}"]`)?.focus();
+  }
+
+  function rowKeydown(event, rowModel, index, rows) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      focused = Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
+      if (event.shiftKey && anchor !== null) {
+        selected.clear();
+        for (let cursor = Math.min(anchor, focused); cursor <= Math.max(anchor, focused); cursor += 1) selected.add(rows[cursor].key);
+      } else {
+        selected = new Set([rows[focused].key]);
+        anchor = focused;
+      }
+      renderManagement();
+      document.querySelector(`.repository-table tbody tr[data-index="${focused}"]`)?.focus();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      selected = new Set([rowModel.key]);
+      detailKey = rowModel.key;
+      renderManagement();
+    } else if (event.key === "Escape") {
+      detailKey = null;
+      renderManagement();
+    }
+  }
+
+  function detailRow(rowModel) {
+    const outer = node("tr", "detail-row");
+    const cell = node("td");
+    cell.colSpan = rowModel.cells.length;
+    const detail = rowModel.detail;
+    cell.append(node("h3", "", `${detail.unit} ${detail.profile}`));
+    const grid = node("dl", "detail-grid");
+    [["databasePath", detail.databasePath], ["entries", detail.entries], ["coverage", detail.coverage ? `${detail.coverage[0]}/${detail.coverage[1]}` : null], ["staleProjects", detail.staleProjects]]
+      .forEach(([term, value]) => grid.append(node("dt", "", label(term)), node("dd", "", value ?? "-")));
+    cell.append(grid);
+    const outside = node("section", "outside-folders");
+    outside.append(node("h4", "", label("outsideFolders")));
+    detail.outsideFolders.forEach((folder) => {
+      const line = node("div", "outside-line");
+      line.append(node("span", "badge", folder.kind), copyButton(folder.path));
+      outside.append(line);
+    });
+    cell.append(outside);
+    const index = node("div", "index-summary");
+    index.append(node("strong", "", `${label("indexSummary")}: `), node("span", "", detail.index ? `${detail.index.files} ${label("files")}・${detail.index.at}` : "-"));
+    cell.append(index);
+    outer.append(cell);
+    return outer;
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.data?.type !== "state") return;
+    const previousScreen = state?.screen;
+    state = event.data;
+    if (previousScreen !== state.screen) {
+      selected.clear();
+      focused = 0;
+      anchor = null;
+      detailKey = null;
+      showOrphans = false;
+    }
+    if (state.screen === "management") renderManagement();
+    else renderList();
+  });
+  post("ready");
+}());

@@ -1,0 +1,11 @@
+{
+  "extension.displayName": "repoprobe",
+  "extension.description": "repoprobe のリポジトリとビルドパターンの台帳を表示します。",
+  "command.openWorkspaces": "ワークスペースを開く",
+  "command.openCurrent": "この窓の管理画面を開く",
+  "command.registerWorkspace": "ワークスペースを登録",
+  "command.refresh": "再読み込み",
+  "view.workspaces": "ワークスペース",
+  "view.current": "この窓のリポ",
+  "setting.path": "repoprobe 実行ファイルのパス。空欄なら PATH の repoprobe を使います。"
+}

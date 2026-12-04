@@ -1,0 +1,11 @@
+{
+  "extension.displayName": "repoprobe",
+  "extension.description": "Read the repoprobe repository and build-pattern ledger.",
+  "command.openWorkspaces": "Open Workspaces",
+  "command.openCurrent": "Open This Window's Management Screen",
+  "command.registerWorkspace": "Register Workspace",
+  "command.refresh": "Refresh",
+  "view.workspaces": "Workspaces",
+  "view.current": "This Window's Repositories",
+  "setting.path": "Path to the repoprobe executable. Leave empty to use repoprobe from PATH."
+}

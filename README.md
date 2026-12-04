@@ -34,6 +34,21 @@ Workspace removal and orphan cleanup never delete repository settings.
 `status --json` is the public machine-readable contract used by integrations. See
 [`docs/formats.md`](docs/formats.md).
 
+## VS Code extension
+
+`editors/vscode` contains the read-only repoprobe ledger extension. It shows registered
+workspaces, this window's repositories and the active lazymsbuild pattern, and the per-pattern
+database/index state without starting builds, indexing, or gap repair. Set `repoprobe.path` only
+when the CLI is not available on `PATH`.
+
+```console
+cd editors/vscode
+npm install
+npm run compile
+npm test
+npm run package
+```
+
 ## Development
 
 ```console

@@ -1,0 +1,106 @@
+{
+  "name": "repoprobe",
+  "displayName": "%extension.displayName%",
+  "description": "%extension.description%",
+  "version": "0.1.0",
+  "publisher": "6r1ntry52o",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/src/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "commands": [
+      {
+        "command": "repoprobe.openWorkspaces",
+        "title": "%command.openWorkspaces%",
+        "category": "repoprobe"
+      },
+      {
+        "command": "repoprobe.openCurrent",
+        "title": "%command.openCurrent%",
+        "category": "repoprobe"
+      },
+      {
+        "command": "repoprobe.registerWorkspace",
+        "title": "%command.registerWorkspace%",
+        "category": "repoprobe"
+      },
+      {
+        "command": "repoprobe.refresh",
+        "title": "%command.refresh%",
+        "category": "repoprobe",
+        "icon": "$(refresh)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "repoprobe",
+          "title": "repoprobe",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "repoprobe": [
+        {
+          "id": "repoprobe.workspaces",
+          "name": "%view.workspaces%",
+          "type": "tree"
+        },
+        {
+          "id": "repoprobe.current",
+          "name": "%view.current%",
+          "type": "tree"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "repoprobe.refresh",
+          "when": "view == repoprobe.workspaces || view == repoprobe.current",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "repoprobe",
+      "properties": {
+        "repoprobe.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "restricted": true,
+          "markdownDescription": "%setting.path%",
+          "tags": [
+            "untrusted"
+          ]
+        }
+      }
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/6r1ntry52o/repoprobe",
+    "directory": "editors/vscode"
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "test": "node --test out/test/*.test.js",
+    "smoke": "node test/smoke.cjs",
+    "package": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.100.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^3.3.0",
+    "typescript": "^5.8.0"
+  }
+}

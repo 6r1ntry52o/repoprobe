@@ -1,0 +1,117 @@
+{
+  "format_version": 1,
+  "root": "D:\\repoprobe",
+  "generated_at": "2026-12-04T12:34:56.000+09:00",
+  "parts": { "lazymsbuild": { "path": "C:\\tools\\lazymsbuild.exe", "version": "lazymsbuild 1.0" } },
+  "workspaces": [
+    {
+      "file": "C:\\src\\ws\\一番.code-workspace",
+      "name": "一番開発",
+      "notes": [],
+      "folders": [
+        { "name": "同名", "path": "C:\\old\\同名", "repo": "repo-a" },
+        { "name": "同名", "path": "C:\\src\\同名2", "repo": "repo-b" },
+        { "name": "文書", "path": "C:\\src\\文書", "repo": "docs" },
+        { "name": "欠落", "path": "C:\\src\\欠落", "repo": "missing" },
+        { "name": "壊れた", "path": "C:\\src\\壊れた", "repo": "broken" }
+      ]
+    },
+    {
+      "file": "C:\\src\\ws\\二番.code-workspace",
+      "name": "二番開発",
+      "notes": [],
+      "folders": [{ "name": "共有", "path": "C:\\src\\共有", "repo": "repo-a" }]
+    }
+  ],
+  "repos": [
+    {
+      "id": "repo-a",
+      "path": "C:\\src\\共有",
+      "kind": "repo",
+      "error": null,
+      "files": { "all": 843, "cpp": 702, "other_text": 120, "binary": 21, "ignored": 9, "in_skipped_folders": 3 },
+      "analysed_translation_units": 640,
+      "cpp_sources_not_in_any_target_database": 12,
+      "skipped_units": [{ "path": "third_party/Z.sln", "reason": "third_party/**" }],
+      "units": [
+        {
+          "path": "XX.sln",
+          "kind": "sln",
+          "policy": "target",
+          "new": false,
+          "reason": null,
+          "patterns": [
+            {
+              "configuration": "Debug", "platform": "x64", "profile": "Debug|x64",
+              "policy": "target", "new": false, "active": true, "reason": null,
+              "db": { "at": "2026-12-04T13:27:00+09:00", "entries": 350, "coverage": [342, 350], "stale_projects": 1, "path": "C:\\db\\debug.json" },
+              "build": null,
+              "files": { "translation_units": 342, "outside_repo": {
+                "registered": { "translation_units": 2, "include_folders": 1, "folders": ["C:\\src\\同名2"], "repo_ids": { "C:\\src\\同名2": "repo-b" } },
+                "sdk": { "translation_units": 3, "include_folders": 2, "folders": ["C:\\SDK"] },
+                "other": { "translation_units": 1, "include_folders": 1, "folders": ["C:\\other"] },
+                "toolchain": { "translation_units": 1, "include_folders": 1, "folders": ["C:\\MSVC"] }
+              }, "read": null },
+              "index": { "state": "ready", "files": 300, "at": "2026-12-04T13:28:00+09:00" },
+              "mirror": null, "gaps": null
+            },
+            {
+              "configuration": "Debug", "platform": "x86", "profile": "Debug|x86",
+              "policy": "target", "new": true, "active": false, "reason": null,
+              "db": null, "build": null, "files": null, "index": null, "mirror": null, "gaps": null
+            }
+          ]
+        },
+        {
+          "path": "YY.slnx", "kind": "slnx", "policy": "target", "new": false, "reason": null,
+          "patterns": [{
+            "configuration": "Release", "platform": "x64", "profile": "Release|x64",
+            "policy": "excluded", "new": false, "active": false, "reason": "x86 only",
+            "db": null, "build": null, "files": null, "index": null, "mirror": null, "gaps": null
+          }]
+        },
+        {
+          "path": "Hidden.sln", "kind": "sln", "policy": "hidden", "new": false, "reason": "rare",
+          "patterns": [{
+            "configuration": "Debug", "platform": "x64", "profile": "Debug|x64",
+            "policy": "target", "new": false, "active": false, "reason": null,
+            "db": null, "build": null, "files": null, "index": null, "mirror": null, "gaps": null
+          }]
+        },
+        {
+          "path": "HiddenPattern.sln", "kind": "sln", "policy": "target", "new": false, "reason": null,
+          "patterns": [{
+            "configuration": "Debug", "platform": "x64", "profile": "Debug|x64",
+            "policy": "hidden", "new": false, "active": false, "reason": "internal",
+            "db": null, "build": null, "files": null, "index": null, "mirror": null, "gaps": null
+          }]
+        }
+      ]
+    },
+    {
+      "id": "repo-b", "path": "C:\\src\\同名2", "kind": "repo", "error": null,
+      "files": { "all": 5, "cpp": 3, "other_text": 1, "binary": 1, "ignored": 0, "in_skipped_folders": 0 },
+      "analysed_translation_units": 0, "cpp_sources_not_in_any_target_database": 3,
+      "skipped_units": [], "units": []
+    },
+    {
+      "id": "docs", "path": "C:\\src\\文書", "kind": "folder", "error": null,
+      "files": { "all": 8, "cpp": 0, "other_text": 8, "binary": 0, "ignored": 0, "in_skipped_folders": 0 },
+      "analysed_translation_units": 0, "cpp_sources_not_in_any_target_database": 0,
+      "skipped_units": [], "units": []
+    },
+    {
+      "id": "missing", "path": "C:\\src\\欠落", "kind": "missing", "error": "フォルダがありません",
+      "files": { "all": 0, "cpp": 0, "other_text": 0, "binary": 0, "ignored": 0, "in_skipped_folders": 0 },
+      "analysed_translation_units": 0, "cpp_sources_not_in_any_target_database": 0,
+      "skipped_units": [], "units": []
+    },
+    {
+      "id": "broken", "path": "C:\\src\\壊れた", "kind": "repo", "error": "Git を読めませんでした",
+      "files": { "all": 2, "cpp": 1, "other_text": 1, "binary": 0, "ignored": 0, "in_skipped_folders": 0 },
+      "analysed_translation_units": 0, "cpp_sources_not_in_any_target_database": 1,
+      "skipped_units": [], "units": []
+    }
+  ],
+  "orphans": [{ "id": "old-repo", "path": "D:\\repoprobe\\repos\\old-repo", "reason": "no containing registered workspace", "size": 3328599654 }]
+}
