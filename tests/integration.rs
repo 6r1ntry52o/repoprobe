@@ -121,11 +121,17 @@ fn messy_fixture_matches_expected_ledger_contract() {
             .as_u64()
             .unwrap();
         assert_eq!(
-            actual["files"]["all"].as_u64().unwrap(),
+            actual["files"]["all"].as_u64().unwrap() + actual["files"]["ignored"].as_u64().unwrap(),
             expected_count,
             "{}",
             expected_path
         );
+        if expected_path.ends_with(r"\src\リポB") {
+            let categories = &expected_repo["categories"];
+            let binary = categories["binary"].as_u64().unwrap()
+                + categories["binary-cpp-ext"].as_u64().unwrap();
+            assert_eq!(actual["files"]["binary"].as_u64().unwrap(), binary);
+        }
         let expected_units: BTreeSet<_> = expected_repo["units"]
             .as_array()
             .unwrap()
@@ -163,6 +169,27 @@ fn messy_fixture_matches_expected_ledger_contract() {
     }
 
     successful(run(&["skip", b_id, "third_party/**"]));
+    let invalid_unit = run(&["set", b_id, "B本.sln", "--policy", "target"]);
+    assert!(!invalid_unit.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid_unit.stderr).contains("B本体.sln"),
+        "{}",
+        String::from_utf8_lossy(&invalid_unit.stderr)
+    );
+    let invalid_profile = run(&[
+        "set",
+        b_id,
+        "B本体.sln",
+        "Debug|arm64",
+        "--policy",
+        "target",
+    ]);
+    assert!(!invalid_profile.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid_profile.stderr).contains("Debug|x64"),
+        "{}",
+        String::from_utf8_lossy(&invalid_profile.stderr)
+    );
     successful(run(&[
         "set",
         b_id,
@@ -310,4 +337,20 @@ fn messy_fixture_matches_expected_ledger_contract() {
             .iter()
             .any(|orphan| orphan["id"] == a_id)
     );
+}
+
+#[test]
+fn help_and_version_succeed_while_usage_errors_fail() {
+    for argument in ["--help", "--version"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_repoprobe"))
+            .arg(argument)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{argument}");
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_repoprobe"))
+        .args(["status", "--not-an-option"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
 }

@@ -4,12 +4,13 @@ use crate::workspace::{
     folder_is_registered, moved_from, parse_workspace, path_under, slash_relative,
 };
 use anyhow::{Context, Result};
-use globset::Glob;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,6 +64,51 @@ struct DiscoveredFiles {
     ignored: usize,
     kind: String,
     error: Option<String>,
+}
+
+struct SkipGlobs {
+    patterns: Vec<String>,
+    matcher: GlobSet,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct IndexCache {
+    #[serde(default)]
+    folders: BTreeMap<String, CachedIndex>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedIndex {
+    modified_ns: u128,
+    summary: Option<IndexSummary>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct TotalsCache {
+    key: String,
+    analysed_translation_units: usize,
+    cpp_sources_not_in_any_target_database: usize,
+}
+
+impl SkipGlobs {
+    fn new(patterns: &[String]) -> Result<Self> {
+        let mut builder = GlobSetBuilder::new();
+        for pattern in patterns {
+            builder.add(Glob::new(pattern)?);
+        }
+        Ok(Self {
+            patterns: patterns.to_vec(),
+            matcher: builder.build()?,
+        })
+    }
+
+    fn matching(&self, relative: &str) -> Option<&str> {
+        self.matcher
+            .matches(relative)
+            .into_iter()
+            .min()
+            .map(|index| self.patterns[index].as_str())
+    }
 }
 
 pub fn lazymsbuild_executable() -> PathBuf {
@@ -184,13 +230,9 @@ fn status_repo(
     let mut error = discovered.error.clone();
     let cache_dir = root.join("repos").join(&settings.id).join("cache");
     fs::create_dir_all(&cache_dir)?;
-    let (classes, skipped_bytes) = classify_files(
-        &path,
-        &discovered.files,
-        &settings.skip_folders,
-        &cache_dir,
-        refresh,
-    )?;
+    let skip_globs = SkipGlobs::new(&settings.skip_folders)?;
+    let (classes, skipped_bytes) =
+        classify_files(&path, &discovered.files, &skip_globs, &cache_dir, refresh)?;
     let mut files = FileCounts {
         all: discovered.files.len(),
         cpp: 0,
@@ -217,7 +259,7 @@ fn status_repo(
             .is_some_and(|ext| ext.eq_ignore_ascii_case("sln") || ext.eq_ignore_ascii_case("slnx"))
         {
             let relative = slash_relative(&path, file);
-            if let Some(glob) = matching_skip_glob(&relative, &settings.skip_folders)? {
+            if let Some(glob) = skip_globs.matching(&relative) {
                 skipped_units.push(SkippedUnit {
                     path: relative,
                     reason: format!("matches skip folder glob '{glob}'"),
@@ -239,6 +281,12 @@ fn status_repo(
         }
     };
     let global = global_settings(root)?;
+    let index_cache_file = cache_dir.join("indexes.json");
+    let mut index_cache: IndexCache = if refresh || !index_cache_file.exists() {
+        IndexCache::default()
+    } else {
+        read_json(&index_cache_file)?
+    };
     let mut units = Vec::new();
     if let Some(lazy_status) = lazy {
         for solution in lazy_status.solutions {
@@ -248,7 +296,7 @@ fn status_repo(
             } else {
                 relative_display(&solution_path)
             };
-            if matching_skip_glob(&relative, &settings.skip_folders)?.is_some() {
+            if skip_globs.matching(&relative).is_some() {
                 continue;
             }
             let kind = if relative.ends_with(".slnx") {
@@ -304,7 +352,7 @@ fn status_repo(
                     db,
                     build: None,
                     files: pattern_files,
-                    index: summarize_index(&profile.folder),
+                    index: summarize_index(&profile.folder, &mut index_cache),
                     mirror: None,
                     gaps: None,
                 });
@@ -321,7 +369,9 @@ fn status_repo(
             });
         }
     }
-    let (analysed, not_in_db) = repository_totals(&path, &classes, &settings.skip_folders, &units)?;
+    write_json_atomic_if_changed(&index_cache_file, &index_cache)?;
+    let (analysed, not_in_db) =
+        repository_totals(&path, &classes, &skip_globs, &units, &cache_dir, refresh)?;
     skipped_units.sort_by(|a, b| a.path.cmp(&b.path));
     units.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(RepoStatus {
@@ -380,13 +430,6 @@ fn discover_files(path: &Path) -> Result<DiscoveredFiles> {
                 "--exclude-standard",
             ],
         )?;
-        let mut listed: HashSet<_> = files.iter().cloned().collect();
-        files.extend(
-            ignored_files
-                .iter()
-                .filter(|file| listed.insert((*file).clone()))
-                .cloned(),
-        );
         files.sort();
         return Ok(DiscoveredFiles {
             files,
@@ -440,7 +483,7 @@ fn git_nul(path: &Path, arguments: &[&str]) -> Result<Vec<PathBuf>> {
 fn classify_files(
     repo: &Path,
     paths: &[PathBuf],
-    skip: &[String],
+    skip: &SkipGlobs,
     cache_dir: &Path,
     refresh: bool,
 ) -> Result<(Vec<(PathBuf, String)>, usize)> {
@@ -486,18 +529,19 @@ fn classify_files(
     for (path, class, item) in results {
         let relative = slash_relative(repo, &path);
         cache.files.insert(relative.clone(), item);
-        if matching_skip_glob(&relative, skip)?.is_some() {
+        if skip.matching(&relative).is_some() {
             skipped_count += 1;
         }
         output.push((path, class));
     }
-    write_json_atomic(&cache_file, &cache)?;
+    write_json_atomic_if_changed(&cache_file, &cache)?;
     Ok((output, skipped_count))
 }
 
 fn classify_file(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)?;
-    if is_binary(&bytes[..bytes.len().min(8192)]) {
+    let mut bytes = Vec::with_capacity(8192);
+    File::open(path)?.take(8192).read_to_end(&mut bytes)?;
+    if is_binary(&bytes) {
         return Ok("binary".to_string());
     }
     let extension = path
@@ -523,19 +567,60 @@ fn is_binary(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         return false;
     }
-    let pairs = bytes.len() / 2;
-    if pairs > 0 {
-        let even_nul = bytes[..pairs * 2].iter().step_by(2).all(|byte| *byte == 0);
-        let odd_nul = bytes[..pairs * 2]
-            .iter()
-            .skip(1)
-            .step_by(2)
-            .all(|byte| *byte == 0);
-        if even_nul || odd_nul {
-            return false;
-        }
+    !looks_like_utf16(bytes)
+}
+
+/// UTF-16 without a BOM. `bytes` is the first 8 KiB of the file, or the whole file when it is
+/// shorter. The NUL bytes sit on one side of the code units only (the high byte of ASCII
+/// characters), and the code units are mostly characters of ordinary text. A small binary file can
+/// have its few NUL bytes on one side by chance, so the parity alone is not enough.
+fn looks_like_utf16(bytes: &[u8]) -> bool {
+    const PREFIX: usize = 8192;
+    if bytes.len() < PREFIX && bytes.len() % 2 == 1 {
+        return false;
     }
-    true
+    let units = &bytes[..bytes.len() / 2 * 2];
+    let even_nul = units.iter().step_by(2).any(|byte| *byte == 0);
+    let odd_nul = units.iter().skip(1).step_by(2).any(|byte| *byte == 0);
+    if even_nul == odd_nul || units.len() < 8 {
+        return false;
+    }
+    let little_endian = odd_nul;
+    let total = units.len() / 2;
+    let text = units
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes(*pair)
+            } else {
+                u16::from_be_bytes(*pair)
+            }
+        })
+        .filter(|unit| is_text_unit(*unit))
+        .count();
+    text * 10 >= total * 9
+}
+
+/// Code units of the text this tool meets: ASCII, Latin, punctuation and symbols, Japanese, the
+/// full-width forms, and surrogates (characters outside the Basic Multilingual Plane).
+fn is_text_unit(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x09 | 0x0a | 0x0c | 0x0d
+            | 0x20..=0x7e
+            | 0xa0..=0x24f
+            | 0x2000..=0x206f
+            | 0x2190..=0x21ff
+            | 0x2500..=0x25ff
+            | 0x3000..=0x30ff
+            | 0x3400..=0x4dbf
+            | 0x4e00..=0x9fff
+            | 0xd800..=0xdfff
+            | 0xf900..=0xfaff
+            | 0xff00..=0xffef
+    )
 }
 
 fn lazy_status(
@@ -557,7 +642,8 @@ fn lazy_status(
         && database_fingerprint(&status)? == cache.database_key
     {
         let mut status = status;
-        apply_editor_path(&mut status, cache.path.clone());
+        let path = run_lazy_optional(repo, &["path"])?;
+        apply_editor_path(&mut status, path);
         return Ok(status);
     }
     let status_value = run_lazy(repo, &["status", "--all-solutions"])?;
@@ -577,20 +663,25 @@ fn lazy_status(
     Ok(status)
 }
 
+/// Marks the editor's pattern: the solution and profile `lazymsbuild path` reports. lazymsbuild
+/// keeps an active profile per solution, but the editor reads one database per repository; when
+/// `path` cannot tell which (several solutions and none chosen yet), no pattern is active.
 fn apply_editor_path(status: &mut LazyStatus, path: Option<serde_json::Value>) {
-    let Some(path) = path else {
-        return;
-    };
-    let Some(solution_path) = path.get("solution").and_then(serde_json::Value::as_str) else {
-        return;
-    };
-    let Some(profile_name) = path.get("profile").and_then(serde_json::Value::as_str) else {
-        return;
-    };
+    let current = path.as_ref().and_then(|path| {
+        Some((
+            path.get("solution")?.as_str()?.to_string(),
+            path.get("profile")?.as_str()?.to_string(),
+        ))
+    });
     for solution in &mut status.solutions {
-        let solution_matches = paths_equal(Path::new(&solution.path), Path::new(solution_path));
+        let solution_matches = current.as_ref().is_some_and(|(solution_path, _)| {
+            paths_equal(Path::new(&solution.path), Path::new(solution_path))
+        });
         for profile in &mut solution.profiles {
-            profile.active = solution_matches && profile.profile == profile_name;
+            profile.active = solution_matches
+                && current
+                    .as_ref()
+                    .is_some_and(|(_, profile_name)| &profile.profile == profile_name);
         }
     }
 }
@@ -713,11 +804,12 @@ fn summarize_database(
         && old.size == metadata.len()
         && old.modified_ns == modified
         && old.context_key == context_key
+        && old.analysis_version == 1
     {
         return Ok(old.files.clone());
     }
     let entries: Vec<CompileEntry> = serde_json::from_slice(&fs::read(database)?)?;
-    let files = analyse_compile_entries(&entries, repo, all_settings, global);
+    let (files, repository_files) = analyse_compile_entries(&entries, repo, all_settings, global);
     let mut cache = cache;
     cache.format_version = FORMAT_VERSION;
     cache.files.insert(
@@ -726,10 +818,12 @@ fn summarize_database(
             size: metadata.len(),
             modified_ns: modified,
             context_key,
+            analysis_version: 1,
+            repository_files,
             files: files.clone(),
         },
     );
-    write_json_atomic(&cache_file, &cache)?;
+    write_json_atomic_if_changed(&cache_file, &cache)?;
     Ok(files)
 }
 
@@ -749,7 +843,11 @@ fn analyse_compile_entries(
     repo: &Path,
     all_settings: &[RepoSettings],
     global: &GlobalSettings,
-) -> PatternFiles {
+) -> (PatternFiles, Vec<String>) {
+    let sdk_env = program_files_roots();
+    let repo_key = path_key(repo);
+    let mut repository_files = HashSet::new();
+    let mut seen_includes = HashSet::new();
     let mut translation_units = 0;
     #[derive(Default)]
     struct OutsideGroup {
@@ -769,10 +867,12 @@ fn analyse_compile_entries(
             repo.join(&entry.directory)
         };
         let file = resolve_path(&directory, &entry.file);
-        if path_under(&file, repo) {
+        let file_key = path_key(&file);
+        if key_is_under(&file_key, &repo_key) {
             translation_units += 1;
+            repository_files.insert(file_key);
         } else {
-            let kind = classify_outside(&file, repo, all_settings, global);
+            let kind = classify_outside_with_sdk(&file, repo, all_settings, global, &sdk_env);
             let item = grouped.get_mut(&kind).expect("all kinds exist");
             item.translation_units += 1;
             if let Some(parent) = file.parent() {
@@ -784,8 +884,10 @@ fn analyse_compile_entries(
             }
         }
         for include in include_directories(entry, &directory) {
-            if !path_under(&include, repo) {
-                let kind = classify_outside(&include, repo, all_settings, global);
+            let key = path_key(&include);
+            if seen_includes.insert(key.clone()) && !key_is_under(&key, &repo_key) {
+                let kind =
+                    classify_outside_with_sdk(&include, repo, all_settings, global, &sdk_env);
                 let item = grouped.get_mut(&kind).expect("all kinds exist");
                 item.includes.insert(display_path(&include));
                 let folder = display_path(&include);
@@ -810,11 +912,16 @@ fn analyse_compile_entries(
             )
         })
         .collect();
-    PatternFiles {
-        translation_units,
-        outside_repo,
-        read: None,
-    }
+    let mut repository_files: Vec<_> = repository_files.into_iter().collect();
+    repository_files.sort_unstable();
+    (
+        PatternFiles {
+            translation_units,
+            outside_repo,
+            read: None,
+        },
+        repository_files,
+    )
 }
 
 fn include_directories(entry: &CompileEntry, directory: &Path) -> Vec<PathBuf> {
@@ -921,8 +1028,7 @@ fn resolve_path(directory: &Path, value: &str) -> PathBuf {
     if path.is_absolute() {
         normalize_path(path)
     } else {
-        let joined = directory.join(path);
-        fs::canonicalize(&joined).unwrap_or_else(|_| normalize_path(&joined))
+        normalize_path(&directory.join(path))
     }
 }
 
@@ -936,11 +1042,22 @@ fn registered_id(path: &Path, own_repo: &Path, settings: &[RepoSettings]) -> Opt
         .map(|setting| setting.id.clone())
 }
 
+#[cfg(test)]
 fn classify_outside(
     path: &Path,
     own_repo: &Path,
     settings: &[RepoSettings],
     global: &GlobalSettings,
+) -> String {
+    classify_outside_with_sdk(path, own_repo, settings, global, &program_files_roots())
+}
+
+fn classify_outside_with_sdk(
+    path: &Path,
+    own_repo: &Path,
+    settings: &[RepoSettings],
+    global: &GlobalSettings,
+    sdk_env: &[PathBuf],
 ) -> String {
     if settings.iter().any(|setting| {
         !paths_equal(Path::new(&setting.path), own_repo)
@@ -958,10 +1075,6 @@ fn classify_outside(
     {
         return "toolchain".to_string();
     }
-    let sdk_env = ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"]
-        .into_iter()
-        .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
-        .collect::<Vec<_>>();
     if global
         .sdk_roots
         .iter()
@@ -973,8 +1086,26 @@ fn classify_outside(
     "other".to_string()
 }
 
-fn summarize_index(folder: &str) -> Option<IndexSummary> {
+fn program_files_roots() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"]
+        .into_iter()
+        .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+        .collect()
+}
+
+fn summarize_index(folder: &str, cache: &mut IndexCache) -> Option<IndexSummary> {
     let index = Path::new(folder).join(".cache/clangd/index");
+    let key = display_path(&index);
+    let folder_modified = fs::metadata(&index)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .map(|time| modified_ns(&time))
+        .unwrap_or_default();
+    if let Some(cached) = cache.folders.get(&key)
+        && cached.modified_ns == folder_modified
+    {
+        return cached.summary.clone();
+    }
     let mut files = 0;
     let mut latest = SystemTime::UNIX_EPOCH;
     if index.exists() {
@@ -995,45 +1126,81 @@ fn summarize_index(folder: &str) -> Option<IndexSummary> {
             }
         }
     }
-    (files > 0).then(|| IndexSummary {
+    let summary = (files > 0).then(|| IndexSummary {
         state: "ready".to_string(),
         files,
         at: system_time_rfc3339(latest),
-    })
+    });
+    cache.folders.insert(
+        key,
+        CachedIndex {
+            modified_ns: folder_modified,
+            summary: summary.clone(),
+        },
+    );
+    summary
 }
 
 fn repository_totals(
     repo: &Path,
     classes: &[(PathBuf, String)],
-    skip: &[String],
+    skip: &SkipGlobs,
     units: &[UnitStatus],
+    cache_dir: &Path,
+    refresh: bool,
 ) -> Result<(usize, usize)> {
-    let target_files = units
+    let cache_file = cache_dir.join("totals.json");
+    let key = totals_fingerprint(repo, classes, skip, units)?;
+    if !refresh && cache_file.exists() {
+        let cache: TotalsCache = read_json(&cache_file)?;
+        if cache.key == key {
+            return Ok((
+                cache.analysed_translation_units,
+                cache.cpp_sources_not_in_any_target_database,
+            ));
+        }
+    }
+    let target_databases = units
         .iter()
         .flat_map(|unit| &unit.patterns)
         .filter(|pattern| pattern.policy == Policy::Target)
         .filter_map(|pattern| pattern.db.as_ref())
-        .filter_map(|db| fs::read(&db.path).ok())
-        .flat_map(|bytes| serde_json::from_slice::<Vec<CompileEntry>>(&bytes).unwrap_or_default())
-        .filter_map(|entry| {
-            let directory = if Path::new(&entry.directory).is_absolute() {
-                PathBuf::from(&entry.directory)
-            } else {
-                repo.to_path_buf()
-            };
-            let file = resolve_path(&directory, &entry.file);
-            path_under(&file, repo).then_some(path_key(&file))
-        })
-        .collect::<HashSet<_>>();
+        .map(|database| database.path.as_str())
+        .collect::<BTreeSet<_>>();
+    let database_cache_file = cache_dir.join("databases.json");
+    let target_files =
+        if let Some(files) = cached_repository_files(&database_cache_file, &target_databases)? {
+            files
+        } else {
+            let mut files = HashSet::new();
+            files.extend(
+                target_databases
+                    .into_iter()
+                    .map(fs::read)
+                    .collect::<std::io::Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|bytes| serde_json::from_slice::<Vec<CompileEntry>>(&bytes))
+                    .collect::<serde_json::Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| {
+                        let directory = if Path::new(&entry.directory).is_absolute() {
+                            PathBuf::from(&entry.directory)
+                        } else {
+                            repo.to_path_buf()
+                        };
+                        let file = resolve_path(&directory, &entry.file);
+                        path_under(&file, repo).then_some(path_key(&file))
+                    }),
+            );
+            files
+        };
     let analysed = target_files.len();
     let cpp_sources = classes
         .iter()
         .filter(|(path, class)| {
             class == "cpp"
-                && matching_skip_glob(&slash_relative(repo, path), skip)
-                    .ok()
-                    .flatten()
-                    .is_none()
+                && skip.matching(&slash_relative(repo, path)).is_none()
                 && path
                     .extension()
                     .and_then(|x| x.to_str())
@@ -1045,9 +1212,91 @@ fn repository_totals(
         })
         .filter(|(path, _)| !target_files.contains(&path_key(path)))
         .count();
+    write_json_atomic_if_changed(
+        &cache_file,
+        &TotalsCache {
+            key,
+            analysed_translation_units: analysed,
+            cpp_sources_not_in_any_target_database: cpp_sources,
+        },
+    )?;
     Ok((analysed, cpp_sources))
 }
 
+fn cached_repository_files(
+    cache_file: &Path,
+    databases: &BTreeSet<&str>,
+) -> Result<Option<HashSet<String>>> {
+    if databases.is_empty() {
+        return Ok(Some(HashSet::new()));
+    }
+    if !cache_file.exists() {
+        return Ok(None);
+    }
+    let cache: DatabaseCache = read_json(cache_file)?;
+    let mut files = HashSet::new();
+    for database in databases {
+        let Some(entry) = cache.files.get(*database) else {
+            return Ok(None);
+        };
+        if entry.analysis_version != 1 {
+            return Ok(None);
+        }
+        files.extend(entry.repository_files.iter().cloned());
+    }
+    Ok(Some(files))
+}
+
+fn key_is_under(path: &str, root: &str) -> bool {
+    path == root
+        || (path.len() > root.len()
+            && path.starts_with(root)
+            && path
+                .as_bytes()
+                .get(root.len())
+                .is_some_and(|byte| *byte == b'\\' || *byte == b'/'))
+}
+
+fn totals_fingerprint(
+    repo: &Path,
+    classes: &[(PathBuf, String)],
+    skip: &SkipGlobs,
+    units: &[UnitStatus],
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(display_path(repo));
+    for pattern in &skip.patterns {
+        hasher.update(pattern);
+        hasher.update([0]);
+    }
+    for (path, class) in classes {
+        hasher.update(slash_relative(repo, path));
+        hasher.update([0]);
+        hasher.update(class);
+        hasher.update([0]);
+    }
+    let mut databases = units
+        .iter()
+        .flat_map(|unit| &unit.patterns)
+        .filter(|pattern| pattern.policy == Policy::Target)
+        .filter_map(|pattern| pattern.db.as_ref())
+        .map(|database| database.path.as_str())
+        .collect::<Vec<_>>();
+    databases.sort_unstable();
+    databases.dedup();
+    for database in databases {
+        let path = Path::new(database);
+        hasher.update(database);
+        if path.exists() {
+            hash_file_fingerprint(&mut hasher, path)?;
+        } else {
+            hasher.update(b"missing");
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
 fn matching_skip_glob(relative: &str, globs: &[String]) -> Result<Option<String>> {
     for pattern in globs {
         if Glob::new(pattern)?.compile_matcher().is_match(relative) {
@@ -1210,13 +1459,50 @@ mod tests {
         let temp = tempdir().unwrap();
         let text = temp.path().join("text.hpp");
         let text_no_bom = temp.path().join("no-bom.h");
+        let japanese_no_bom = temp.path().join("japanese.rc");
         let binary = temp.path().join("binary.h");
         fs::write(&text, b"\xff\xfea\0b\0").unwrap();
         fs::write(&text_no_bom, b"a\0b\0c\0d\0").unwrap();
-        fs::write(&binary, b"a\0bcd").unwrap();
+        let japanese = "日本語のリソース\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes);
+        fs::write(&japanese_no_bom, japanese.collect::<Vec<_>>()).unwrap();
+        fs::write(&binary, b"a\0bc\0d").unwrap();
         assert_eq!(classify_file(&text).unwrap(), "cpp");
         assert_eq!(classify_file(&text_no_bom).unwrap(), "cpp");
+        assert_eq!(classify_file(&japanese_no_bom).unwrap(), "other_text");
         assert_eq!(classify_file(&binary).unwrap(), "binary");
+
+        let big_endian = temp.path().join("big-endian.txt");
+        let text = "STRINGTABLE\r\nBEGIN\r\n  IDS_TITLE \"表示\"\r\nEND\r\n";
+        fs::write(
+            &big_endian,
+            text.encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(classify_file(&big_endian).unwrap(), "other_text");
+    }
+
+    #[test]
+    fn small_binaries_with_nul_bytes_on_one_side_stay_binary() {
+        // The fixture's images: 33 bytes, a PNG signature, one NUL byte.
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x9a\x89\x4c\xff\x53\xb1\x3c".to_vec();
+        png.extend_from_slice(
+            b"\x0f\x81\x2f\xc5\xfe\x1a\xae\x51\x12\x34\x56\x78\x9a\xbc\xde\xf0\x11",
+        );
+        assert_eq!(png.len(), 33);
+        assert!(is_binary(&png));
+        // An even length with NUL bytes on one side only, but control characters, not text.
+        let controls = [1u8, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0];
+        assert!(is_binary(&controls));
+        // Random bytes with NUL bytes on one side only.
+        let noise = [
+            0x3e, 0x00, 0x87, 0x58, 0x07, 0xf2, 0xf4, 0x1d, 0x41, 0x7d, 0x75, 0x9c, 0xd5, 0x26,
+            0x19, 0xec, 0x27, 0xfd, 0x35, 0xaa, 0xcf, 0x3e, 0x69, 0xe1,
+        ];
+        assert!(is_binary(&noise));
     }
 
     #[test]
@@ -1337,5 +1623,68 @@ mod tests {
         repo.seen.push("Demo.sln|Debug|x64".to_string());
         assert!(!pattern_is_new(&repo, "Demo.sln", "Debug|x64"));
         assert!(pattern_is_new(&repo, "Demo.sln", "Release|x64"));
+    }
+
+    fn lazy_profile(name: &str, active: bool) -> LazyProfile {
+        LazyProfile {
+            profile: name.to_string(),
+            active,
+            database_exists: false,
+            entries: 0,
+            coverage: LazyCoverage {
+                covered: 0,
+                total: 0,
+            },
+            stale: 0,
+            updated_at: None,
+            folder: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_the_editor_pattern_is_active() {
+        // lazymsbuild keeps an active profile in each solution; the editor reads one of them.
+        let two_solutions = || LazyStatus {
+            solutions: vec![
+                LazySolution {
+                    path: r"C:\repo\XX.sln".to_string(),
+                    active_profile: Some("Debug|x64".to_string()),
+                    profiles: vec![
+                        lazy_profile("Debug|x64", true),
+                        lazy_profile("Release|x64", false),
+                    ],
+                },
+                LazySolution {
+                    path: r"C:\repo\YY.sln".to_string(),
+                    active_profile: Some("Debug|x64".to_string()),
+                    profiles: vec![lazy_profile("Debug|x64", true)],
+                },
+            ],
+        };
+        let active = |status: &LazyStatus| {
+            status
+                .solutions
+                .iter()
+                .flat_map(|solution| {
+                    solution
+                        .profiles
+                        .iter()
+                        .filter(|profile| profile.active)
+                        .map(move |profile| format!("{}|{}", solution.path, profile.profile))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut unknown = two_solutions();
+        apply_editor_path(&mut unknown, None);
+        assert!(active(&unknown).is_empty());
+        let mut chosen = two_solutions();
+        apply_editor_path(
+            &mut chosen,
+            Some(serde_json::json!({"solution": r"C:\repo\YY.sln", "profile": "Debug|x64"})),
+        );
+        assert_eq!(
+            active(&chosen),
+            vec![r"C:\repo\YY.sln|Debug|x64".to_string()]
+        );
     }
 }

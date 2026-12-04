@@ -26,6 +26,7 @@ settings/
   settings.json
   workspaces.json
   <ID>.json
+  <ID>.mixenc.json
 run/
 repos/
   <ID>/
@@ -109,6 +110,10 @@ A repository appears once, even if referenced by several workspaces:
 | `skipped_units` | Unit `{path, reason}` pairs omitted by skip globs |
 | `units` | Non-skipped `.sln` and `.slnx` ledgers |
 
+`files.all` counts Git-tracked and untracked non-ignored files. Git-ignored files are
+reported separately by `files.ignored` and are excluded from the class counts, unit
+discovery, and missing-target-source count.
+
 Each unit has repository-relative `path`, `kind` (`sln` or `slnx`), effective `policy`,
 optional `reason`, `new`, and `patterns`.
 
@@ -131,4 +136,3 @@ registered workspace. `settings/<ID>.json` is never deleted by orphan cleanup.
 `repos/<ID>/manifest.json` is exactly that repository's object from the `repos` array.
 Files under `repos/<ID>/cache/` are private caches and have no cross-version compatibility
 guarantee.
-

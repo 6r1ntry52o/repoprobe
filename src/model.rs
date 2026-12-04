@@ -244,5 +244,9 @@ pub struct CachedDatabase {
     pub modified_ns: u128,
     #[serde(default)]
     pub context_key: String,
+    #[serde(default)]
+    pub analysis_version: u32,
+    #[serde(default)]
+    pub repository_files: Vec<String>,
     pub files: PatternFiles,
 }

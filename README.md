@@ -1,12 +1,16 @@
 # repoprobe
 
-`repoprobe` is a local ledger for every repository and build pattern in VS Code
-`.code-workspace` files. It records the C/C++ compile databases and clangd indexes that
-exist for each solution configuration without building or modifying the repositories.
+One place for people and AI agents to see, build and analyse every configuration of every
+repository in a VS Code workspace, and to know whether clangd can analyse them without gaps.
+
+Stage 1a implements the local ledger and `status --json`: it discovers registered
+repositories and solution profiles, records policies, and reports lazymsbuild databases,
+outside-repository inputs, clangd indexes, skipped units, and file counts. It does not yet
+build, mirror, or repair missing inputs.
 
 Windows is the primary platform; the CLI also compiles and runs on Linux. Configuration and
-caches are local. `REPOPROBE_HOME` selects the local state home, and `REPOPROBE_LAZYMSBUILD`
-selects the `lazymsbuild` executable.
+caches are local. `REPOPROBE_HOME` selects the local state home, and
+`REPOPROBE_LAZYMSBUILD` selects the `lazymsbuild` executable.
 
 ## Commands
 
@@ -40,4 +44,3 @@ cargo test
 
 `tests/fixtures/messy/gen.py` generates the synthetic multi-repository fixture used by the
 integration tests.
-

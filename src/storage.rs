@@ -117,7 +117,7 @@ pub fn all_repo_settings(root: &Path) -> Result<Vec<RepoSettings>> {
         let entry = entry?;
         let path = entry.path();
         let name = path.file_name().and_then(|x| x.to_str()).unwrap_or("");
-        if name == "settings.json" || name == "workspaces.json" {
+        if name == "settings.json" || name == "workspaces.json" || name.ends_with(".mixenc.json") {
             continue;
         }
         if path.extension().and_then(|x| x.to_str()) == Some("json") {
@@ -270,18 +270,31 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    write_bytes_atomic(path, &bytes)
+}
+
+pub fn write_json_atomic_if_changed<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    if fs::read(path).ok().as_deref() == Some(bytes.as_slice()) {
+        return Ok(());
+    }
+    write_bytes_atomic(path, &bytes)
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(value)?;
     let temp = unique_temp(path);
     let result = (|| -> Result<()> {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.write_all(b"\n")?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         replace_file(&temp, path)?;
         Ok(())
@@ -410,6 +423,7 @@ pub fn registered_workspace(file: &Path) -> RegisteredWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use tempfile::tempdir;
 
     #[test]
@@ -444,6 +458,31 @@ mod tests {
         let value: serde_json::Value = read_json(&file).unwrap();
         assert_eq!(value["value"], 2);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn repository_settings_skip_mixenc_sidecars() {
+        let temp = tempdir().unwrap();
+        let settings_dir = temp.path().join("settings");
+        fs::create_dir_all(&settings_dir).unwrap();
+        fs::write(settings_dir.join("repo.mixenc.json"), "{ malformed").unwrap();
+        fs::write(
+            settings_dir.join("repo.json"),
+            serde_json::to_vec(&RepoSettings {
+                format_version: FORMAT_VERSION,
+                id: "repo".to_string(),
+                path: temp.path().to_string_lossy().to_string(),
+                skip_folders: Vec::new(),
+                units: BTreeMap::new(),
+                patterns: BTreeMap::new(),
+                seen: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(all_repo_settings(temp.path()).unwrap().len(), 1);
+        fs::write(settings_dir.join("broken.json"), "{ malformed").unwrap();
+        assert!(all_repo_settings(temp.path()).is_err());
     }
 
     #[test]

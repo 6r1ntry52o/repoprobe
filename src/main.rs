@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use repoprobe::model::Policy;
 use repoprobe::status::{build_status, delete_orphan, discover_units, find_orphans};
@@ -112,7 +113,11 @@ fn main() {
         Ok(cli) => cli,
         Err(error) => {
             error.print().ok();
-            std::process::exit(1);
+            let code = match error.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => 0,
+                _ => 1,
+            };
+            std::process::exit(code);
         }
     };
     if let Err(error) = run(cli) {
@@ -226,12 +231,12 @@ fn workspace_add(root: &Path, file: &Path) -> Result<()> {
             println!("    {}", unit.path);
             for pattern in unit.patterns {
                 println!(
-                    "      {}  repoprobe set {} {} {} --policy hidden --reason <text>",
+                    "      {}  repoprobe set {} \"{}\" \"{}\" --policy hidden --reason <text>",
                     pattern.profile, updated.id, unit.path, pattern.profile
                 );
             }
             println!(
-                "      unit: repoprobe set {} {} --policy hidden --reason <text>",
+                "      unit: repoprobe set {} \"{}\" --policy hidden --reason <text>",
                 updated.id, unit.path
             );
         }
@@ -242,9 +247,40 @@ fn workspace_add(root: &Path, file: &Path) -> Result<()> {
 
 fn set_command(root: &Path, args: SetArgs) -> Result<()> {
     let mut settings = resolve_setting(root, &args.repo)?;
+    let units = discover_units(root, &settings, false)?;
+    // Unit paths are stored with forward slashes; accept the Windows spelling too.
+    let unit_path = args.unit.replace('\\', "/");
+    let Some(unit) = units.iter().find(|candidate| candidate.path == unit_path) else {
+        bail!(
+            "unknown unit '{}'; candidates: {}",
+            args.unit,
+            units
+                .iter()
+                .map(|candidate| candidate.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    };
+    if let Some(profile) = args.pattern.as_deref()
+        && !unit
+            .patterns
+            .iter()
+            .any(|candidate| candidate.profile == profile)
+    {
+        bail!(
+            "unknown profile '{}' for '{}'; candidates: {}",
+            profile,
+            args.unit,
+            unit.patterns
+                .iter()
+                .map(|candidate| candidate.profile.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     set_policy(
         &mut settings,
-        &args.unit,
+        &unit_path,
         args.pattern.as_deref(),
         args.policy.into(),
         args.reason,
