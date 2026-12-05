@@ -37,6 +37,31 @@
         "title": "%command.refresh%",
         "category": "repoprobe",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "repoprobe.switchPattern",
+        "title": "%command.switchPattern%",
+        "category": "repoprobe"
+      },
+      {
+        "command": "repoprobe.build",
+        "title": "%command.build%",
+        "category": "repoprobe"
+      },
+      {
+        "command": "repoprobe.makeDatabase",
+        "title": "%command.makeDatabase%",
+        "category": "repoprobe"
+      },
+      {
+        "command": "repoprobe.makeIndex",
+        "title": "%command.makeIndex%",
+        "category": "repoprobe"
+      },
+      {
+        "command": "repoprobe.cancelJob",
+        "title": "%command.cancelJob%",
+        "category": "repoprobe"
       }
     ],
     "viewsContainers": {

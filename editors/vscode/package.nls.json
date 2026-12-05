@@ -5,6 +5,11 @@
   "command.openCurrent": "Open This Window's Management Screen",
   "command.registerWorkspace": "Register Workspace",
   "command.refresh": "Refresh",
+  "command.switchPattern": "Choose Pattern",
+  "command.build": "Build Current Pattern",
+  "command.makeDatabase": "Make Database",
+  "command.makeIndex": "Make Index",
+  "command.cancelJob": "Cancel Job",
   "view.workspaces": "Workspaces",
   "view.current": "This Window's Repositories",
   "setting.path": "Path to the repoprobe executable. Leave empty to use repoprobe from PATH."

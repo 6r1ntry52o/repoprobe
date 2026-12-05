@@ -225,6 +225,7 @@ th.number, th.numeric, th.time { font-family: inherit; }
 .badge { padding: 1px 5px; border: 1px solid var(--vscode-panel-border); border-radius: 2px; color: var(--vscode-descriptionForeground); }
 .badge.warning, .mark-warning { color: var(--vscode-editorWarning-foreground); }
 .mark-good { color: var(--vscode-testing-iconPassed); }
+.mark-progress { color: var(--vscode-progressBar-background); }
 .mark-none, .muted { color: var(--vscode-descriptionForeground); }
 .mark-new { color: var(--vscode-charts-purple); }
 .active-marker { color: var(--vscode-progressBar-background); }
@@ -240,6 +241,34 @@ th.number, th.numeric, th.time { font-family: inherit; }
 code { font-family: var(--vscode-editor-font-family, monospace); }
 
 .orphans-panel { margin-top: var(--space-5); }
+.context-menu {
+  position: fixed;
+  z-index: 100;
+  display: grid;
+  min-width: 10rem;
+  padding: var(--space-1);
+  border: 1px solid var(--vscode-panel-border);
+  background: var(--vscode-menu-background, var(--vscode-editor-background));
+  box-shadow: 0 4px 14px #0006;
+}
+.context-menu button { border-color: transparent; text-align: left; background: transparent; color: var(--vscode-foreground); }
+.context-menu button:hover:not(:disabled) { background: var(--vscode-list-hoverBackground); }
+button:disabled { cursor: default; opacity: .5; }
+.jobs-band {
+  position: sticky;
+  bottom: 0;
+  z-index: 30;
+  margin: var(--space-4) calc(-1 * var(--space-5)) calc(-1 * var(--space-5));
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--vscode-panel-border);
+  background: var(--vscode-sideBar-background);
+}
+.jobs-band h2 { margin: 0 0 var(--space-2); font-size: 1em; }
+.job-row { display: flex; align-items: center; gap: var(--space-3); padding: 3px 0; }
+.job-summary { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-result { color: var(--vscode-progressBar-background); white-space: nowrap; }
+.job-succeeded .job-result { color: var(--vscode-testing-iconPassed); }
+.job-failed .job-result, .job-cancelled .job-result { color: var(--vscode-errorForeground); }
 .orphan-list { display: grid; border: 1px solid var(--vscode-panel-border); }
 .orphan-row {
   display: flex;

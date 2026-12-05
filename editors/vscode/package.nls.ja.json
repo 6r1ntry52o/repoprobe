@@ -5,6 +5,11 @@
   "command.openCurrent": "この窓の管理画面を開く",
   "command.registerWorkspace": "ワークスペースを登録",
   "command.refresh": "再読み込み",
+  "command.switchPattern": "パターンを選ぶ",
+  "command.build": "今のパターンをビルド",
+  "command.makeDatabase": "データベースを作る",
+  "command.makeIndex": "索引を作る",
+  "command.cancelJob": "ジョブを中止",
   "view.workspaces": "ワークスペース",
   "view.current": "この窓のリポ",
   "setting.path": "repoprobe 実行ファイルのパス。空欄なら PATH の repoprobe を使います。"

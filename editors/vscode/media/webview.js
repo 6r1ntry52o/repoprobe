@@ -162,7 +162,17 @@
     }
     const breadcrumb = button(label("workspaces"), () => post("back"), "link-button");
     const actions = node("div", "toolbar-actions");
-    actions.append(breadcrumb, node("span", "", "＞"), button(label("refresh"), () => post("refresh"), "secondary"));
+    const targets = operationRows(model.rows);
+    const switchButton = button(label("switch"), () => operate("switch", model.rows), "secondary");
+    switchButton.disabled = targets.length !== 1;
+    const buildButton = button(label("build"), () => operate("build", model.rows), "secondary");
+    const databaseButton = button(label("makeDatabase"), () => operate("db", model.rows), "secondary");
+    const indexButton = button(label("makeIndex"), () => operate("index", model.rows), "secondary");
+    for (const element of [buildButton, databaseButton, indexButton]) element.disabled = targets.length === 0;
+    actions.append(
+      breadcrumb, node("span", "", "＞"), switchButton, buildButton, databaseButton, indexButton,
+      button(label("refresh"), () => post("refresh"), "secondary")
+    );
     const titlebar = node("header", "toolbar");
     titlebar.append(node("h1", "", model.workspace.name), actions);
     fragment.append(titlebar);
@@ -171,7 +181,7 @@
     toolbar.append(node("span", "summary", `${label("target")} ${number(model.targetCount)}/${number(model.patternCount)}・${label("hidden")} ${number(model.hiddenCount)}`));
     addFilter(toolbar, "targetOnly", label("targetOnly"));
     addFilter(toolbar, "showHidden", label("showHidden"));
-    fragment.append(toolbar, renderTable(model));
+    fragment.append(toolbar, renderTable(model), renderJobs(state.data?.jobs ?? []));
     app.replaceChildren(fragment);
   }
 
@@ -251,6 +261,7 @@
       row.append(td);
     });
     row.addEventListener("click", (event) => selectRow(event, rowModel.key, index, rows));
+    row.addEventListener("contextmenu", (event) => openContextMenu(event, rowModel, index, rows));
     row.addEventListener("keydown", (event) => rowKeydown(event, rowModel, index, rows));
     body.append(row);
     if (detailKey === rowModel.key) body.append(detailRow(rowModel));
@@ -295,7 +306,91 @@
     } else if (event.key === "Escape") {
       detailKey = null;
       renderManagement();
+    } else if (event.key === "s" || event.key === "S") {
+      event.preventDefault();
+      if (operationRows(rows).length === 1) operate("switch", rows);
+    } else if (event.key === "b" || event.key === "B") {
+      event.preventDefault();
+      operate("build", rows);
+    } else if (event.key === "d" || event.key === "D") {
+      event.preventDefault();
+      operate("db", rows);
+    } else if (event.key === "i" || event.key === "I") {
+      event.preventDefault();
+      operate("index", rows);
+    } else if (event.key === "F5") {
+      event.preventDefault();
+      post("refresh");
     }
+  }
+
+  function operationRows(rows) {
+    if (selected.size > 0) return rows.filter((row) => selected.has(row.key));
+    const focusedRow = rows[focused];
+    return focusedRow ? [focusedRow] : [];
+  }
+
+  function operate(operation, rows) {
+    let targets = operationRows(rows);
+    if (operation === "switch") targets = targets.slice(0, 1);
+    post("operation", { operation, rows: targets.map((row) => ({
+      repoId: row.repoId,
+      unitPath: row.unitPath,
+      patternProfile: row.patternProfile
+    })) });
+  }
+
+  function openContextMenu(event, rowModel, index, rows) {
+    event.preventDefault();
+    if (!selected.has(rowModel.key)) {
+      selected = new Set([rowModel.key]);
+      anchor = index;
+      focused = index;
+    }
+    document.querySelector(".context-menu")?.remove();
+    const menu = node("div", "context-menu");
+    menu.style.left = `${event.clientX}px`;
+    menu.style.top = `${event.clientY}px`;
+    [
+      ["switch", label("switch")],
+      ["build", label("build")],
+      ["db", label("makeDatabase")],
+      ["index", label("makeIndex")]
+    ].forEach(([operation, text]) => {
+      const item = button(text, () => {
+        menu.remove();
+        operate(operation, rows);
+      });
+      if (operation === "switch" && operationRows(rows).length !== 1) item.disabled = true;
+      menu.append(item);
+    });
+    document.body.append(menu);
+    const close = () => menu.remove();
+    window.addEventListener("click", close, { once: true });
+  }
+
+  function renderJobs(jobs) {
+    const section = node("section", "jobs-band");
+    if (jobs.length === 0) {
+      section.hidden = true;
+      return section;
+    }
+    section.append(node("h2", "", label("jobs")));
+    for (const job of jobs) {
+      const row = node("div", `job-row job-${job.state}`);
+      const summary = node("span", "job-summary", `${job.repoName}・${job.unit}・${job.profile}・${job.kind === "db" ? "DB" : job.kind === "build" ? "ビルド" : "索引"}`);
+      const result = node(job.state === "queued" || job.state === "running" ? "span" : "button",
+        `job-result ${job.log ? "link-button" : ""}`,
+        job.state === "queued" || job.state === "running"
+          ? `… ${job.progress}・${job.elapsed}`
+          : `${job.result}・${job.elapsed}`);
+      result.title = job.detail;
+      if (job.log && job.state !== "queued" && job.state !== "running") result.addEventListener("click", () => post("openLog", { path: job.log }));
+      row.append(summary, result);
+      if (job.state === "queued" || job.state === "running") row.append(button(label("cancel"), () => post("cancelJob", { jobId: job.id }), "secondary"));
+      section.append(row);
+    }
+    return section;
   }
 
   function detailRow(rowModel) {
@@ -339,6 +434,12 @@
     }
     if (state.screen === "management") renderManagement();
     else renderList();
+  });
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "F5" && state?.screen === "management") {
+      event.preventDefault();
+      post("refresh");
+    }
   });
   post("ready");
 }());

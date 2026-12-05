@@ -11,6 +11,11 @@ async function run() {
   await vscode.commands.executeCommand("repoprobe.openWorkspaces");
   await vscode.commands.executeCommand("repoprobe.refresh");
   assert.ok(vscode.window.tabGroups.all.flatMap((group) => group.tabs).some((tab) => tab.label === "repoprobe"));
+  const commands = await vscode.commands.getCommands(true);
+  for (const command of [
+    "repoprobe.switchPattern", "repoprobe.build", "repoprobe.makeDatabase",
+    "repoprobe.makeIndex", "repoprobe.cancelJob"
+  ]) assert.ok(commands.includes(command), `missing command: ${command}`);
 }
 
 module.exports = { run };

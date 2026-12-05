@@ -27,6 +27,32 @@ export interface IndexSummary {
   at: string;
 }
 
+export type JobState = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type JobKind = "db" | "build" | "index";
+
+export interface Job {
+  format_version: number;
+  id: string;
+  kind: JobKind;
+  repo: string;
+  repo_path?: string;
+  unit: string;
+  profile: string;
+  state: JobState;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  progress?: {
+    percentage?: number | null;
+    done?: number | null;
+    total?: number | null;
+    message?: string | null;
+  } | null;
+  result?: Record<string, unknown> | null;
+  error?: string | null;
+  log?: string | null;
+}
+
 export interface PatternStatus {
   configuration: string;
   platform: string;
@@ -99,6 +125,7 @@ export interface Status {
   workspaces: WorkspaceStatus[];
   repos: RepoStatus[];
   orphans: Orphan[];
+  jobs?: Job[];
 }
 
 export interface WorkspaceListRow {
@@ -115,7 +142,7 @@ export interface WorkspaceListRow {
 
 export interface Cell {
   text: string;
-  mark: "good" | "warning" | "bad" | "none" | "new";
+  mark: "good" | "warning" | "bad" | "none" | "new" | "progress";
   title?: string;
 }
 
@@ -324,6 +351,146 @@ function basename(path: string): string {
   return path.replace(/\\/g, "/").split("/").filter(Boolean).at(-1) ?? path;
 }
 
+export function repositoryForPath(status: Status, workspaceFile: string | undefined, file: string): { repo: RepoStatus; name: string } | undefined {
+  const workspace = workspaceFile === undefined ? undefined : status.workspaces.find((item) =>
+    normalizePathForComparison(item.file) === normalizePathForComparison(workspaceFile)
+  );
+  const folders = workspace?.folders ?? [];
+  const needle = normalizePathForComparison(file);
+  let best: { folder: WorkspaceFolder; repo: RepoStatus } | undefined;
+  for (const folder of folders) {
+    const root = normalizePathForComparison(folder.path);
+    if (needle !== root && !needle.startsWith(`${root}\\`) && !needle.startsWith(`${root}/`)) continue;
+    const repo = folder.repo === null ? undefined : status.repos.find((candidate) => candidate.id === folder.repo);
+    if (repo && (!best || root.length > normalizePathForComparison(best.folder.path).length)) best = { folder, repo };
+  }
+  return best === undefined ? undefined : { repo: best.repo, name: best.folder.name || basename(best.repo.path) };
+}
+
+function elapsedSeconds(job: Job, now = Date.now()): number {
+  const start = Date.parse(job.started_at ?? job.created_at);
+  const end = job.finished_at === null ? now : Date.parse(job.finished_at);
+  return Math.max(0, Math.floor((end - start) / 1000));
+}
+
+export function formatElapsed(seconds: number): string {
+  const value = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.floor((value % 3600) / 60);
+  const rest = value % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`
+    : `${minutes}:${String(rest).padStart(2, "0")}`;
+}
+
+export function jobProgress(job: Job, now = Date.now()): string {
+  if (job.state === "queued") return "待ち";
+  const percentage = job.progress?.percentage;
+  return typeof percentage === "number" ? `${Math.max(0, Math.min(100, Math.round(percentage)))}%` : formatElapsed(elapsedSeconds(job, now));
+}
+
+export function jobCell(job: Job, now = Date.now()): Cell {
+  return {
+    text: `… ${jobProgress(job, now)}`,
+    mark: "progress",
+    title: job.progress?.message ?? undefined
+  } as Cell;
+}
+
+export interface JobBandRow {
+  id: string;
+  repoName: string;
+  unit: string;
+  profile: string;
+  kind: JobKind;
+  state: JobState;
+  result: string;
+  progress: string;
+  elapsed: string;
+  detail: string;
+  log: string | null;
+}
+
+export function jobBandRows(status: Status, jobs: Job[], now = Date.now()): JobBandRow[] {
+  const repos = new Map(status.repos.map((repo) => [repo.id, basename(repo.path)]));
+  return jobs.map((job) => {
+    const warning = typeof job.result?.publish_error === "string" ? job.result.publish_error : null;
+    const failed = job.state === "failed" ? job.error?.split(/\r?\n/, 1)[0] ?? "失敗" : job.error ?? "";
+    const result = job.state === "succeeded" ? `✓${warning ? ` ${warning}` : ""}`
+      : job.state === "failed" ? `✕ ${failed}`
+        : job.state === "cancelled" ? "✕ 中止" : "…";
+    return {
+      id: job.id,
+      repoName: repos.get(job.repo) ?? job.repo,
+      unit: job.unit,
+      profile: job.profile,
+      kind: job.kind,
+      state: job.state,
+      result,
+      progress: jobProgress(job, now),
+      elapsed: formatElapsed(elapsedSeconds(job, now)),
+      detail: warning ?? failed,
+      log: typeof job.log === "string" ? job.log : null
+    };
+  });
+}
+
+export interface PatternQuickPickItem {
+  label: string;
+  description: string;
+  repoId: string;
+  unit: string;
+  profile: string;
+  active: boolean;
+}
+
+function indexDescription(pattern: PatternStatus): string {
+  if (pattern.index === null) return "- 索引 無し";
+  return pattern.index.state === "stale" ? "! 索引 古い" : "✓ 索引 済";
+}
+
+export function patternQuickPickItems(status: Status, repoId: string, jobs: Job[] = []): PatternQuickPickItem[] {
+  const repo = status.repos.find((item) => item.id === repoId);
+  if (!repo) return [];
+  const activeJobs = jobs.filter((job) => job.repo === repoId && (job.state === "queued" || job.state === "running"));
+  const rows: PatternQuickPickItem[] = [];
+  for (const unit of repo.units) {
+    const sorted = [...unit.patterns].sort((left, right) =>
+      left.configuration.localeCompare(right.configuration, "en", { sensitivity: "base" }) ||
+      left.platform.localeCompare(right.platform, "en", { sensitivity: "base" })
+    );
+    for (const pattern of sorted) {
+      if (pattern.policy === "hidden" || pattern.policy === "excluded") continue;
+      const job = activeJobs.find((item) => item.unit === unit.path && item.profile === pattern.profile && item.kind === "index");
+      const description = job ? `… 索引 ${jobProgress(job)}` : pattern.db === null ? "- DB 無し" : indexDescription(pattern);
+      rows.push({
+        label: `${pattern.active ? "▶ " : "  "}${basename(unit.path)}  ${pattern.profile}`,
+        description,
+        repoId,
+        unit: unit.path,
+        profile: pattern.profile,
+        active: pattern.active
+      });
+    }
+  }
+  return rows;
+}
+
+export function statusBarText(status: Status, repoId: string, jobs: Job[] = [], repositoryName?: string): string {
+  const repo = status.repos.find((item) => item.id === repoId);
+  if (!repo) return "";
+  const job = jobs.find((item) => item.repo === repoId && (item.state === "queued" || item.state === "running"));
+  const name = repositoryName ?? basename(repo.path);
+  if (job) {
+    const kind = job.kind === "db" ? "DB" : job.kind === "build" ? "ビルド" : "索引";
+    return `$(sync~spin) ${name}  ${kind} ${jobProgress(job)}`;
+  }
+  const active = repo.units.flatMap((unit) => unit.patterns.map((pattern) => ({ unit, pattern }))).find(({ pattern }) => pattern.active);
+  if (!active) return `$(symbol-structure) ${name}  - 索引 無し`;
+  const unit = basename(active.unit.path).replace(/\.slnx?$/i, "");
+  return `$(symbol-structure) ${name}  ${unit} ${active.pattern.profile}  ${indexDescription(active.pattern)}`;
+}
+
 function outsideText(files: PatternFiles | null): string {
   if (!files) return "-";
   return ["registered", "toolchain", "sdk", "other"]
@@ -361,7 +528,9 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
     : { text: formatNumber(pattern.files.translation_units), mark: "none", title: `翻訳単位 ${formatNumber(pattern.files.translation_units)}・読まれるヘッダは後の段で数える・${outsideText(pattern.files)}` };
   const index: Cell = pattern.index === null
     ? { text: "-", mark: "none" }
-    : { text: `✓ ${formatTime(pattern.index.at)}`, mark: "good" };
+    : pattern.index.state === "stale"
+      ? { text: "! 古い", mark: "warning" }
+      : { text: `✓ 済 ${formatTime(pattern.index.at)}`, mark: "good" };
   return [
     { text: "repo", mark: "none" },
     { text: sameUnit ? "" : unit.path, mark: "none" },
@@ -420,7 +589,12 @@ function heading(folder: WorkspaceFolder, repo: RepoStatus | undefined): RepoHea
   };
 }
 
-export function managementModel(status: Status, workspaceFile: string, filters: ManagementFilters = { targetOnly: false, showHidden: false }): ManagementModel {
+export function managementModel(
+  status: Status,
+  workspaceFile: string,
+  filters: ManagementFilters = { targetOnly: false, showHidden: false },
+  jobs: Job[] = status.jobs ?? []
+): ManagementModel {
   const workspace = status.workspaces.find((item) => normalizePathForComparison(item.file) === normalizePathForComparison(workspaceFile));
   if (!workspace) throw new Error(`workspace is not registered: ${workspaceFile}`);
   const repos = repoMap(status);
@@ -449,6 +623,12 @@ export function managementModel(status: Status, workspaceFile: string, filters: 
         if ((filters.targetOnly && !effectiveTarget) || (hidden && !filters.showHidden)) continue;
         const cells = patternCells(pattern, unit, previous);
         cells[0] = { text: previous === undefined ? folder.name || basename(folder.path) : "", mark: "none" };
+        for (const [kind, column] of [["build", 5], ["db", 6], ["index", 9]] as const) {
+          const job = jobs.find((item) => item.repo === repo.id && item.unit === unit.path &&
+            item.profile === pattern.profile && item.kind === kind &&
+            (item.state === "queued" || item.state === "running"));
+          if (job) cells[column] = jobCell(job);
+        }
         rows.push({
           key: `${repo.id}\0${unit.path}\0${pattern.profile}`,
           repoId: repo.id,

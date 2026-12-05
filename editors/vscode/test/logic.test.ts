@@ -4,11 +4,16 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   currentRepoRows,
+  jobBandRows,
+  jobCell,
   japaneseOrphanReason,
   formatSize,
   formatTime,
   managementModel,
+  patternQuickPickItems,
   parseStatus,
+  repositoryForPath,
+  statusBarText,
   workspaceList
 } from "../src/logic";
 
@@ -161,6 +166,59 @@ test("current repository rows show active pattern and moved repository path", ()
   assert.equal(rows[0]?.pattern, "XX.sln Debug|x64");
   assert.equal(rows[0]?.active, true);
   assert.equal(rows[0]?.moved, true);
+});
+
+test("builds job cell and band rows for running and finished jobs", () => {
+  const now = Date.parse("2026-12-05T22:20:00+09:00");
+  const running = {
+    format_version: 1, id: "running", kind: "index" as const, repo: "repo-a",
+    unit: "XX.sln", profile: "Debug|x64", state: "running" as const,
+    created_at: "2026-12-05T22:19:00+09:00", started_at: "2026-12-05T22:19:18+09:00",
+    finished_at: null, progress: { percentage: 37 }, result: null, error: null, log: "C:\\job.log"
+  };
+  assert.equal(jobCell(running, now).text, "… 37%");
+  const finished = {
+    ...running, id: "finished", kind: "build" as const, state: "succeeded" as const,
+    finished_at: "2026-12-05T22:19:45+09:00",
+    result: { publish_error: "書けませんでした" }
+  };
+  const rows = jobBandRows(status, [running, finished], now);
+  assert.equal(rows[0]?.progress, "37%");
+  assert.equal(rows[0]?.elapsed, "0:42");
+  assert.equal(rows[1]?.result, "✓ 書けませんでした");
+  assert.equal(rows[1]?.detail, "書けませんでした");
+});
+
+test("status bar and quick picks use active patterns, order, skipped policies, and marks", () => {
+  assert.equal(
+    statusBarText(status, "repo-a"),
+    "$(symbol-structure) 共有  XX Debug|x64  ✓ 索引 済"
+  );
+  const running = {
+    format_version: 1, id: "running", kind: "index" as const, repo: "repo-a",
+    unit: "XX.sln", profile: "Debug|x64", state: "running" as const,
+    created_at: "2026-12-05T22:19:00+09:00", started_at: "2026-12-05T22:19:18+09:00",
+    finished_at: null, progress: { percentage: 37 }, result: null, error: null, log: null
+  };
+  assert.equal(statusBarText(status, "repo-a", [running]), "$(sync~spin) 共有  索引 37%");
+  const items = patternQuickPickItems(status, "repo-a", [running]);
+  assert.deepEqual(items.map((item) => item.label), [
+    "▶ XX.sln  Debug|x64",
+    "  XX.sln  Debug|x86",
+    "  Hidden.sln  Debug|x64"
+  ]);
+  assert.equal(items[0]?.description, "… 索引 37%");
+  assert.equal(items[1]?.description, "- DB 無し");
+});
+
+test("finds the longest registered repository path for a file on Windows", () => {
+  const copy = structuredClone(status);
+  copy.workspaces[0]!.folders.push({
+    name: "nested", path: "C:\\src\\共有\\nested", repo: "repo-b"
+  });
+  const match = repositoryForPath(copy, copy.workspaces[0]!.file, "c:\\SRC\\共有\\NESTED\\main.cpp");
+  assert.equal(match?.repo.id, "repo-b");
+  assert.equal(repositoryForPath(copy, copy.workspaces[0]!.file, "C:\\outside\\file.cpp"), undefined);
 });
 
 test("rejects unsupported contract versions", () => {

@@ -64,5 +64,17 @@
   "No status": "状態なし",
   "Delete {0} ({1})? This cannot be undone.": "{0}（{1}）を消しますか？この操作は取り消せません。",
   "This workspace is not registered with repoprobe. Register it?": "このワークスペースは repoprobe に登録されていません。登録しますか？",
-  "This window's workspace is not registered.": "この窓のワークスペースは登録されていません。"
+  "This window's workspace is not registered.": "この窓のワークスペースは登録されていません。",
+  "Switch": "切り替え",
+  "Make database": "DB を作る",
+  "Make index": "索引を作る",
+  "Jobs": "ジョブ",
+  "Cancel": "中止",
+  "Queued": "待ち",
+  "Open log": "ログを開く",
+  "Switch one pattern at a time.": "切り替えは 1 つのパターンだけです。",
+  "Choose a pattern ({0})": "パターンを選ぶ（{0}）",
+  "No patterns to choose.": "選べるパターンがありません。",
+  "The active file is not in a registered repository.": "今のファイルは登録したリポジトリにありません。",
+  "Cancel a job": "ジョブを中止"
 }

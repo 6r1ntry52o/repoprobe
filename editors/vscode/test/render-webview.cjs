@@ -56,6 +56,7 @@ fs.mkdirSync(outDir, { recursive: true });
 const orphans = status.orphans.map((orphan) => ({ ...orphan, sizeText: logic.formatSize(orphan.size) }));
 const orphanTotal = logic.formatSize(status.orphans.reduce((total, orphan) => total + orphan.size, 0));
 const common = { type: "state", strings, error: undefined, loading: false };
+const jobs = status.jobs ?? [];
 page("list.html", {
   ...common, screen: "list",
   data: { workspaceRows: logic.workspaceList(status, workspaceFile), orphans, orphanTotal, model: undefined }
@@ -63,7 +64,13 @@ page("list.html", {
 for (const [name, filters] of [["manage.html", { targetOnly: false, showHidden: false }], ["manage-hidden.html", { targetOnly: false, showHidden: true }]]) {
   page(name, {
     ...common, screen: "management",
-    data: { workspaceRows: [], orphans, orphanTotal, model: logic.managementModel(status, workspaceFile, filters) }
+    data: {
+      workspaceRows: [],
+      orphans,
+      orphanTotal,
+      model: logic.managementModel(status, workspaceFile, filters, jobs),
+      jobs: logic.jobBandRows(status, jobs)
+    }
   });
 }
 console.log("strings", Object.keys(strings).length, "->", outDir);
