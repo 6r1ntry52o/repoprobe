@@ -13,8 +13,10 @@ use tempfile::tempdir;
 struct Fixture {
     _temp: tempfile::TempDir,
     home: PathBuf,
+    repo: PathBuf,
     lazy: PathBuf,
     pid_file: PathBuf,
+    calls_file: PathBuf,
 }
 
 impl Fixture {
@@ -58,11 +60,13 @@ impl Fixture {
         .to_string();
         let ps1 = temp.path().join("fake-lazymsbuild.ps1");
         let pid_file = temp.path().join("fake-child.pid");
+        let calls_file = temp.path().join("fake-calls.log");
         fs::write(
             &ps1,
             format!(
                 r#"
 $Arguments = @($args)
+($Arguments -join ' ') | Add-Content -Encoding utf8 $env:REPOPROBE_FAKE_CALLS
 if ($Arguments -contains '--version') {{ Write-Output 'fake lazymsbuild 1'; exit 0 }}
 if ($Arguments -contains 'status') {{ Write-Output '{status}'; exit 0 }}
 if ($Arguments -contains 'path') {{
@@ -71,7 +75,11 @@ if ($Arguments -contains 'path') {{
 }}
 if ($Arguments -contains 'switch') {{
   if ($env:REPOPROBE_FAKE_SWITCH_REFUSE -eq '1') {{
-    Write-Output '{{"solution":{solution},"profile":"Debug|x64","database":"C:\\state\\compile_commands.json","database_exists":true,"published":null,"clangd_config":null,"clangd_config_error":"config warning","index":null,"restart_clangd":false}}'
+    if ($env:REPOPROBE_FAKE_SWITCH_PER_CONFIGURATION -eq '1') {{
+      Write-Output '{{"solution":{solution},"profile":"Debug|x64","database":"C:\\state\\compile_commands.json","database_exists":true,"published":null,"clangd_config":"C:\\state\\clangd.json","clangd_config_error":null,"index":"per-configuration","restart_clangd":true}}'
+      exit 1
+    }}
+    Write-Output '{{"solution":{solution},"profile":"Debug|x64","database":"C:\\state\\compile_commands.json","database_exists":true,"published":null,"clangd_config":null,"clangd_config_error":"config warning","index":"shared","restart_clangd":false}}'
     exit 1
   }}
   Write-Output '{{"solution":{solution},"profile":"Debug|x64","database":"C:\\state\\compile_commands.json","database_exists":true,"published":"C:\\repo\\compile_commands.json","clangd_config":"C:\\state\\clangd.json","clangd_config_error":null,"index":null,"restart_clangd":true}}'
@@ -80,8 +88,16 @@ if ($Arguments -contains 'switch') {{
 if (-not ($Arguments -contains 'sync') -and -not ($Arguments -contains 'build')) {{ Write-Error 'unexpected fake lazymsbuild command'; exit 1 }}
 if ($env:REPOPROBE_FAKE_OLD -eq '1') {{ Write-Error 'unknown argument --keep-active'; exit 2 }}
 $PID | Out-File -Encoding ascii $env:REPOPROBE_FAKE_PID
-Start-Sleep -Milliseconds 5000
+if ($env:REPOPROBE_FAKE_FAST -eq '1') {{ Start-Sleep -Milliseconds 100 }} else {{ Start-Sleep -Milliseconds 5000 }}
 if ($env:REPOPROBE_FAKE_FAIL -eq '1') {{ Write-Error 'fake failure'; exit 1 }}
+if ($env:REPOPROBE_FAKE_PUBLISH_REFUSAL -eq '1') {{
+  Write-Output '{{"state":"succeeded","exit_code":1,"errors":0,"warnings":0,"entries":4,"published":false,"publish_error":"foreign database","notes":[],"log":null}}'
+  exit 1
+}}
+if ($env:REPOPROBE_FAKE_JSON_FAILED -eq '1') {{
+  Write-Output '{{"state":"failed","exit_code":0,"errors":1,"warnings":0,"entries":null,"published":null,"publish_error":null,"notes":[],"log":null}}'
+  exit 0
+}}
 Write-Output '{{"state":"succeeded","exit_code":0,"errors":0,"warnings":2,"entries":4,"notes":["done"],"log":null}}'
 "#,
                 status = status.replace('\'', "''"),
@@ -101,8 +117,10 @@ Write-Output '{{"state":"succeeded","exit_code":0,"errors":0,"warnings":2,"entri
         Self {
             _temp: temp,
             home,
+            repo,
             lazy,
             pid_file,
+            calls_file,
         }
     }
 
@@ -111,8 +129,36 @@ Write-Output '{{"state":"succeeded","exit_code":0,"errors":0,"warnings":2,"entri
         command
             .env("REPOPROBE_HOME", &self.home)
             .env("REPOPROBE_LAZYMSBUILD", &self.lazy)
-            .env("REPOPROBE_FAKE_PID", &self.pid_file);
+            .env("REPOPROBE_FAKE_PID", &self.pid_file)
+            .env("REPOPROBE_FAKE_CALLS", &self.calls_file);
         command
+    }
+
+    fn warm_lazy_cache(&self) {
+        let folder = self._temp.path().join("profiles/Debug-x64");
+        let cache = serde_json::json!({
+            "key": "warm",
+            "database_key": "warm",
+            "status": {
+                "solutions": [{
+                    "path": self.repo.join("Demo.sln"),
+                    "profiles": [{
+                        "profile": "Debug|x64",
+                        "active": false,
+                        "database_exists": false,
+                        "entries": 0,
+                        "coverage": {"covered": 0, "total": 0},
+                        "folder": folder
+                    }]
+                }]
+            },
+            "path": null
+        });
+        fs::write(
+            self.home.join("repos/repo/cache/lazymsbuild.json"),
+            serde_json::to_vec_pretty(&cache).unwrap(),
+        )
+        .unwrap();
     }
 
     fn output(&self, args: &[&str]) -> Output {
@@ -311,4 +357,96 @@ fn switch_refusal_still_prints_documented_result() {
             .unwrap()
             .contains("config warning")
     );
+}
+
+#[test]
+fn per_configuration_switch_tolerates_foreign_published_database() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .env("REPOPROBE_FAKE_SWITCH_REFUSE", "1")
+        .env("REPOPROBE_FAKE_SWITCH_PER_CONFIGURATION", "1")
+        .args(["switch", "repo", "Demo.sln", "Debug|x64", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["published"], false);
+    let message = result["message"].as_str().unwrap();
+    assert!(message.contains("not copied to the repository root"));
+    assert!(message.contains("clangd is not affected"));
+    assert!(message.contains("switch --force overwrites"));
+}
+
+#[test]
+fn per_configuration_prepare_queues_when_publish_is_refused() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .env("REPOPROBE_FAKE_SWITCH_REFUSE", "1")
+        .env("REPOPROBE_FAKE_SWITCH_PER_CONFIGURATION", "1")
+        .args([
+            "switch",
+            "repo",
+            "Demo.sln",
+            "Debug|x64",
+            "--prepare",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["jobs"].as_array().unwrap().len(), 2);
+    successful(fixture.output(&["cancel", "--all", "--json"]));
+}
+
+#[test]
+fn queue_uses_warm_lazymsbuild_cache_without_status() {
+    let fixture = Fixture::new();
+    fixture.warm_lazy_cache();
+    let queued =
+        successful(fixture.queue_output(&["db", "repo", "Demo.sln", "Debug|x64", "--json"]));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fixture.calls_file.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let calls = fs::read_to_string(&fixture.calls_file).unwrap();
+    assert!(!calls.lines().any(|line| line.contains("status")));
+    successful(fixture.output(&["cancel", queued["id"].as_str().unwrap(), "--json"]));
+}
+
+#[test]
+fn successful_json_state_overrides_nonzero_job_exit() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .env("REPOPROBE_FAKE_FAST", "1")
+        .env("REPOPROBE_FAKE_PUBLISH_REFUSAL", "1")
+        .args(["db", "repo", "Demo.sln", "Debug|x64", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let job: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(job["state"], "succeeded");
+    assert_eq!(job["result"]["exit_code"], 1);
+    assert_eq!(job["result"]["published"], false);
+    assert_eq!(job["result"]["publish_error"], "foreign database");
+}
+
+#[test]
+fn failed_json_state_overrides_zero_job_exit() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .env("REPOPROBE_FAKE_FAST", "1")
+        .env("REPOPROBE_FAKE_JSON_FAILED", "1")
+        .args(["build", "repo", "Demo.sln", "Debug|x64", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let job: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(job["state"], "failed");
+    assert_eq!(job["result"]["state"], "failed");
+    assert_eq!(job["result"]["exit_code"], 0);
 }

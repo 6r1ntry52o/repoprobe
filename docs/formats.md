@@ -171,11 +171,18 @@ backslashes; profiles are `Configuration|Platform`.
 The database/publication/config fields and message are normalized from lazymsbuild's
 switch JSON. `database` and `published` indicate the selected profile's database state.
 If lazymsbuild exits 1 after switching because a foreign `compile_commands.json` prevents
-publication, repoprobe prints this result (including with `--json`) with `published: false`,
-explains that `lazymsbuild switch --force` is required, and exits 1. A
-`clangd_config_error` is appended to `message`.
+publication, repoprobe prints this result (including with `--json`) with `published: false`.
+For a `per-configuration` index, a non-null `clangd_config`, and no `clangd_config_error`,
+the switch is successful because clangd reads the profile-folder database; repoprobe exits
+0, explains that clangd is unaffected and that `lazymsbuild switch --force` overwrites the
+foreign file, and still processes `--prepare`. Shared-index refusal or any
+`clangd_config_error` exits 1. A `clangd_config_error` is appended to `message`.
 `--prepare` queues a database job first when needed, then an index job when the index is
 missing or stale. Queuing does not delay the switch result.
+
+Warm `db`, `build`, `index`, and `switch` operations resolve units and profiles from the
+cached lazymsbuild status. They check `compile_commands.json` directly in the cached
+profile `folder`; only a cache miss refreshes `status --all-solutions`.
 
 `repoprobe db|build|index <repo> <unit> <profile> [--rebuild] [--wait] [--json]`
 queues one job. `--rebuild` applies only to `build`. Without `--wait`, the JSON form is a
@@ -214,11 +221,15 @@ are atomic. A job has this public shape:
 ```
 
 Terminal states are `succeeded`, `failed`, and `cancelled`. Database/build results contain
-`state`, `exit_code`, `errors`, `warnings`, optional `entries`, up to five `notes`, and
-lazymsbuild's `log`. Index results contain `files`, `seconds`, and `clangd` (`path` and
-`version`). Private `.lock`, `.worker`, and `.cancel` files coordinate process hand-over
-and cancellation and are not part of the public job JSON. A non-zero lazymsbuild exit
-still stores the database/build `result`; `error` is its one-line failure summary.
+`state`, `exit_code`, `errors`, `warnings`, optional `entries`, up to five `notes`,
+lazymsbuild's `log`, and `published`/`publish_error` when supplied by lazymsbuild. Index
+results contain `files`, `seconds`, and `clangd` (`path` and `version`). Private `.lock`,
+`.worker`, and `.cancel` files coordinate process hand-over and cancellation and are not
+part of the public job JSON. For database/build jobs, the lazymsbuild JSON `state` decides
+success: `succeeded` remains a successful job even with a non-zero process exit, while a
+publish error is only a result warning. A non-success state fails even when the process
+exits zero. Missing or unreadable JSON with a non-zero exit also fails. Failed jobs retain
+their `result`; `error` is the one-line failure summary.
 
 A successful repoprobe index also writes
 `<database folder>\.cache\clangd\repoprobe-index.json`:
@@ -236,6 +247,10 @@ A successful repoprobe index also writes
 `database_modified_ns` is the modification time of `compile_commands.json` when the
 index job starts. The marker is intentionally next to the shared clangd index because
 clangd may retain unchanged shards across a database sync.
+An unsupported marker format is ignored with a warning on stderr; it does not prevent
+`status` from reporting the rest of the repository. `repos/<ID>/cache/indexes.json`
+caches shard count and newest-shard data by the index-folder, marker, and database
+modification times, so unchanged status calls do not rescan every shard.
 
 `repoprobe jobs [--all] [--json]` reads only `run/jobs`. It returns queued/running jobs and
 jobs finished in the last 10 minutes. `--all` returns every retained job. The text form is

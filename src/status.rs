@@ -78,6 +78,23 @@ struct TotalsCache {
     cpp_sources_not_in_any_target_database: usize,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct IndexCache {
+    format_version: u32,
+    #[serde(default)]
+    indexes: BTreeMap<String, CachedIndex>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CachedIndex {
+    index_modified_ns: u128,
+    marker_modified_ns: u128,
+    database_modified_ns: u128,
+    files: usize,
+    latest_ns: u128,
+    at: String,
+}
+
 impl SkipGlobs {
     fn new(patterns: &[String]) -> Result<Self> {
         let mut builder = GlobSetBuilder::new();
@@ -325,7 +342,7 @@ fn status_repo(
                     (None, None)
                 };
                 let split = profile.profile.split_once('|');
-                let index = summarize_index(&database_path)?;
+                let index = summarize_index(&database_path, &cache_dir)?;
                 patterns.push(PatternStatus {
                     configuration: split.map(|x| x.0).unwrap_or(&profile.profile).to_string(),
                     platform: split.map(|x| x.1).unwrap_or_default().to_string(),
@@ -645,6 +662,38 @@ fn lazy_status(
         },
     )?;
     Ok(status)
+}
+
+pub(crate) fn cached_profile_folder(
+    root: &Path,
+    settings: &RepoSettings,
+    unit: &str,
+    profile: &str,
+) -> Option<PathBuf> {
+    let cache_file = root
+        .join("repos")
+        .join(&settings.id)
+        .join("cache/lazymsbuild.json");
+    let cache: LazyCache = read_json(&cache_file).ok()?;
+    let status = cache.status?;
+    for solution in status.solutions {
+        let solution_path = PathBuf::from(&solution.path);
+        let repo = Path::new(&settings.path);
+        let relative = if path_under(&solution_path, repo) {
+            slash_relative(repo, &solution_path)
+        } else {
+            relative_display(&solution_path)
+        };
+        if relative == unit
+            && let Some(found) = solution
+                .profiles
+                .into_iter()
+                .find(|candidate| candidate.profile == profile)
+        {
+            return Some(PathBuf::from(found.folder));
+        }
+    }
+    None
 }
 
 /// Marks the editor's pattern: the solution and profile `lazymsbuild path` reports. lazymsbuild
@@ -1077,72 +1126,109 @@ fn program_files_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-fn summarize_index(database: &Path) -> Result<Option<IndexSummary>> {
+fn summarize_index(database: &Path, cache_dir: &Path) -> Result<Option<IndexSummary>> {
     let folder = database.parent().context("database has no parent")?;
     let index = folder.join(".cache/clangd/index");
-    let mut files = 0;
-    let mut latest = SystemTime::UNIX_EPOCH;
-    if index.exists() {
-        for entry in walkdir::WalkDir::new(&index).into_iter().flatten() {
-            if entry.file_type().is_file()
-                && entry
-                    .path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("idx"))
-            {
-                files += 1;
-                if let Ok(metadata) = entry.metadata()
-                    && let Ok(time) = metadata.modified()
+    let marker_path = folder.join(".cache/clangd/repoprobe-index.json");
+    let index_modified_ns = metadata_modified_ns(&index);
+    let marker_modified_ns = metadata_modified_ns(&marker_path);
+    let database_modified_ns = metadata_modified_ns(database);
+    let key = display_path(database);
+    let cache_file = cache_dir.join("indexes.json");
+    let mut cache: IndexCache = if cache_file.exists() {
+        read_json(&cache_file).unwrap_or_default()
+    } else {
+        IndexCache::default()
+    };
+    let cached = cache.indexes.get(&key).filter(|cached| {
+        cached.index_modified_ns == index_modified_ns
+            && cached.marker_modified_ns == marker_modified_ns
+            && cached.database_modified_ns == database_modified_ns
+    });
+    let scan = if let Some(cached) = cached {
+        cached.clone()
+    } else {
+        let mut files = 0;
+        let mut latest = SystemTime::UNIX_EPOCH;
+        if index.exists() {
+            for entry in walkdir::WalkDir::new(&index).into_iter().flatten() {
+                if entry.file_type().is_file()
+                    && entry
+                        .path()
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("idx"))
                 {
-                    latest = latest.max(time);
+                    files += 1;
+                    if let Ok(metadata) = entry.metadata()
+                        && let Ok(time) = metadata.modified()
+                    {
+                        latest = latest.max(time);
+                    }
                 }
             }
         }
-    }
-    if files == 0 {
+        let scan = CachedIndex {
+            index_modified_ns,
+            marker_modified_ns,
+            database_modified_ns,
+            files,
+            latest_ns: modified_ns(&latest),
+            at: system_time_rfc3339(latest),
+        };
+        cache.format_version = FORMAT_VERSION;
+        cache.indexes.insert(key, scan.clone());
+        write_json_atomic_if_changed(&cache_file, &cache)?;
+        scan
+    };
+    if scan.files == 0 {
         return Ok(None);
     }
-    let marker_path = folder.join(".cache/clangd/repoprobe-index.json");
     let marker: Option<IndexMarker> = if marker_path.exists() {
-        Some(read_json(&marker_path)?)
+        let marker: IndexMarker = read_json(&marker_path)?;
+        if marker.format_version != FORMAT_VERSION {
+            eprintln!(
+                "warning: ignoring index marker {} with unsupported format version {}",
+                marker_path.display(),
+                marker.format_version
+            );
+            None
+        } else {
+            Some(marker)
+        }
     } else {
         None
     };
-    let database_modified = if database.exists() {
-        modified_ns(&fs::metadata(database)?.modified()?)
-    } else {
-        0
-    };
     let state = if let Some(marker) = marker.as_ref() {
-        if marker.format_version != FORMAT_VERSION {
-            anyhow::bail!(
-                "unsupported index marker format version {}",
-                marker.format_version
-            );
-        }
-        if marker.database_modified_ns == database_modified {
+        if marker.database_modified_ns == database_modified_ns {
             "ready"
         } else {
             "stale"
         }
     } else if !database.exists() {
         "ready"
-    } else if latest < fs::metadata(database)?.modified()? {
+    } else if scan.latest_ns < database_modified_ns {
         "stale"
     } else {
         "ready"
     };
     Ok(Some(IndexSummary {
         state: state.to_string(),
-        files,
-        at: system_time_rfc3339(latest),
+        files: scan.files,
+        at: scan.at,
         by_repoprobe: marker.is_some(),
     }))
 }
 
-pub(crate) fn index_is_stale(database: &Path) -> Result<bool> {
-    Ok(summarize_index(database)?.is_none_or(|summary| summary.state == "stale"))
+pub(crate) fn index_is_stale(database: &Path, cache_dir: &Path) -> Result<bool> {
+    Ok(summarize_index(database, cache_dir)?.is_none_or(|summary| summary.state == "stale"))
+}
+
+fn metadata_modified_ns(path: &Path) -> u128 {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .map(|modified| modified_ns(&modified))
+        .unwrap_or(0)
 }
 
 fn repository_totals(
@@ -1537,7 +1623,7 @@ mod tests {
         let database = folder.join("compile_commands.json");
         fs::write(&database, b"[]").unwrap();
         let modified = modified_ns(&fs::metadata(&database).unwrap().modified().unwrap());
-        let summary = summarize_index(&database).unwrap().unwrap();
+        let summary = summarize_index(&database, temp.path()).unwrap().unwrap();
         assert_eq!(summary.state, "stale");
         assert!(!summary.by_repoprobe);
 
@@ -1552,14 +1638,26 @@ mod tests {
             },
         };
         write_json_atomic(&folder.join(".cache/clangd/repoprobe-index.json"), &marker).unwrap();
-        let summary = summarize_index(&database).unwrap().unwrap();
+        let summary = summarize_index(&database, temp.path()).unwrap().unwrap();
         assert_eq!(summary.state, "ready");
         assert!(summary.by_repoprobe);
         assert_eq!(summary.files, 1);
+        assert!(temp.path().join("indexes.json").is_file());
+
+        let mut unsupported = marker;
+        unsupported.format_version += 1;
+        write_json_atomic(
+            &folder.join(".cache/clangd/repoprobe-index.json"),
+            &unsupported,
+        )
+        .unwrap();
+        let summary = summarize_index(&database, temp.path()).unwrap().unwrap();
+        assert_eq!(summary.state, "stale");
+        assert!(!summary.by_repoprobe);
 
         thread::sleep(Duration::from_millis(20));
         fs::write(&database, b"[{}]").unwrap();
-        assert!(index_is_stale(&database).unwrap());
+        assert!(index_is_stale(&database, temp.path()).unwrap());
     }
 
     #[test]

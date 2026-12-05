@@ -86,69 +86,65 @@ fn append_log(root: &Path, id: &str, text: &str) -> Result<()> {
 }
 
 fn resolve_target(root: &Path, repo: &str, unit: &str, profile: &str) -> Result<ResolvedTarget> {
-    resolve_target_with_refresh(root, repo, unit, profile, false)
-}
-
-fn resolve_target_with_refresh(
-    root: &Path,
-    repo: &str,
-    unit: &str,
-    profile: &str,
-    refresh: bool,
-) -> Result<ResolvedTarget> {
     let settings = resolve_setting(root, repo)?;
     let unit_name = unit.replace('\\', "/");
-    let units = discover_units(root, &settings, refresh)?;
-    let Some(found_unit) = units.iter().find(|candidate| candidate.path == unit_name) else {
-        bail!(
-            "unknown unit '{}'; candidates: {}",
-            unit,
-            units
-                .iter()
-                .map(|candidate| candidate.path.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    };
-    let Some(pattern) = found_unit
-        .patterns
-        .iter()
-        .find(|candidate| candidate.profile == profile)
-    else {
-        bail!(
-            "unknown profile '{}' for '{}'; candidates: {}",
-            profile,
-            unit,
-            found_unit
+    let folder = if let Some(folder) =
+        crate::status::cached_profile_folder(root, &settings, &unit_name, profile)
+    {
+        folder
+    } else {
+        let units = discover_units(root, &settings, true)?;
+        if let Some(folder) =
+            crate::status::cached_profile_folder(root, &settings, &unit_name, profile)
+        {
+            folder
+        } else {
+            let Some(found_unit) = units.iter().find(|candidate| candidate.path == unit_name)
+            else {
+                bail!(
+                    "unknown unit '{}'; candidates: {}",
+                    unit,
+                    units
+                        .iter()
+                        .map(|candidate| candidate.path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            };
+            if !found_unit
                 .patterns
                 .iter()
-                .map(|candidate| candidate.profile.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+                .any(|candidate| candidate.profile == profile)
+            {
+                bail!(
+                    "unknown profile '{}' for '{}'; candidates: {}",
+                    profile,
+                    unit,
+                    found_unit
+                        .patterns
+                        .iter()
+                        .map(|candidate| candidate.profile.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            bail!(
+                "lazymsbuild did not report a folder for '{}|{}'",
+                unit,
+                profile
+            );
+        }
     };
     let repo_path = PathBuf::from(&settings.path);
-    let database = pattern
-        .db
-        .as_ref()
-        .map(|db| PathBuf::from(&db.path))
-        .unwrap_or_else(|| {
-            let profiles: Vec<_> = found_unit
-                .patterns
-                .iter()
-                .map(|p| p.profile.as_str())
-                .collect();
-            debug_assert!(profiles.contains(&profile));
-            PathBuf::new()
-        });
+    let database = folder.join("compile_commands.json");
     Ok(ResolvedTarget {
         repo: settings.id,
         repo_path: settings.path,
-        unit: found_unit.path.clone(),
-        unit_abs: display_path(&repo_path.join(found_unit.path.replace('/', "\\"))),
-        profile: pattern.profile.clone(),
+        unit: unit_name,
+        unit_abs: display_path(&repo_path.join(unit.replace('/', "\\"))),
+        profile: profile.to_string(),
+        database_exists: database.is_file(),
         database,
-        database_exists: pattern.db.is_some(),
     })
 }
 
@@ -283,7 +279,7 @@ pub fn queue_with_created(
     profile: &str,
     rebuild: bool,
 ) -> Result<(Job, bool)> {
-    let target = resolve_target_with_refresh(root, repo, unit, profile, kind == JobKindArg::Index)?;
+    let target = resolve_target(root, repo, unit, profile)?;
     if kind == JobKindArg::Index && !target.database_exists && !database_job_pending(root, &target)?
     {
         bail!("the pattern has no compilation database; make the database first");
@@ -338,25 +334,41 @@ pub fn switch(
         published: Option<String>,
         clangd_config: Option<String>,
         clangd_config_error: Option<String>,
-        index: Value,
+        index: Option<String>,
         restart_clangd: bool,
     }
     let switched: SwitchJson =
         serde_json::from_value(value).context("invalid switch JSON from lazymsbuild")?;
+    let refused_publish = exit_code == 1;
+    let per_configuration = switched.index.as_deref() == Some("per-configuration");
+    let config_written = switched.clangd_config.is_some() && switched.clangd_config_error.is_none();
+    let tolerated_refusal = refused_publish && per_configuration && config_written;
+    let effective_exit_code = if switched.clangd_config_error.is_some() {
+        1
+    } else if tolerated_refusal {
+        0
+    } else {
+        exit_code
+    };
     let mut message = format!("switched {} to {}", target.unit, target.profile);
-    if exit_code == 1 {
-        message.push_str(
-            "; the database was not published because a compile_commands.json lazymsbuild did not write is in the way (run lazymsbuild switch --force)",
-        );
+    if refused_publish {
+        if tolerated_refusal {
+            message.push_str(
+                "; the database was not copied to the repository root because a compile_commands.json lazymsbuild did not write is there; clangd is not affected (lazymsbuild switch --force overwrites it)",
+            );
+        } else {
+            message.push_str(
+                "; the database was not published because a compile_commands.json lazymsbuild did not write is in the way (run lazymsbuild switch --force)",
+            );
+        }
     }
     if let Some(error) = switched.clangd_config_error.as_deref() {
         message.push_str("; ");
         message.push_str(error);
     }
     let mut jobs = Vec::new();
-    if prepare {
-        let fresh =
-            resolve_target_with_refresh(root, &target.repo, &target.unit, &target.profile, true)?;
+    if prepare && effective_exit_code == 0 {
+        let fresh = resolve_target(root, &target.repo, &target.unit, &target.profile)?;
         let need_database = !fresh.database_exists;
         if need_database {
             let (db, created) = queue_resolved(root, JobKindArg::Db, fresh.clone(), false)?;
@@ -387,23 +399,23 @@ pub fn switch(
         unit: target.unit,
         profile: target.profile,
         database: switched.database_exists,
-        published: exit_code == 0 && switched.published.is_some(),
+        published: switched.published.is_some(),
         clangd_config: switched.clangd_config,
         restart_clangd: switched.restart_clangd,
         jobs,
         message,
-        exit_code,
+        exit_code: effective_exit_code,
     })
 }
 
 fn index_stale(
     database: &Path,
-    _root: &Path,
-    _repo: &str,
+    root: &Path,
+    repo: &str,
     _unit: &str,
     _profile: &str,
 ) -> Result<bool> {
-    crate::status::index_is_stale(database)
+    crate::status::index_is_stale(database, &root.join("repos").join(repo).join("cache"))
 }
 
 pub fn spawn_worker(_root: &Path, id: &str) -> Result<()> {
@@ -423,6 +435,10 @@ pub fn spawn_worker(_root: &Path, id: &str) -> Result<()> {
         command.creation_flags(
             DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
         );
+        // std spawns with handle inheritance on, so the worker would also inherit this process's
+        // own stdin/stdout/stderr (the caller's pipes) and the caller would wait for the worker's
+        // end to see EOF. The worker gets NUL for all three; nothing else needs inheriting.
+        disinherit_std_handles();
         match command.spawn() {
             Ok(_) => Ok(()),
             Err(first) => {
@@ -444,6 +460,23 @@ pub fn spawn_worker(_root: &Path, id: &str) -> Result<()> {
     {
         command.spawn().context("cannot spawn worker")?;
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn disinherit_std_handles() {
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    for which in STD_HANDLES {
+        let handle = unsafe { GetStdHandle(which) };
+        if !handle.is_null() && handle as isize != -1 {
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+        }
     }
 }
 
@@ -923,7 +956,7 @@ fn execute_job(root: &Path, job: &Job) -> Result<Value> {
 }
 
 fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
-    let target = resolve_target_with_refresh(root, &job.repo, &job.unit, &job.profile, true)?;
+    let target = resolve_target(root, &job.repo, &job.unit, &job.profile)?;
     if !target.database_exists || !target.database.exists() {
         bail!("the pattern has no compilation database (the database job failed or was cancelled)");
     }
@@ -931,6 +964,22 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
     let database_folder = target.database.parent().context("database has no parent")?;
     let clangd = find_clangd(root)?
         .context("clangd was not found; configure settings.clangd or REPOPROBE_CLANGD")?;
+    // Until this job succeeds the index is not this database's: a cancelled or failed run leaves
+    // partial shards that must read as stale, not as an index the editor's clangd built.
+    let marker_path = database_folder.join(".cache/clangd/repoprobe-index.json");
+    write_json_atomic(
+        &marker_path,
+        &IndexMarker {
+            format_version: FORMAT_VERSION,
+            database_modified_ns: 0,
+            finished_at: String::new(),
+            files: 0,
+            clangd: IndexMarkerClangd {
+                path: clangd.path.clone(),
+                version: clangd.version.clone(),
+            },
+        },
+    )?;
     let database: Vec<Value> =
         read_json(&target.database).context("cannot read compile_commands.json")?;
     let source = database
@@ -1180,7 +1229,7 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
     }
     let finished_at = now_rfc3339();
     write_json_atomic(
-        &database_folder.join(".cache/clangd/repoprobe-index.json"),
+        &marker_path,
         &IndexMarker {
             format_version: FORMAT_VERSION,
             database_modified_ns,
@@ -1482,21 +1531,28 @@ fn execute_lazy_job(root: &Path, job: &Job) -> Result<Value> {
     let json: Value = serde_json::from_slice(&stdout)
         .or_else(|_| json_from_embedded(&stdout))
         .unwrap_or_else(|_| json!({}));
-    if !status.success() {
-        let notes: Vec<Value> = json
-            .get("notes")
-            .and_then(Value::as_array)
-            .map(|values| values.iter().take(5).cloned().collect())
-            .unwrap_or_default();
-        let result = json!({
-            "state": json.get("state").and_then(Value::as_str),
-            "exit_code": status.code(),
-            "errors": json.get("errors").and_then(Value::as_u64).unwrap_or(0),
-            "warnings": json.get("warnings").and_then(Value::as_u64).unwrap_or(0),
-            "entries": json.get("entries").and_then(Value::as_u64),
-            "notes": notes,
-            "log": json.get("log").and_then(Value::as_str)
-        });
+    let state = find_string(&json, "state");
+    let failed = state
+        .as_deref()
+        .map(|state| state != "succeeded")
+        .unwrap_or(!status.success());
+    let notes: Vec<Value> = json
+        .get("notes")
+        .and_then(Value::as_array)
+        .map(|values| values.iter().take(5).cloned().collect())
+        .unwrap_or_default();
+    let result = json!({
+        "state": state,
+        "exit_code": status.code(),
+        "errors": find_number(&json, "errors").unwrap_or(0),
+        "warnings": find_number(&json, "warnings").unwrap_or(0),
+        "entries": find_number(&json, "entries"),
+        "notes": notes,
+        "log": find_string(&json, "log"),
+        "published": find_value(&json, "published").cloned().unwrap_or(Value::Null),
+        "publish_error": find_string(&json, "publish_error")
+    });
+    if failed {
         job.result = Some(result);
         let errors = json.get("errors").and_then(Value::as_u64).unwrap_or(0);
         let message = if status.code() == Some(2) {
@@ -1536,21 +1592,16 @@ fn execute_lazy_job(root: &Path, job: &Job) -> Result<Value> {
         save_job(root, &job)?;
         bail!("{message}");
     }
-    let notes: Vec<Value> = json
-        .get("notes")
-        .and_then(Value::as_array)
-        .map(|values| values.iter().take(5).cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
     update_job_progress(root, &mut job, "complete".to_string())?;
-    Ok(json!({
-        "state": find_string(&json, "state"),
-        "exit_code": status.code(),
-        "errors": find_number(&json, "errors").unwrap_or(0),
-        "warnings": find_number(&json, "warnings").unwrap_or(0),
-        "entries": find_number(&json, "entries"),
-        "notes": notes,
-        "log": find_string(&json, "log")
-    }))
+    Ok(result)
+}
+
+fn find_value<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.as_object().and_then(|object| {
+        object
+            .get(key)
+            .or_else(|| object.values().find_map(|child| find_value(child, key)))
+    })
 }
 
 fn find_number(value: &Value, key: &str) -> Option<u64> {
@@ -1613,7 +1664,10 @@ fn run_child(
         if lazy_progress && progress_at.elapsed() >= Duration::from_secs(2) {
             progress_at = Instant::now();
             let mut refreshed = read_job(root, &job.id)?;
-            if let Some(line) = lazy_paths.as_ref().and_then(lazy_last_log_line) {
+            if let Some(line) = lazy_paths
+                .as_ref()
+                .and_then(|paths| lazy_last_log_line(paths, child.id()))
+            {
                 update_job_progress(root, &mut refreshed, line)?;
             }
         }
@@ -1656,9 +1710,14 @@ fn lazy_status_paths(repo: &str) -> Option<(PathBuf, PathBuf)> {
     Some((state_dir, status_path))
 }
 
-fn lazy_last_log_line(paths: &(PathBuf, PathBuf)) -> Option<String> {
+/// The last line of the log of the lazymsbuild run with process id `pid`; `status.json` still names
+/// the previous run's log until that run starts writing.
+fn lazy_last_log_line(paths: &(PathBuf, PathBuf), pid: u32) -> Option<String> {
     let (state_dir, status_path) = paths;
     let status: Value = read_json(status_path).ok()?;
+    if status.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)) {
+        return None;
+    }
     let log = status
         .get("log")
         .and_then(Value::as_str)
