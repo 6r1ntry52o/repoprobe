@@ -16,7 +16,7 @@ import sys
 import uuid
 
 
-VERSION = 2
+VERSION = 3
 MARKER = ".repoprobe-fixture"
 OLD_MARKER = ".repoindex-fixture"
 MARKER_TEXT = b"repoprobe messy fixture v2\n"
@@ -173,9 +173,9 @@ class Fixture:
     def generic(self, repo: str, relative: str, text: str, *,
                 codec: str = "utf-8", category: str = "utf8-nobom",
                 newline: str = "crlf", projects: list[str] | None = None,
-                tracked: bool = True) -> None:
+                tracked: bool = True, bom: bool = False) -> None:
         data = btext(text, codec, newline)
-        if category == "utf8-bom":
+        if category == "utf8-bom" or bom:
             data = b"\xef\xbb\xbf" + data
         self.record(repo, relative, category, data,
                     projects=projects, tracked=tracked)
@@ -445,8 +445,11 @@ class Fixture:
                 if path == "src/本体/本体.vcxproj":
                     lines.append(f"\t\t{{{project_guid}}}.Debug|ARM64.Build.0 = {value}")
         lines += ["\tEndGlobalSection", "EndGlobal"]
+        # Visual Studio writes .sln files with a UTF-8 BOM. Without it, MSBuild (.NET Framework) on a
+        # Japanese Windows reads the file as CP932 and a project name such as 本体 breaks the parse
+        # (MSB5013). Version 3 of the fixture.
         self.generic(repo, name, "\n".join(lines) + "\n", category="solution",
-                     newline="crlf")
+                     newline="crlf", bom=True)
 
     @staticmethod
     def solution_builds(

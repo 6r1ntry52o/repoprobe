@@ -10,7 +10,8 @@ build, mirror, or repair missing inputs.
 
 Windows is the primary platform; the CLI also compiles and runs on Linux. Configuration and
 caches are local. `REPOPROBE_HOME` selects the local state home, and
-`REPOPROBE_LAZYMSBUILD` selects the `lazymsbuild` executable.
+`REPOPROBE_LAZYMSBUILD` selects the `lazymsbuild` executable; without it, a `lazymsbuild.exe` next to
+`repoprobe.exe` is used before the one on `PATH` (a folder holding repoprobe with the parts it was tested with).
 
 ## Commands
 

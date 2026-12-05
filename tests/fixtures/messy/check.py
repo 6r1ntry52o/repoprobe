@@ -189,7 +189,7 @@ def check_category(path: str, item: dict[str, Any], data: bytes,
 
 def check_manifest(root: Path, manifest: dict[str, Any],
                    errors: list[str]) -> None:
-    if manifest.get("fixture_version") != 2:
+    if manifest.get("fixture_version") != 3:
         error(errors, "unsupported fixture_version")
     actual = outside_git_files(root)
     expected_total = manifest.get("totals", {}).get("files")
@@ -527,6 +527,8 @@ def check_msbuild(root: Path, manifest: dict[str, Any], errors: list[str]) -> No
                 error(errors, f"{repo['path']}/{relative}: invalid long-name build item")
 
         for solution in list(repo_root.rglob("*.sln")):
+            if not solution.read_bytes().startswith(b"\xef\xbb\xbf"):
+                error(errors, f"{solution}: no UTF-8 BOM (Visual Studio writes one; MSBuild needs it)")
             try:
                 text = solution.read_text(encoding="utf-8-sig")
             except UnicodeError as exc:

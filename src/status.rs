@@ -116,10 +116,19 @@ impl SkipGlobs {
     }
 }
 
+/// `REPOPROBE_LAZYMSBUILD`, else a `lazymsbuild.exe` next to repoprobe's own executable (a folder
+/// that holds repoprobe with the parts it was tested with), else `lazymsbuild` on `PATH`.
 pub fn lazymsbuild_executable() -> PathBuf {
-    std::env::var_os("REPOPROBE_LAZYMSBUILD")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("lazymsbuild"))
+    if let Some(path) = std::env::var_os("REPOPROBE_LAZYMSBUILD") {
+        return PathBuf::from(path);
+    }
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("lazymsbuild.exe")));
+    match beside {
+        Some(path) if path.is_file() => path,
+        _ => PathBuf::from("lazymsbuild"),
+    }
 }
 
 pub fn lazymsbuild_version() -> String {
