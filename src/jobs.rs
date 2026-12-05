@@ -1,5 +1,9 @@
 use crate::lsp::{IndexProgress, ProgressAction, read_message, write_message};
-use crate::model::{ClangdPart, FORMAT_VERSION, Job, JobKind, JobProgress, JobState, SwitchResult};
+use crate::model::{
+    ClangdPart, FORMAT_VERSION, IndexMarker, IndexMarkerClangd, Job, JobKind, JobProgress,
+    JobState, SwitchResult,
+};
+use crate::process::command;
 use crate::status::{discover_units, lazymsbuild_executable};
 use crate::storage::*;
 use anyhow::{Context, Result, anyhow, bail};
@@ -180,11 +184,13 @@ fn queue_resolved(
     kind: JobKindArg,
     target: ResolvedTarget,
     rebuild: bool,
-) -> Result<Job> {
+) -> Result<(Job, bool)> {
     fs::create_dir_all(jobs_dir(root))?;
     let _queue_lock = QueueLock::acquire(root)?;
     let wanted = kind_value(kind);
-    let existing = load_jobs(root, false)?.into_iter().find(|job| {
+    let mut jobs = load_jobs(root, true)?;
+    detect_stopped_workers(root, &mut jobs)?;
+    let existing = jobs.into_iter().find(|job| {
         job.kind == wanted
             && job.repo == target.repo
             && job.unit == target.unit
@@ -193,7 +199,7 @@ fn queue_resolved(
             && job.state == JobState::Queued
     });
     if let Some(job) = existing {
-        return Ok(job);
+        return Ok((job, false));
     }
     let id = new_id(root);
     let log = job_log(root, &id);
@@ -218,7 +224,7 @@ fn queue_resolved(
         log: display_path(&log),
     };
     save_job(root, &job)?;
-    Ok(job)
+    Ok((job, true))
 }
 
 struct QueueLock(PathBuf);
@@ -266,11 +272,33 @@ pub fn queue(
     profile: &str,
     rebuild: bool,
 ) -> Result<Job> {
+    Ok(queue_with_created(root, kind, repo, unit, profile, rebuild)?.0)
+}
+
+pub fn queue_with_created(
+    root: &Path,
+    kind: JobKindArg,
+    repo: &str,
+    unit: &str,
+    profile: &str,
+    rebuild: bool,
+) -> Result<(Job, bool)> {
     let target = resolve_target_with_refresh(root, repo, unit, profile, kind == JobKindArg::Index)?;
-    if kind == JobKindArg::Index && !target.database_exists {
+    if kind == JobKindArg::Index && !target.database_exists && !database_job_pending(root, &target)?
+    {
         bail!("the pattern has no compilation database; make the database first");
     }
     queue_resolved(root, kind, target, rebuild)
+}
+
+fn database_job_pending(root: &Path, target: &ResolvedTarget) -> Result<bool> {
+    Ok(list_jobs(root, true)?.into_iter().any(|job| {
+        job.kind == JobKind::Db
+            && job.repo == target.repo
+            && job.unit == target.unit
+            && job.profile == target.profile
+            && matches!(job.state, JobState::Queued | JobState::Running)
+    }))
 }
 
 pub fn switch(
@@ -281,7 +309,7 @@ pub fn switch(
     prepare: bool,
 ) -> Result<SwitchResult> {
     let target = resolve_target(root, repo, unit, profile)?;
-    let output = Command::new(lazymsbuild_executable())
+    let output = command(lazymsbuild_executable())
         .arg("-C")
         .arg(&target.repo_path)
         .arg("--solution")
@@ -291,7 +319,8 @@ pub fn switch(
         .arg(&target.profile)
         .output()
         .context("cannot run lazymsbuild switch")?;
-    if !output.status.success() {
+    let exit_code = output.status.code().unwrap_or(1);
+    if !matches!(exit_code, 0 | 1) {
         bail!(
             "lazymsbuild switch failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
@@ -299,32 +328,41 @@ pub fn switch(
     }
     let value: Value =
         serde_json::from_slice(&output.stdout).context("invalid switch JSON from lazymsbuild")?;
-    let message = find_string(&value, "message")
-        .unwrap_or_else(|| format!("switched {} to {}", target.unit, target.profile));
-    let database = find_bool(&value, "database")
-        .or_else(|| find_bool(&value, "database_exists"))
-        .or_else(|| {
-            value.get("database").and_then(|database| {
-                find_bool(database, "exists").or_else(|| find_bool(database, "available"))
-            })
-        })
-        .unwrap_or(target.database_exists);
-    let published = find_bool(&value, "published")
-        .or_else(|| find_bool(&value, "database_published"))
-        .unwrap_or(database);
-    let clangd_config = find_string(&value, "clangd_config").or_else(|| {
-        value
-            .get("clangd")
-            .and_then(|clangd| find_string(clangd, "path"))
-    });
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize)]
+    struct SwitchJson {
+        solution: String,
+        profile: String,
+        database: String,
+        database_exists: bool,
+        published: Option<String>,
+        clangd_config: Option<String>,
+        clangd_config_error: Option<String>,
+        index: Value,
+        restart_clangd: bool,
+    }
+    let switched: SwitchJson =
+        serde_json::from_value(value).context("invalid switch JSON from lazymsbuild")?;
+    let mut message = format!("switched {} to {}", target.unit, target.profile);
+    if exit_code == 1 {
+        message.push_str(
+            "; the database was not published because a compile_commands.json lazymsbuild did not write is in the way (run lazymsbuild switch --force)",
+        );
+    }
+    if let Some(error) = switched.clangd_config_error.as_deref() {
+        message.push_str("; ");
+        message.push_str(error);
+    }
     let mut jobs = Vec::new();
     if prepare {
         let fresh =
             resolve_target_with_refresh(root, &target.repo, &target.unit, &target.profile, true)?;
         let need_database = !fresh.database_exists;
         if need_database {
-            let db = queue_resolved(root, JobKindArg::Db, fresh.clone(), false)?;
-            spawn_worker(root, &db.id)?;
+            let (db, created) = queue_resolved(root, JobKindArg::Db, fresh.clone(), false)?;
+            if created {
+                spawn_worker(root, &db.id)?;
+            }
             jobs.push(db);
         }
         let index_stale = need_database
@@ -337,8 +375,10 @@ pub fn switch(
                     &fresh.profile,
                 )?;
         if index_stale {
-            let index = queue_resolved(root, JobKindArg::Index, fresh, false)?;
-            spawn_worker(root, &index.id)?;
+            let (index, created) = queue_resolved(root, JobKindArg::Index, fresh, false)?;
+            if created {
+                spawn_worker(root, &index.id)?;
+            }
             jobs.push(index);
         }
     }
@@ -346,12 +386,13 @@ pub fn switch(
         repo: target.repo,
         unit: target.unit,
         profile: target.profile,
-        database,
-        published,
-        clangd_config,
-        restart_clangd: true,
+        database: switched.database_exists,
+        published: exit_code == 0 && switched.published.is_some(),
+        clangd_config: switched.clangd_config,
+        restart_clangd: switched.restart_clangd,
         jobs,
         message,
+        exit_code,
     })
 }
 
@@ -362,25 +403,7 @@ fn index_stale(
     _unit: &str,
     _profile: &str,
 ) -> Result<bool> {
-    let folder = database.parent().context("database has no parent folder")?;
-    let index = folder.join(".cache/clangd/index");
-    let db_time = fs::metadata(database)?.modified()?;
-    let mut latest = None;
-    if index.exists() {
-        for entry in walkdir::WalkDir::new(index).into_iter().flatten() {
-            if entry.file_type().is_file()
-                && entry
-                    .path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|x| x.eq_ignore_ascii_case("idx"))
-            {
-                let time = entry.metadata()?.modified()?;
-                latest = Some(latest.map_or(time, |old: SystemTime| old.max(time)));
-            }
-        }
-    }
-    Ok(latest.is_none_or(|latest| latest < db_time))
+    crate::status::index_is_stale(database)
 }
 
 pub fn spawn_worker(_root: &Path, id: &str) -> Result<()> {
@@ -424,7 +447,7 @@ pub fn spawn_worker(_root: &Path, id: &str) -> Result<()> {
     }
 }
 
-pub fn wait_job(root: &Path, id: &str) -> Result<WaitOutcome> {
+pub fn wait_job(root: &Path, id: &str, created: bool) -> Result<WaitOutcome> {
     let callback = cancel_file(root, id).clone();
     ctrlc::set_handler(move || {
         let _ = OpenOptions::new()
@@ -434,8 +457,14 @@ pub fn wait_job(root: &Path, id: &str) -> Result<WaitOutcome> {
             .open(&callback);
     })
     .ok();
-    let worker_cancelled = run_worker(root, id)?;
+    let worker_cancelled = if created {
+        run_worker(root, id)?
+    } else {
+        false
+    };
     let mut job = read_job(root, id)?;
+    let mut last_progress = None;
+    let mut last_print = Instant::now() - Duration::from_secs(1);
     while !matches!(
         job.state,
         JobState::Succeeded | JobState::Failed | JobState::Cancelled
@@ -447,6 +476,20 @@ pub fn wait_job(root: &Path, id: &str) -> Result<WaitOutcome> {
             .find(|candidate| candidate.id == id)
             .context("job disappeared while waiting")?
             .clone();
+        let progress = (job.progress.message.clone(), job.progress.percentage);
+        if last_progress.as_ref() != Some(&progress)
+            && last_print.elapsed() >= Duration::from_millis(500)
+        {
+            eprintln!("{}", progress_line(&job));
+            last_progress = Some(progress);
+            last_print = Instant::now();
+        }
+    }
+    let final_progress = (job.progress.message.clone(), job.progress.percentage);
+    if last_progress.as_ref() != Some(&final_progress) {
+        let remaining = Duration::from_millis(500).saturating_sub(last_print.elapsed());
+        thread::sleep(remaining);
+        eprintln!("{}", progress_line(&job));
     }
     Ok(WaitOutcome {
         cancelled: worker_cancelled || job.state == JobState::Cancelled,
@@ -457,6 +500,7 @@ pub fn wait_job(root: &Path, id: &str) -> Result<WaitOutcome> {
 pub fn run_worker(root: &Path, id: &str) -> Result<bool> {
     fs::create_dir_all(jobs_dir(root))?;
     cleanup_old_jobs(root)?;
+    write_early_process_marker(root, id)?;
     let job = wait_to_claim(root, id)?;
     let Some(mut job) = job else {
         return Ok(read_job(root, id)
@@ -512,7 +556,11 @@ pub fn run_worker(root: &Path, id: &str) -> Result<bool> {
 
 fn wait_to_claim(root: &Path, id: &str) -> Result<Option<Job>> {
     loop {
-        let job = read_job(root, id)?;
+        let mut jobs = load_jobs(root, true)?;
+        detect_stopped_workers(root, &mut jobs)?;
+        let Some(job) = jobs.into_iter().find(|job| job.id == id) else {
+            bail!("job {id} disappeared while waiting");
+        };
         if job.state != JobState::Queued {
             return Ok(None);
         }
@@ -716,22 +764,56 @@ pub fn job_line(job: &Job) -> String {
     )
 }
 
+fn progress_line(job: &Job) -> String {
+    let percentage = job
+        .progress
+        .percentage
+        .map(|percentage| format!(" {percentage}%"))
+        .unwrap_or_default();
+    format!(
+        "progress\t{}\t{}{}",
+        job.id, job.progress.message, percentage
+    )
+}
+
 fn detect_stopped_workers(root: &Path, jobs: &mut [Job]) -> Result<()> {
     for job in jobs {
-        if job.state != JobState::Running {
+        if !matches!(job.state, JobState::Queued | JobState::Running) {
             continue;
         }
         let marker: Option<WorkerMarker> = read_json(&worker_file(root, &job.id)).ok();
         let alive = marker
+            .as_ref()
             .and_then(|marker| {
                 process_start_time(marker.pid).map(|start| (marker.pid, start, marker.started))
             })
             .is_some_and(|(pid, start, expected)| {
-                pid == job.worker_pid.unwrap_or_default() && start == expected
+                job.state == JobState::Queued
+                    || pid == job.worker_pid.unwrap_or_default() && start == expected
             });
-        if !alive {
+        let too_old_without_marker = marker.is_none()
+            && job.state == JobState::Queued
+            && job
+                .created_at
+                .parse::<DateTime<chrono::FixedOffset>>()
+                .ok()
+                .is_some_and(|created| {
+                    Local::now().signed_duration_since(created.with_timezone(&Local))
+                        > chrono::Duration::seconds(30)
+                });
+        if marker.is_some() && !alive
+            || marker.is_none() && job.state == JobState::Running
+            || too_old_without_marker
+        {
             job.state = JobState::Failed;
-            job.error = Some("the worker stopped".to_string());
+            job.error = Some(
+                if too_old_without_marker {
+                    "the worker did not start"
+                } else {
+                    "the worker stopped"
+                }
+                .to_string(),
+            );
             job.finished_at = Some(now_rfc3339());
             save_job(root, job)?;
         }
@@ -754,6 +836,15 @@ fn write_process_marker(root: &Path, job: &Job) -> Result<()> {
     write_json_atomic(&worker_file(root, &job.id), &marker)
 }
 
+fn write_early_process_marker(root: &Path, id: &str) -> Result<()> {
+    let pid = std::process::id();
+    let marker = WorkerMarker {
+        pid,
+        started: process_start_time(pid).context("cannot read worker start time")?,
+    };
+    write_json_atomic(&worker_file(root, id), &marker)
+}
+
 #[cfg(windows)]
 fn process_start_time(pid: u32) -> Option<u64> {
     #[link(name = "Kernel32")]
@@ -766,6 +857,7 @@ fn process_start_time(pid: u32) -> Option<u64> {
             kernel: *mut FileTime,
             user: *mut FileTime,
         ) -> i32;
+        fn GetExitCodeProcess(process: *mut std::ffi::c_void, code: *mut u32) -> i32;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
     #[repr(C)]
@@ -775,6 +867,7 @@ fn process_start_time(pid: u32) -> Option<u64> {
         high: u32,
     }
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;
@@ -784,8 +877,10 @@ fn process_start_time(pid: u32) -> Option<u64> {
     let mut kernel = FileTime::default();
     let mut user = FileTime::default();
     let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    let mut code = 0;
+    let active = unsafe { GetExitCodeProcess(handle, &mut code) } != 0 && code == STILL_ACTIVE;
     unsafe { CloseHandle(handle) };
-    (ok != 0).then_some(((creation.high as u64) << 32) | creation.low as u64)
+    (ok != 0 && active).then_some(((creation.high as u64) << 32) | creation.low as u64)
 }
 
 #[cfg(not(windows))]
@@ -810,25 +905,13 @@ fn find_string(value: &Value, key: &str) -> Option<String> {
         })
 }
 
-fn find_bool(value: &Value, key: &str) -> Option<bool> {
-    value
-        .as_object()
-        .and_then(|object| object.get(key))
-        .and_then(Value::as_bool)
-        .or_else(|| {
-            value
-                .as_object()
-                .and_then(|object| object.values().find_map(|v| find_bool(v, key)))
-        })
-}
-
 fn update_job_progress(root: &Path, job: &mut Job, message: String) -> Result<()> {
     if job.progress.message == message {
         return Ok(());
     }
     job.progress.message = message;
     save_job(root, job)?;
-    eprintln!("{}", job_line(job));
+    eprintln!("{}", progress_line(job));
     Ok(())
 }
 
@@ -842,8 +925,9 @@ fn execute_job(root: &Path, job: &Job) -> Result<Value> {
 fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
     let target = resolve_target_with_refresh(root, &job.repo, &job.unit, &job.profile, true)?;
     if !target.database_exists || !target.database.exists() {
-        bail!("the pattern has no compilation database; make the database first");
+        bail!("the pattern has no compilation database (the database job failed or was cancelled)");
     }
+    let database_modified_ns = system_time_ns(fs::metadata(&target.database)?.modified()?);
     let database_folder = target.database.parent().context("database has no parent")?;
     let clangd = find_clangd(root)?
         .context("clangd was not found; configure settings.clangd or REPOPROBE_CLANGD")?;
@@ -871,7 +955,7 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
         })
         .find(|path| path.exists())
         .context("compile_commands.json has no existing source file")?;
-    let mut command = Command::new(&clangd.path);
+    let mut command = command(&clangd.path);
     command
         .args([
             "--background-index",
@@ -891,7 +975,6 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    configure_no_window(&mut command);
     let started = Instant::now();
     let mut child = command.spawn().context("cannot start clangd")?;
     let child_job = ChildJob::new(&child)?;
@@ -953,6 +1036,7 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
     let mut last_end = None;
     let mut last_write = Instant::now() - Duration::from_secs(1);
     let mut persistent_job = job.clone();
+    let mut progress_dirty = false;
     let result = loop {
         if cancel_requested(root, &job.id) {
             child_job.terminate()?;
@@ -987,33 +1071,34 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
                     }
                 }
                 if message.get("method").and_then(Value::as_str) == Some("$/progress") {
-                    progress.apply(message.get("params").unwrap_or(&message));
-                    if let Some(kind) = message
-                        .pointer("/params/value/kind")
-                        .and_then(Value::as_str)
-                    {
+                    progress.apply(&message);
+                    if let Some(kind) = progress.last_kind() {
                         if kind == "begin" {
                             last_end = None;
                         } else if kind == "end" {
                             last_end = Some(Instant::now());
                         }
                     }
-                    persistent_job.progress = JobProgress {
+                    let next = JobProgress {
                         percentage: progress.percentage,
                         done: progress.done,
                         total: progress.total,
                         message: progress.message.clone(),
                     };
-                    if last_write.elapsed() >= Duration::from_millis(500) {
-                        save_job(root, &persistent_job)?;
-                        last_write = Instant::now();
-                        eprintln!("{}", job_line(&persistent_job));
-                    }
+                    progress_dirty |= next.percentage != persistent_job.progress.percentage
+                        || next.message != persistent_job.progress.message;
+                    persistent_job.progress = next;
                 }
             }
             Ok(Err(error)) => break Err(error),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break Err(anyhow!("clangd output ended")),
+        }
+        if progress_dirty && last_write.elapsed() >= Duration::from_millis(500) {
+            save_job(root, &persistent_job)?;
+            last_write = Instant::now();
+            progress_dirty = false;
+            eprintln!("{}", progress_line(&persistent_job));
         }
         if opened
             && progress.action(opened_at.elapsed(), last_end.map(|time| time.elapsed()))
@@ -1043,6 +1128,12 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
             break Ok(());
         }
     };
+    if progress_dirty {
+        let remaining = Duration::from_millis(500).saturating_sub(last_write.elapsed());
+        thread::sleep(remaining);
+        save_job(root, &persistent_job)?;
+        eprintln!("{}", progress_line(&persistent_job));
+    }
     if result.is_ok() {
         write_message(
             &mut stdin,
@@ -1087,6 +1178,20 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
             job.log
         );
     }
+    let finished_at = now_rfc3339();
+    write_json_atomic(
+        &database_folder.join(".cache/clangd/repoprobe-index.json"),
+        &IndexMarker {
+            format_version: FORMAT_VERSION,
+            database_modified_ns,
+            finished_at,
+            files,
+            clangd: IndexMarkerClangd {
+                path: clangd.path.clone(),
+                version: clangd.version.clone(),
+            },
+        },
+    )?;
     Ok(json!({
         "files": files,
         "seconds": started.elapsed().as_secs_f64(),
@@ -1181,7 +1286,7 @@ pub fn find_clangd(root: &Path) -> Result<Option<ClangdPart>> {
     let version = if let Some(cached) = cached {
         cached.version.clone()
     } else {
-        let output = Command::new(&path).arg("--version").output()?;
+        let output = command(&path).arg("--version").output()?;
         String::from_utf8_lossy(&output.stdout)
             .lines()
             .next()
@@ -1327,7 +1432,7 @@ fn vscode_candidates() -> Vec<(PathBuf, &'static str)> {
 
 fn visual_studio_clangd() -> Option<PathBuf> {
     let installation = which("vswhere").ok()?;
-    let output = Command::new(installation)
+    let output = command(installation)
         .args(["-latest", "-products", "*", "-property", "installationPath"])
         .output()
         .ok()?;
@@ -1351,7 +1456,12 @@ fn execute_lazy_job(root: &Path, job: &Job) -> Result<Value> {
         JobKind::Build => "build",
         JobKind::Index => unreachable!(),
     };
-    let mut command = Command::new(executable);
+    let operation_name = match job.kind {
+        JobKind::Db => "database",
+        JobKind::Build => "build",
+        JobKind::Index => unreachable!(),
+    };
+    let mut command = command(executable);
     command
         .arg("-C")
         .arg(&job.repo_path)
@@ -1366,30 +1476,67 @@ fn execute_lazy_job(root: &Path, job: &Job) -> Result<Value> {
         command.arg("--rebuild");
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    configure_no_window(&mut command);
     let (status, stdout, stderr) = run_child(root, &job, &mut command, true)?;
     append_log(root, &job.id, &String::from_utf8_lossy(&stdout))?;
     append_log(root, &job.id, &String::from_utf8_lossy(&stderr))?;
-    if status.code() == Some(2) {
-        bail!("lazymsbuild is too old for --keep-active (needs the version after 6398eb9)");
-    }
     let json: Value = serde_json::from_slice(&stdout)
         .or_else(|_| json_from_embedded(&stdout))
         .unwrap_or_else(|_| json!({}));
     if !status.success() {
-        let message = find_string(&json, "message")
-            .or_else(|| find_string(&json, "error"))
-            .unwrap_or_else(|| String::from_utf8_lossy(&stderr).trim().to_string());
-        bail!(
-            "{}",
-            if message.is_empty() {
-                "lazymsbuild failed".to_string()
-            } else {
-                message
-            }
-        );
+        let notes: Vec<Value> = json
+            .get("notes")
+            .and_then(Value::as_array)
+            .map(|values| values.iter().take(5).cloned().collect())
+            .unwrap_or_default();
+        let result = json!({
+            "state": json.get("state").and_then(Value::as_str),
+            "exit_code": status.code(),
+            "errors": json.get("errors").and_then(Value::as_u64).unwrap_or(0),
+            "warnings": json.get("warnings").and_then(Value::as_u64).unwrap_or(0),
+            "entries": json.get("entries").and_then(Value::as_u64),
+            "notes": notes,
+            "log": json.get("log").and_then(Value::as_str)
+        });
+        job.result = Some(result);
+        let errors = json.get("errors").and_then(Value::as_u64).unwrap_or(0);
+        let message = if status.code() == Some(2) {
+            "lazymsbuild is too old for --keep-active (needs the version after 6398eb9)".to_string()
+        } else if let Some(message) = json
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|message| !message.trim().is_empty())
+        {
+            message
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        } else if let Some(diagnostic) = json
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("text").or_else(|| item.get("message")))
+            .and_then(Value::as_str)
+        {
+            format!(
+                "{} failed: {errors} errors: {}",
+                operation_name,
+                diagnostic.lines().next().unwrap_or_default().trim()
+            )
+        } else if let Some(line) = String::from_utf8_lossy(&stderr)
+            .lines()
+            .find(|line| !line.trim().is_empty())
+        {
+            line.trim().to_string()
+        } else {
+            format!("{} failed: {errors} errors", operation_name)
+        };
+        job.error = Some(message.clone());
+        save_job(root, &job)?;
+        bail!("{message}");
     }
-    let notes = json
+    let notes: Vec<Value> = json
         .get("notes")
         .and_then(Value::as_array)
         .map(|values| values.iter().take(5).cloned().collect::<Vec<_>>())
@@ -1432,6 +1579,9 @@ fn run_child(
     command: &mut Command,
     lazy_progress: bool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let lazy_paths = lazy_progress
+        .then(|| lazy_status_paths(&job.repo_path))
+        .flatten();
     let mut child = command.spawn().context("cannot start child process")?;
     let job_object = ChildJob::new(&child)?;
     let stdout = child.stdout.take().unwrap();
@@ -1463,7 +1613,7 @@ fn run_child(
         if lazy_progress && progress_at.elapsed() >= Duration::from_secs(2) {
             progress_at = Instant::now();
             let mut refreshed = read_job(root, &job.id)?;
-            if let Some(line) = lazy_last_log_line(&job.repo_path, &refreshed) {
+            if let Some(line) = lazy_paths.as_ref().and_then(lazy_last_log_line) {
                 update_job_progress(root, &mut refreshed, line)?;
             }
         }
@@ -1482,8 +1632,8 @@ fn run_child(
     }
 }
 
-fn lazy_last_log_line(repo: &str, _job: &Job) -> Option<String> {
-    let output = Command::new(lazymsbuild_executable())
+fn lazy_status_paths(repo: &str) -> Option<(PathBuf, PathBuf)> {
+    let output = command(lazymsbuild_executable())
         .arg("-C")
         .arg(repo)
         .arg("--json")
@@ -1494,31 +1644,38 @@ fn lazy_last_log_line(repo: &str, _job: &Job) -> Option<String> {
         return None;
     }
     let value: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let state_dir = find_string(&value, "path").map(PathBuf::from)?;
-    let status: Value = read_json(&state_dir.join("status.json")).ok()?;
-    let log = find_string(&status, "log").map(PathBuf::from).map(|log| {
-        if log.is_absolute() {
-            log
-        } else {
-            state_dir.join(log)
-        }
-    })?;
+    let state_dir = value
+        .get("state")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)?;
+    let status_path = value
+        .get("status")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join("status.json"));
+    Some((state_dir, status_path))
+}
+
+fn lazy_last_log_line(paths: &(PathBuf, PathBuf)) -> Option<String> {
+    let (state_dir, status_path) = paths;
+    let status: Value = read_json(status_path).ok()?;
+    let log = status
+        .get("log")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .map(|log| {
+            if log.is_absolute() {
+                log
+            } else {
+                state_dir.join(log)
+            }
+        })?;
     fs::read_to_string(log)
         .ok()?
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty())
         .map(str::to_string)
-}
-
-fn configure_no_window(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    #[cfg(not(windows))]
-    let _ = command;
 }
 
 struct ChildJob {
@@ -1577,8 +1734,8 @@ impl ChildJob {
         #[repr(C)]
         #[derive(Default)]
         struct Extended {
-            io: IoCounters,
             basic: Basic,
+            io: IoCounters,
             process_memory: usize,
             job_memory: usize,
             peak_process: usize,
@@ -1624,6 +1781,67 @@ impl ChildJob {
             );
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn limit_flags(&self) -> Result<u32> {
+        #[link(name = "Kernel32")]
+        unsafe extern "system" {
+            fn QueryInformationJobObject(
+                handle: *mut std::ffi::c_void,
+                class: i32,
+                info: *mut std::ffi::c_void,
+                len: u32,
+                returned: *mut u32,
+            ) -> i32;
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            counters: [u64; 6],
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct Basic {
+            per_process_time: u64,
+            per_job_time: u64,
+            limit_flags: u32,
+            pad: u32,
+            min_working: usize,
+            max_working: usize,
+            active: u32,
+            pad2: u32,
+            affinity: usize,
+            priority: u32,
+            scheduling: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct Extended {
+            basic: Basic,
+            io: IoCounters,
+            process_memory: usize,
+            job_memory: usize,
+            peak_process: usize,
+            peak_job: usize,
+        }
+        let mut info = Extended::default();
+        if unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                9,
+                &mut info as *mut _ as *mut _,
+                std::mem::size_of::<Extended>() as u32,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            bail!(
+                "cannot query Windows job object: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(info.basic.limit_flags)
     }
 }
 
@@ -1675,10 +1893,16 @@ mod tests {
     #[test]
     fn queues_fifo_per_repo_and_parallel_across_repos() {
         let (_temp, root) = root();
-        let first = queue_resolved(&root, JobKindArg::Db, target("one"), false).unwrap();
+        let first = queue_resolved(&root, JobKindArg::Db, target("one"), false)
+            .unwrap()
+            .0;
         thread::sleep(Duration::from_millis(2));
-        let second = queue_resolved(&root, JobKindArg::Build, target("one"), false).unwrap();
-        let other = queue_resolved(&root, JobKindArg::Db, target("two"), false).unwrap();
+        let second = queue_resolved(&root, JobKindArg::Build, target("one"), false)
+            .unwrap()
+            .0;
+        let other = queue_resolved(&root, JobKindArg::Db, target("two"), false)
+            .unwrap()
+            .0;
         assert!(is_first_for_repo(&root, &first).unwrap());
         assert!(!is_first_for_repo(&root, &second).unwrap());
         assert!(is_first_for_repo(&root, &other).unwrap());
@@ -1687,16 +1911,35 @@ mod tests {
     #[test]
     fn reuses_an_identical_queued_job() {
         let (_temp, root) = root();
-        let first = queue_resolved(&root, JobKindArg::Build, target("one"), true).unwrap();
-        let second = queue_resolved(&root, JobKindArg::Build, target("one"), true).unwrap();
+        let (first, first_created) =
+            queue_resolved(&root, JobKindArg::Build, target("one"), true).unwrap();
+        let (second, second_created) =
+            queue_resolved(&root, JobKindArg::Build, target("one"), true).unwrap();
+        assert!(first_created);
+        assert!(!second_created);
         assert_eq!(first.id, second.id);
         assert_eq!(load_jobs(&root, true).unwrap().len(), 1);
     }
 
     #[test]
+    fn recognizes_a_pending_database_for_an_index() {
+        let (_temp, root) = root();
+        let target = target("one");
+        queue_resolved(&root, JobKindArg::Db, target.clone(), false).unwrap();
+        assert!(database_job_pending(&root, &target).unwrap());
+        let unrelated = ResolvedTarget {
+            profile: "Release|x64".to_string(),
+            ..target
+        };
+        assert!(!database_job_pending(&root, &unrelated).unwrap());
+    }
+
+    #[test]
     fn cancels_a_queued_job_at_once() {
         let (_temp, root) = root();
-        let queued = queue_resolved(&root, JobKindArg::Db, target("one"), false).unwrap();
+        let queued = queue_resolved(&root, JobKindArg::Db, target("one"), false)
+            .unwrap()
+            .0;
         let cancelled = cancel(&root, &queued.id).unwrap();
         assert_eq!(cancelled.state, JobState::Cancelled);
         assert!(cancel_file(&root, &queued.id).exists());
@@ -1706,7 +1949,9 @@ mod tests {
     #[test]
     fn reports_a_missing_or_reused_worker_as_failed() {
         let (_temp, root) = root();
-        let mut job = queue_resolved(&root, JobKindArg::Db, target("one"), false).unwrap();
+        let mut job = queue_resolved(&root, JobKindArg::Db, target("one"), false)
+            .unwrap()
+            .0;
         job.state = JobState::Running;
         job.worker_pid = Some(4_000_000_000);
         save_job(&root, &job).unwrap();
@@ -1725,14 +1970,58 @@ mod tests {
     }
 
     #[test]
+    fn reports_a_queued_worker_that_never_started() {
+        let (_temp, root) = root();
+        let mut job = queue_resolved(&root, JobKindArg::Db, target("one"), false)
+            .unwrap()
+            .0;
+        job.created_at = "2000-01-01T00:00:00+00:00".to_string();
+        save_job(&root, &job).unwrap();
+        let mut jobs = vec![job];
+        detect_stopped_workers(&root, &mut jobs).unwrap();
+        assert_eq!(jobs[0].state, JobState::Failed);
+        assert_eq!(jobs[0].error.as_deref(), Some("the worker did not start"));
+    }
+
+    #[test]
+    fn dead_queued_worker_unblocks_the_next_job() {
+        let (_temp, root) = root();
+        let first = queue_resolved(&root, JobKindArg::Db, target("one"), false)
+            .unwrap()
+            .0;
+        let second = queue_resolved(&root, JobKindArg::Build, target("one"), false)
+            .unwrap()
+            .0;
+        write_json_atomic(
+            &worker_file(&root, &first.id),
+            &WorkerMarker {
+                pid: 4_000_000_000,
+                started: 1,
+            },
+        )
+        .unwrap();
+        let mut jobs = load_jobs(&root, true).unwrap();
+        detect_stopped_workers(&root, &mut jobs).unwrap();
+        assert_eq!(
+            jobs.iter().find(|job| job.id == first.id).unwrap().state,
+            JobState::Failed
+        );
+        assert!(is_first_for_repo(&root, &second).unwrap());
+    }
+
+    #[test]
     fn cleans_only_old_finished_job_artifacts() {
         let (_temp, root) = root();
-        let mut old = queue_resolved(&root, JobKindArg::Db, target("one"), false).unwrap();
+        let mut old = queue_resolved(&root, JobKindArg::Db, target("one"), false)
+            .unwrap()
+            .0;
         old.state = JobState::Succeeded;
         old.finished_at = Some("2000-01-01T00:00:00+00:00".to_string());
         save_job(&root, &old).unwrap();
         fs::write(cancel_file(&root, &old.id), b"x").unwrap();
-        let recent = queue_resolved(&root, JobKindArg::Build, target("one"), false).unwrap();
+        let recent = queue_resolved(&root, JobKindArg::Build, target("one"), false)
+            .unwrap()
+            .0;
         cleanup_old_jobs(&root).unwrap();
         assert!(!job_file(&root, &old.id).exists());
         assert!(!job_log(&root, &old.id).exists());
@@ -1763,6 +2052,81 @@ mod tests {
                 ("vscode".to_string(), "vscode"),
                 ("visual".to_string(), "visual_studio"),
             ]
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn child_job_sets_kill_on_close() {
+        let mut child = command("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep 30"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = ChildJob::new(&child).unwrap();
+        assert_ne!(job.limit_flags().unwrap() & 0x2000, 0);
+        job.terminate().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn killing_child_job_owner_kills_its_descendant() {
+        if std::env::var_os("REPOPROBE_CHILD_JOB_OWNER").is_some() {
+            let pid_file = PathBuf::from(std::env::var_os("REPOPROBE_CHILD_JOB_PID").unwrap());
+            let script = "$child = Start-Process powershell.exe -ArgumentList \
+                '-NoProfile','-Command','Start-Sleep 120' -PassThru; \
+                $child.Id | Set-Content -Encoding ascii $env:REPOPROBE_CHILD_JOB_PID; \
+                Start-Sleep 120";
+            let mut child = command("powershell.exe")
+                .args(["-NoProfile", "-Command", script])
+                .env("REPOPROBE_CHILD_JOB_PID", &pid_file)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let _job = ChildJob::new(&child).unwrap();
+            let _ = child.wait();
+        }
+
+        let temp = tempdir().unwrap();
+        let pid_file = temp.path().join("descendant.pid");
+        let mut owner = command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "jobs::tests::killing_child_job_owner_kills_its_descendant",
+            ])
+            .arg("--nocapture")
+            .env("REPOPROBE_CHILD_JOB_OWNER", "1")
+            .env("REPOPROBE_CHILD_JOB_PID", &pid_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (!pid_file.exists()
+            || fs::read_to_string(&pid_file)
+                .ok()
+                .is_none_or(|value| value.trim().is_empty()))
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let descendant: u32 = fs::read_to_string(&pid_file)
+            .expect("child PID file missing")
+            .trim()
+            .parse()
+            .unwrap();
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_start_time(descendant).is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            process_start_time(descendant).is_none(),
+            "descendant PID {descendant} survived its ChildJob owner"
         );
     }
 

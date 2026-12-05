@@ -142,6 +142,22 @@ pub struct IndexSummary {
     pub state: String,
     pub files: usize,
     pub at: String,
+    pub by_repoprobe: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IndexMarker {
+    pub format_version: u32,
+    pub database_modified_ns: u128,
+    pub finished_at: String,
+    pub files: usize,
+    pub clangd: IndexMarkerClangd,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IndexMarkerClangd {
+    pub path: String,
+    pub version: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -288,6 +304,8 @@ pub struct SwitchResult {
     pub restart_clangd: bool,
     pub jobs: Vec<Job>,
     pub message: String,
+    #[serde(skip)]
+    pub exit_code: i32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

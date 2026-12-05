@@ -130,8 +130,12 @@ Each pattern has:
   `read` is `null` in stage 1a. `outside_repo` contains `registered`, `toolchain`, `sdk`,
   and `other`, each with `translation_units`, `include_folders`, up to 20 distinct `folders`,
   and `repo_ids` for registered-folder paths when applicable.
-- `index`: `null` without shards, otherwise `{state, files, at}`. `state` is `ready`
-  when the newest shard is not older than the database and `stale` when it is older.
+- `index`: `null` without shards, otherwise `{state, files, at, by_repoprobe}`. `state`
+  is `ready` only when the repoprobe marker describes the current database modification
+  time; it is `stale` when that time differs. Without a marker, clangd's newest shard
+  time is compared with the database time for compatibility with editor-built indexes.
+  `by_repoprobe` is true when the marker is present. `files` and `at` continue to
+  describe the shards.
 - `build`, `mirror`, and `gaps`: `null` in stage 1a.
 
 An orphan has `id`, optional `path`, `reason`, and recursive `size` in bytes. Orphans are
@@ -166,6 +170,10 @@ backslashes; profiles are `Configuration|Platform`.
 
 The database/publication/config fields and message are normalized from lazymsbuild's
 switch JSON. `database` and `published` indicate the selected profile's database state.
+If lazymsbuild exits 1 after switching because a foreign `compile_commands.json` prevents
+publication, repoprobe prints this result (including with `--json`) with `published: false`,
+explains that `lazymsbuild switch --force` is required, and exits 1. A
+`clangd_config_error` is appended to `message`.
 `--prepare` queues a database job first when needed, then an index job when the index is
 missing or stale. Queuing does not delay the switch result.
 
@@ -173,7 +181,10 @@ missing or stale. Queuing does not delay the switch result.
 queues one job. `--rebuild` applies only to `build`. Without `--wait`, the JSON form is a
 queued job and the text form is its ID; the worker has already been detached before the
 command returns. An identical queued job is returned without creating a second file.
-`--wait` runs with progress on stderr and uses exit 0 on success, 1 on failure, and 130 on
+An index can also be queued while a database job for the same repository, unit, and
+profile is queued or running. The worker fails when the database is still absent at
+execution time. `--wait` prints progress changes (message or percentage) to stderr at no
+more than twice per second and uses exit 0 on success, 1 on failure, and 130 on
 cancellation.
 
 Jobs are stored in `run/jobs/<id>.json`, with `run/jobs/<id>.log` for child and worker
@@ -206,7 +217,25 @@ Terminal states are `succeeded`, `failed`, and `cancelled`. Database/build resul
 `state`, `exit_code`, `errors`, `warnings`, optional `entries`, up to five `notes`, and
 lazymsbuild's `log`. Index results contain `files`, `seconds`, and `clangd` (`path` and
 `version`). Private `.lock`, `.worker`, and `.cancel` files coordinate process hand-over
-and cancellation and are not part of the public job JSON.
+and cancellation and are not part of the public job JSON. A non-zero lazymsbuild exit
+still stores the database/build `result`; `error` is its one-line failure summary.
+
+A successful repoprobe index also writes
+`<database folder>\.cache\clangd\repoprobe-index.json`:
+
+```json
+{
+  "format_version":1,
+  "database_modified_ns":1770000000000000000,
+  "finished_at":"2026-12-05T22:15:30.000+09:00",
+  "files":12,
+  "clangd":{"path":"C:\\tools\\clangd.exe","version":"clangd version 23.1"}
+}
+```
+
+`database_modified_ns` is the modification time of `compile_commands.json` when the
+index job starts. The marker is intentionally next to the shared clangd index because
+clangd may retain unchanged shards across a database sync.
 
 `repoprobe jobs [--all] [--json]` reads only `run/jobs`. It returns queued/running jobs and
 jobs finished in the last 10 minutes. `--all` returns every retained job. The text form is
@@ -217,4 +246,6 @@ terminal job is a successful no-op.
 Workers impose FIFO within each repository and may run for different repositories in
 parallel. Finished jobs and their logs are retained for seven days. A running job whose
 recorded worker PID and process start time no longer match a live process is changed to
-failed with `the worker stopped` the next time jobs are listed.
+failed with `the worker stopped` during listing or by another worker waiting for that
+repository. The same check applies after a queued worker has written its marker. A queued
+job with no worker marker for 30 seconds is failed with `the worker did not start`.

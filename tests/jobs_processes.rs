@@ -69,6 +69,14 @@ if ($Arguments -contains 'path') {{
   Write-Output '{{"solution":{solution},"profile":"Debug|x64","state":"{{}}"}}'
   exit 0
 }}
+if ($Arguments -contains 'switch') {{
+  if ($env:REPOPROBE_FAKE_SWITCH_REFUSE -eq '1') {{
+    Write-Output '{{"solution":{solution},"profile":"Debug|x64","database":"C:\\state\\compile_commands.json","database_exists":true,"published":null,"clangd_config":null,"clangd_config_error":"config warning","index":null,"restart_clangd":false}}'
+    exit 1
+  }}
+  Write-Output '{{"solution":{solution},"profile":"Debug|x64","database":"C:\\state\\compile_commands.json","database_exists":true,"published":"C:\\repo\\compile_commands.json","clangd_config":"C:\\state\\clangd.json","clangd_config_error":null,"index":null,"restart_clangd":true}}'
+  exit 0
+}}
 if (-not ($Arguments -contains 'sync') -and -not ($Arguments -contains 'build')) {{ Write-Error 'unexpected fake lazymsbuild command'; exit 1 }}
 if ($env:REPOPROBE_FAKE_OLD -eq '1') {{ Write-Error 'unknown argument --keep-active'; exit 2 }}
 $PID | Out-File -Encoding ascii $env:REPOPROBE_FAKE_PID
@@ -257,5 +265,50 @@ fn rejects_lazymsbuild_without_keep_active_without_switching() {
             .as_str()
             .unwrap()
             .contains("needs the version after 6398eb9")
+    );
+}
+
+#[test]
+fn failed_lazy_run_keeps_its_result() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .env("REPOPROBE_FAKE_FAIL", "1")
+        .args(["build", "repo", "Demo.sln", "Debug|x64", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let job: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(job["state"], "failed");
+    assert!(job["result"].is_object());
+    assert_eq!(job["result"]["exit_code"], 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("progress\t"));
+}
+
+#[test]
+fn switch_refusal_still_prints_documented_result() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .env("REPOPROBE_FAKE_SWITCH_REFUSE", "1")
+        .args(["switch", "repo", "Demo.sln", "Debug|x64", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["database"], true);
+    assert_eq!(result["published"], false);
+    assert_eq!(result["restart_clangd"], false);
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("lazymsbuild switch --force")
+    );
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("config warning")
     );
 }

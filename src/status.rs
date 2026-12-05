@@ -1,4 +1,5 @@
 use crate::model::*;
+use crate::process::command;
 use crate::storage::*;
 use crate::workspace::{
     folder_is_registered, moved_from, parse_workspace, path_under, slash_relative,
@@ -12,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,18 +72,6 @@ struct SkipGlobs {
 }
 
 #[derive(Serialize, Deserialize, Default)]
-struct IndexCache {
-    #[serde(default)]
-    folders: BTreeMap<String, CachedIndex>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct CachedIndex {
-    modified_ns: u128,
-    summary: Option<IndexSummary>,
-}
-
-#[derive(Serialize, Deserialize, Default)]
 struct TotalsCache {
     key: String,
     analysed_translation_units: usize,
@@ -118,7 +106,7 @@ pub fn lazymsbuild_executable() -> PathBuf {
 }
 
 pub fn lazymsbuild_version() -> String {
-    Command::new(lazymsbuild_executable())
+    command(lazymsbuild_executable())
         .arg("--version")
         .output()
         .ok()
@@ -283,12 +271,6 @@ fn status_repo(
         }
     };
     let global = global_settings(root)?;
-    let index_cache_file = cache_dir.join("indexes.json");
-    let mut index_cache: IndexCache = if refresh || !index_cache_file.exists() {
-        IndexCache::default()
-    } else {
-        read_json(&index_cache_file)?
-    };
     let mut units = Vec::new();
     if let Some(lazy_status) = lazy {
         for solution in lazy_status.solutions {
@@ -343,11 +325,7 @@ fn status_repo(
                     (None, None)
                 };
                 let split = profile.profile.split_once('|');
-                let index = summarize_index(
-                    &profile.folder,
-                    db.as_ref().map(|db| db.at.as_str()),
-                    &mut index_cache,
-                );
+                let index = summarize_index(&database_path)?;
                 patterns.push(PatternStatus {
                     configuration: split.map(|x| x.0).unwrap_or(&profile.profile).to_string(),
                     platform: split.map(|x| x.1).unwrap_or_default().to_string(),
@@ -376,7 +354,6 @@ fn status_repo(
             });
         }
     }
-    write_json_atomic_if_changed(&index_cache_file, &index_cache)?;
     let (analysed, not_in_db) =
         repository_totals(&path, &classes, &skip_globs, &units, &cache_dir, refresh)?;
     skipped_units.sort_by(|a, b| a.path.cmp(&b.path));
@@ -403,7 +380,7 @@ fn discover_files(path: &Path) -> Result<DiscoveredFiles> {
             error: Some(format!("repository path is missing: {}", path.display())),
         });
     }
-    let top = Command::new("git")
+    let top = command("git")
         .args(["-C"])
         .arg(path)
         .args(["rev-parse", "--show-toplevel"])
@@ -467,7 +444,7 @@ fn discover_files(path: &Path) -> Result<DiscoveredFiles> {
 }
 
 fn git_nul(path: &Path, arguments: &[&str]) -> Result<Vec<PathBuf>> {
-    let output = Command::new("git")
+    let output = command("git")
         .arg("-C")
         .arg(path)
         .args(arguments)
@@ -727,7 +704,7 @@ fn hash_file_fingerprint(hasher: &mut Sha256, path: &Path) -> Result<()> {
 }
 
 fn run_lazy(repo: &Path, arguments: &[&str]) -> Result<serde_json::Value> {
-    let output = Command::new(lazymsbuild_executable())
+    let output = command(lazymsbuild_executable())
         .arg("--json")
         .arg("-C")
         .arg(repo)
@@ -745,7 +722,7 @@ fn run_lazy(repo: &Path, arguments: &[&str]) -> Result<serde_json::Value> {
 }
 
 fn run_lazy_optional(repo: &Path, arguments: &[&str]) -> Result<Option<serde_json::Value>> {
-    let output = Command::new(lazymsbuild_executable())
+    let output = command(lazymsbuild_executable())
         .arg("--json")
         .arg("-C")
         .arg(repo)
@@ -1100,25 +1077,9 @@ fn program_files_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-fn summarize_index(
-    folder: &str,
-    database_at: Option<&str>,
-    cache: &mut IndexCache,
-) -> Option<IndexSummary> {
-    let index = Path::new(folder).join(".cache/clangd/index");
-    let key = display_path(&index);
-    let folder_modified = fs::metadata(&index)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
-        .map(|time| modified_ns(&time))
-        .unwrap_or_default();
-    if let Some(cached) = cache.folders.get(&key)
-        && cached.modified_ns == folder_modified
-        && let Some(mut summary) = cached.summary.clone()
-    {
-        summary.state = index_state(&summary.at, database_at);
-        return Some(summary);
-    }
+fn summarize_index(database: &Path) -> Result<Option<IndexSummary>> {
+    let folder = database.parent().context("database has no parent")?;
+    let index = folder.join(".cache/clangd/index");
     let mut files = 0;
     let mut latest = SystemTime::UNIX_EPOCH;
     if index.exists() {
@@ -1139,30 +1100,49 @@ fn summarize_index(
             }
         }
     }
-    let summary = (files > 0).then(|| IndexSummary {
-        state: index_state(&system_time_rfc3339(latest), database_at),
+    if files == 0 {
+        return Ok(None);
+    }
+    let marker_path = folder.join(".cache/clangd/repoprobe-index.json");
+    let marker: Option<IndexMarker> = if marker_path.exists() {
+        Some(read_json(&marker_path)?)
+    } else {
+        None
+    };
+    let database_modified = if database.exists() {
+        modified_ns(&fs::metadata(database)?.modified()?)
+    } else {
+        0
+    };
+    let state = if let Some(marker) = marker.as_ref() {
+        if marker.format_version != FORMAT_VERSION {
+            anyhow::bail!(
+                "unsupported index marker format version {}",
+                marker.format_version
+            );
+        }
+        if marker.database_modified_ns == database_modified {
+            "ready"
+        } else {
+            "stale"
+        }
+    } else if !database.exists() {
+        "ready"
+    } else if latest < fs::metadata(database)?.modified()? {
+        "stale"
+    } else {
+        "ready"
+    };
+    Ok(Some(IndexSummary {
+        state: state.to_string(),
         files,
         at: system_time_rfc3339(latest),
-    });
-    cache.folders.insert(
-        key,
-        CachedIndex {
-            modified_ns: folder_modified,
-            summary: summary.clone(),
-        },
-    );
-    summary
+        by_repoprobe: marker.is_some(),
+    }))
 }
 
-fn index_state(index_at: &str, database_at: Option<&str>) -> String {
-    let Some(database_at) = database_at else {
-        return "ready".to_string();
-    };
-    let stale = chrono::DateTime::parse_from_rfc3339(index_at)
-        .ok()
-        .zip(chrono::DateTime::parse_from_rfc3339(database_at).ok())
-        .is_some_and(|(index, database)| index < database);
-    if stale { "stale" } else { "ready" }.to_string()
+pub(crate) fn index_is_stale(database: &Path) -> Result<bool> {
+    Ok(summarize_index(database)?.is_none_or(|summary| summary.state == "stale"))
 }
 
 fn repository_totals(
@@ -1464,6 +1444,8 @@ fn folder_id(root: &Path, settings: &[RepoSettings], path: &Path) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     fn settings(id: &str, path: &str) -> RepoSettings {
@@ -1542,6 +1524,42 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn index_marker_overrides_old_shard_time_and_tracks_database_changes() {
+        let temp = tempdir().unwrap();
+        let folder = temp.path().join("profile");
+        let index = folder.join(".cache/clangd/index");
+        fs::create_dir_all(&index).unwrap();
+        fs::write(index.join("one.idx"), b"index").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let database = folder.join("compile_commands.json");
+        fs::write(&database, b"[]").unwrap();
+        let modified = modified_ns(&fs::metadata(&database).unwrap().modified().unwrap());
+        let summary = summarize_index(&database).unwrap().unwrap();
+        assert_eq!(summary.state, "stale");
+        assert!(!summary.by_repoprobe);
+
+        let marker = IndexMarker {
+            format_version: FORMAT_VERSION,
+            database_modified_ns: modified,
+            finished_at: now_rfc3339(),
+            files: 1,
+            clangd: IndexMarkerClangd {
+                path: "clangd.exe".to_string(),
+                version: "test".to_string(),
+            },
+        };
+        write_json_atomic(&folder.join(".cache/clangd/repoprobe-index.json"), &marker).unwrap();
+        let summary = summarize_index(&database).unwrap().unwrap();
+        assert_eq!(summary.state, "ready");
+        assert!(summary.by_repoprobe);
+        assert_eq!(summary.files, 1);
+
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&database, b"[{}]").unwrap();
+        assert!(index_is_stale(&database).unwrap());
     }
 
     #[test]

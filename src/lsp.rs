@@ -110,10 +110,12 @@ pub struct IndexProgress {
     pub done: Option<u64>,
     pub total: Option<u64>,
     pub message: String,
+    last_kind: Option<&'static str>,
 }
 
 impl IndexProgress {
     pub fn apply(&mut self, value: &Value) {
+        self.last_kind = None;
         if value.get("token").and_then(Value::as_str).or_else(|| {
             value
                 .get("params")
@@ -129,6 +131,7 @@ impl IndexProgress {
         };
         match params.get("kind").and_then(Value::as_str) {
             Some("begin") => {
+                self.last_kind = Some("begin");
                 self.active = true;
                 self.began = true;
                 self.generation += 1;
@@ -141,6 +144,7 @@ impl IndexProgress {
                 self.update_counts(params);
             }
             Some("report") => {
+                self.last_kind = Some("report");
                 self.message = params
                     .get("message")
                     .and_then(Value::as_str)
@@ -149,6 +153,7 @@ impl IndexProgress {
                 self.update_counts(params);
             }
             Some("end") => {
+                self.last_kind = Some("end");
                 self.active = false;
                 self.end_generation = self.generation;
             }
@@ -188,6 +193,10 @@ impl IndexProgress {
 
     pub fn timed_out(&self) -> bool {
         !self.began
+    }
+
+    pub fn last_kind(&self) -> Option<&'static str> {
+        self.last_kind
     }
 }
 
@@ -248,5 +257,12 @@ mod tests {
             ProgressAction::Finished
         );
         assert!(progress.timed_out());
+    }
+
+    #[test]
+    fn progress_ignores_other_tokens() {
+        let mut progress = IndexProgress::default();
+        progress.apply(&json!({"token":"other","value":{"kind":"end"}}));
+        assert_eq!(progress.last_kind(), None);
     }
 }

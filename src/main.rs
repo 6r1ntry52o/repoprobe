@@ -236,6 +236,9 @@ fn switch_command(root: &Path, args: SwitchArgs) -> Result<()> {
     } else {
         println!("{}", result.message);
     }
+    if result.exit_code != 0 {
+        std::process::exit(result.exit_code);
+    }
     Ok(())
 }
 
@@ -243,7 +246,7 @@ fn operation_command(root: &Path, kind: jobs::JobKindArg, args: OperationArgs) -
     if args.rebuild && kind != jobs::JobKindArg::Build {
         bail!("--rebuild is only valid for build");
     }
-    let job = jobs::queue(
+    let (job, created) = jobs::queue_with_created(
         root,
         kind,
         &args.repo,
@@ -252,7 +255,7 @@ fn operation_command(root: &Path, kind: jobs::JobKindArg, args: OperationArgs) -
         args.rebuild,
     )?;
     if args.wait {
-        let outcome = jobs::wait_job(root, &job.id)?;
+        let outcome = jobs::wait_job(root, &job.id, created)?;
         if args.json {
             println!("{}", serde_json::to_string_pretty(&outcome.job)?);
         } else {
@@ -265,7 +268,9 @@ fn operation_command(root: &Path, kind: jobs::JobKindArg, args: OperationArgs) -
             bail!("{}", outcome.job.error.unwrap_or_default());
         }
     } else {
-        jobs::spawn_worker(root, &job.id)?;
+        if created {
+            jobs::spawn_worker(root, &job.id)?;
+        }
         if args.json {
             println!("{}", serde_json::to_string_pretty(&job)?);
         } else {

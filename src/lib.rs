@@ -1,6 +1,7 @@
 pub mod jobs;
 pub mod lsp;
 pub mod model;
+mod process;
 pub mod status;
 pub mod storage;
 pub mod workspace;
