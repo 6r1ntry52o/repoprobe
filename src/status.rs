@@ -203,10 +203,12 @@ pub fn build_status(root: &Path, workspace: Option<&Path>, refresh: bool) -> Res
                 path: display_path(&executable_path(&executable)),
                 version: lazymsbuild_version(),
             },
+            clangd: crate::jobs::find_clangd(root)?,
         },
         workspaces,
         repos,
         orphans: find_orphans(root)?,
+        jobs: crate::jobs::list_jobs(root, false)?,
     })
 }
 
@@ -341,6 +343,11 @@ fn status_repo(
                     (None, None)
                 };
                 let split = profile.profile.split_once('|');
+                let index = summarize_index(
+                    &profile.folder,
+                    db.as_ref().map(|db| db.at.as_str()),
+                    &mut index_cache,
+                );
                 patterns.push(PatternStatus {
                     configuration: split.map(|x| x.0).unwrap_or(&profile.profile).to_string(),
                     platform: split.map(|x| x.1).unwrap_or_default().to_string(),
@@ -352,7 +359,7 @@ fn status_repo(
                     db,
                     build: None,
                     files: pattern_files,
-                    index: summarize_index(&profile.folder, &mut index_cache),
+                    index,
                     mirror: None,
                     gaps: None,
                 });
@@ -1093,7 +1100,11 @@ fn program_files_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-fn summarize_index(folder: &str, cache: &mut IndexCache) -> Option<IndexSummary> {
+fn summarize_index(
+    folder: &str,
+    database_at: Option<&str>,
+    cache: &mut IndexCache,
+) -> Option<IndexSummary> {
     let index = Path::new(folder).join(".cache/clangd/index");
     let key = display_path(&index);
     let folder_modified = fs::metadata(&index)
@@ -1103,8 +1114,10 @@ fn summarize_index(folder: &str, cache: &mut IndexCache) -> Option<IndexSummary>
         .unwrap_or_default();
     if let Some(cached) = cache.folders.get(&key)
         && cached.modified_ns == folder_modified
+        && let Some(mut summary) = cached.summary.clone()
     {
-        return cached.summary.clone();
+        summary.state = index_state(&summary.at, database_at);
+        return Some(summary);
     }
     let mut files = 0;
     let mut latest = SystemTime::UNIX_EPOCH;
@@ -1127,7 +1140,7 @@ fn summarize_index(folder: &str, cache: &mut IndexCache) -> Option<IndexSummary>
         }
     }
     let summary = (files > 0).then(|| IndexSummary {
-        state: "ready".to_string(),
+        state: index_state(&system_time_rfc3339(latest), database_at),
         files,
         at: system_time_rfc3339(latest),
     });
@@ -1139,6 +1152,17 @@ fn summarize_index(folder: &str, cache: &mut IndexCache) -> Option<IndexSummary>
         },
     );
     summary
+}
+
+fn index_state(index_at: &str, database_at: Option<&str>) -> String {
+    let Some(database_at) = database_at else {
+        return "ready".to_string();
+    };
+    let stale = chrono::DateTime::parse_from_rfc3339(index_at)
+        .ok()
+        .zip(chrono::DateTime::parse_from_rfc3339(database_at).ok())
+        .is_some_and(|(index, database)| index < database);
+    if stale { "stale" } else { "ready" }.to_string()
 }
 
 fn repository_totals(
@@ -1565,6 +1589,7 @@ mod tests {
             format_version: FORMAT_VERSION,
             sdk_roots: vec![r"C:\vendor-sdk".to_string()],
             toolchain_roots: vec![r"D:\toolchains".to_string()],
+            clangd: None,
         };
         assert_eq!(
             classify_outside(

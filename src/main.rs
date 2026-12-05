@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use repoprobe::jobs;
 use repoprobe::model::Policy;
 use repoprobe::status::{build_status, delete_orphan, discover_units, find_orphans};
 use repoprobe::storage::*;
@@ -39,6 +40,21 @@ enum Command {
     },
     /// Show the repository and pattern ledger.
     Status(StatusArgs),
+    /// Make a unit/profile active.
+    Switch(SwitchArgs),
+    /// Queue a compilation database sync.
+    Db(OperationArgs),
+    /// Queue a build.
+    Build(OperationArgs),
+    /// Queue clangd background indexing.
+    Index(OperationArgs),
+    /// List jobs.
+    Jobs(JobsArgs),
+    /// Cancel jobs.
+    Cancel(CancelArgs),
+    /// Run a queued job (internal).
+    #[command(hide = true)]
+    JobWorker { job_id: String },
     /// List orphaned repository data.
     Orphans {
         #[arg(long, value_name = "ID")]
@@ -108,6 +124,47 @@ struct StatusArgs {
     refresh: bool,
 }
 
+#[derive(Debug, Args)]
+struct SwitchArgs {
+    repo: String,
+    unit: String,
+    profile: String,
+    #[arg(long)]
+    prepare: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct OperationArgs {
+    repo: String,
+    unit: String,
+    profile: String,
+    #[arg(long)]
+    rebuild: bool,
+    #[arg(long)]
+    wait: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct JobsArgs {
+    #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CancelArgs {
+    job_id: Option<String>,
+    #[arg(long, conflicts_with = "job_id")]
+    all: bool,
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -156,7 +213,97 @@ fn run(cli: Cli) -> Result<()> {
         },
         Command::Status(args) => status_command(&root, args),
         Command::Orphans { delete } => orphan_command(&root, delete.as_deref()),
+        Command::Switch(args) => switch_command(&root, args),
+        Command::Db(args) => operation_command(&root, jobs::JobKindArg::Db, args),
+        Command::Build(args) => operation_command(&root, jobs::JobKindArg::Build, args),
+        Command::Index(args) => operation_command(&root, jobs::JobKindArg::Index, args),
+        Command::Jobs(args) => jobs_command(&root, args),
+        Command::Cancel(args) => cancel_command(&root, args),
+        Command::JobWorker { job_id } => {
+            let cancelled = jobs::run_worker(&root, &job_id)?;
+            if cancelled {
+                std::process::exit(130);
+            }
+            Ok(())
+        }
     }
+}
+
+fn switch_command(root: &Path, args: SwitchArgs) -> Result<()> {
+    let result = jobs::switch(root, &args.repo, &args.unit, &args.profile, args.prepare)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("{}", result.message);
+    }
+    Ok(())
+}
+
+fn operation_command(root: &Path, kind: jobs::JobKindArg, args: OperationArgs) -> Result<()> {
+    if args.rebuild && kind != jobs::JobKindArg::Build {
+        bail!("--rebuild is only valid for build");
+    }
+    let job = jobs::queue(
+        root,
+        kind,
+        &args.repo,
+        &args.unit,
+        &args.profile,
+        args.rebuild,
+    )?;
+    if args.wait {
+        let outcome = jobs::wait_job(root, &job.id)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&outcome.job)?);
+        } else {
+            println!("{}", jobs::job_line(&outcome.job));
+        }
+        if outcome.cancelled {
+            std::process::exit(130);
+        }
+        if outcome.job.state == repoprobe::model::JobState::Failed {
+            bail!("{}", outcome.job.error.unwrap_or_default());
+        }
+    } else {
+        jobs::spawn_worker(root, &job.id)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&job)?);
+        } else {
+            println!("{}", job.id);
+        }
+    }
+    Ok(())
+}
+
+fn jobs_command(root: &Path, args: JobsArgs) -> Result<()> {
+    let jobs = jobs::list_jobs(root, args.all)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&jobs)?);
+    } else {
+        for job in jobs {
+            println!("{}", jobs::job_line(&job));
+        }
+    }
+    Ok(())
+}
+
+fn cancel_command(root: &Path, args: CancelArgs) -> Result<()> {
+    if args.all == args.job_id.is_some() {
+        bail!("specify one job ID or --all");
+    }
+    let cancelled = if args.all {
+        jobs::cancel_all(root)?
+    } else {
+        vec![jobs::cancel(root, args.job_id.as_deref().unwrap())?]
+    };
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&cancelled)?);
+    } else {
+        for job in cancelled {
+            println!("{}\t{}", job.id, serde_json::to_string(&job.state)?);
+        }
+    }
+    Ok(())
 }
 
 fn workspace_command(root: &Path, command: WorkspaceCommand) -> Result<()> {

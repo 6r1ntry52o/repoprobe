@@ -35,7 +35,9 @@ repos/
     cache/
 ```
 
-`settings.json` is `{ "format_version": 1, "sdk_roots": [], "toolchain_roots": [] }`.
+`settings.json` is
+`{ "format_version": 1, "sdk_roots": [], "toolchain_roots": [], "clangd": null }`.
+`clangd` is optional; when present it is the first clangd lookup candidate.
 The root lists are absolute paths used for outside-file classification.
 
 `workspaces.json` is:
@@ -84,11 +86,13 @@ The top-level value is:
   "root": "D:\\repoprobe",
   "generated_at": "2026-12-04T12:00:00.000+09:00",
   "parts": {
-    "lazymsbuild": {"path":"C:\\tools\\lazymsbuild.exe","version":"lazymsbuild 1.0"}
+    "lazymsbuild": {"path":"C:\\tools\\lazymsbuild.exe","version":"lazymsbuild 1.0"},
+    "clangd": {"path":"C:\\tools\\clangd.exe","version":"clangd version 23.1","found_by":"environment"}
   },
   "workspaces": [],
   "repos": [],
-  "orphans": []
+  "orphans": [],
+  "jobs": []
 }
 ```
 
@@ -126,7 +130,8 @@ Each pattern has:
   `read` is `null` in stage 1a. `outside_repo` contains `registered`, `toolchain`, `sdk`,
   and `other`, each with `translation_units`, `include_folders`, up to 20 distinct `folders`,
   and `repo_ids` for registered-folder paths when applicable.
-- `index`: `null`, or `{state:"ready", files, at}` for a neighboring clangd index.
+- `index`: `null` without shards, otherwise `{state, files, at}`. `state` is `ready`
+  when the newest shard is not older than the database and `stale` when it is older.
 - `build`, `mirror`, and `gaps`: `null` in stage 1a.
 
 An orphan has `id`, optional `path`, `reason`, and recursive `size` in bytes. Orphans are
@@ -136,3 +141,80 @@ registered workspace. `settings/<ID>.json` is never deleted by orphan cleanup.
 `repos/<ID>/manifest.json` is exactly that repository's object from the `repos` array.
 Files under `repos/<ID>/cache/` are private caches and have no cross-version compatibility
 guarantee.
+
+## Operations and jobs
+
+`switch`, `db`, `build`, and `index` resolve the repository as `set` does (ID, absolute
+path, or unambiguous source-folder name). Unit paths are repository-relative and accept
+backslashes; profiles are `Configuration|Platform`.
+
+`repoprobe switch <repo> <unit> <profile> [--prepare] [--json]` returns:
+
+```json
+{
+  "repo":"sample-1a2b3c",
+  "unit":"Demo.sln",
+  "profile":"Debug|x64",
+  "database":true,
+  "published":true,
+  "clangd_config":"C:\\repoprobe\\clangd.json",
+  "restart_clangd":true,
+  "jobs":[],
+  "message":"switched Demo.sln to Debug|x64"
+}
+```
+
+The database/publication/config fields and message are normalized from lazymsbuild's
+switch JSON. `database` and `published` indicate the selected profile's database state.
+`--prepare` queues a database job first when needed, then an index job when the index is
+missing or stale. Queuing does not delay the switch result.
+
+`repoprobe db|build|index <repo> <unit> <profile> [--rebuild] [--wait] [--json]`
+queues one job. `--rebuild` applies only to `build`. Without `--wait`, the JSON form is a
+queued job and the text form is its ID; the worker has already been detached before the
+command returns. An identical queued job is returned without creating a second file.
+`--wait` runs with progress on stderr and uses exit 0 on success, 1 on failure, and 130 on
+cancellation.
+
+Jobs are stored in `run/jobs/<id>.json`, with `run/jobs/<id>.log` for child and worker
+output. The id begins with local `YYYYMMDD-HHMMSS-` and is ordered chronologically. Updates
+are atomic. A job has this public shape:
+
+```json
+{
+  "format_version":1,
+  "id":"20261205-221530-a1b2",
+  "kind":"build",
+  "repo":"sample-1a2b3c",
+  "repo_path":"C:\\src\\sample",
+  "unit":"Demo.sln",
+  "profile":"Release|x64",
+  "rebuild":false,
+  "state":"running",
+  "created_at":"2026-12-05T22:15:30.000+09:00",
+  "started_at":"2026-12-05T22:15:30.100+09:00",
+  "finished_at":null,
+  "worker_pid":1234,
+  "progress":{"percentage":null,"done":null,"total":null,"message":"building"},
+  "result":null,
+  "error":null,
+  "log":"D:\\repoprobe\\run\\jobs\\20261205-221530-a1b2.log"
+}
+```
+
+Terminal states are `succeeded`, `failed`, and `cancelled`. Database/build results contain
+`state`, `exit_code`, `errors`, `warnings`, optional `entries`, up to five `notes`, and
+lazymsbuild's `log`. Index results contain `files`, `seconds`, and `clangd` (`path` and
+`version`). Private `.lock`, `.worker`, and `.cancel` files coordinate process hand-over
+and cancellation and are not part of the public job JSON.
+
+`repoprobe jobs [--all] [--json]` reads only `run/jobs`. It returns queued/running jobs and
+jobs finished in the last 10 minutes. `--all` returns every retained job. The text form is
+one tab-separated line per job. `status --json` includes the default jobs-array result.
+`repoprobe cancel <id>|--all [--json]` cancels queued/running work; cancellation of a
+terminal job is a successful no-op.
+
+Workers impose FIFO within each repository and may run for different repositories in
+parallel. Finished jobs and their logs are retained for seven days. A running job whose
+recorded worker PID and process start time no longer match a live process is changed to
+failed with `the worker stopped` the next time jobs are listed.

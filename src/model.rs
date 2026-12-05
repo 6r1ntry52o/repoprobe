@@ -14,6 +14,8 @@ pub struct GlobalSettings {
     pub format_version: u32,
     pub sdk_roots: Vec<String>,
     pub toolchain_roots: Vec<String>,
+    #[serde(default)]
+    pub clangd: Option<String>,
 }
 
 impl Default for GlobalSettings {
@@ -22,6 +24,7 @@ impl Default for GlobalSettings {
             format_version: FORMAT_VERSION,
             sdk_roots: Vec::new(),
             toolchain_roots: Vec::new(),
+            clangd: None,
         }
     }
 }
@@ -190,12 +193,20 @@ pub struct RepoStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Parts {
     pub lazymsbuild: LazymsbuildPart,
+    pub clangd: Option<ClangdPart>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LazymsbuildPart {
     pub path: String,
     pub version: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClangdPart {
+    pub path: String,
+    pub version: String,
+    pub found_by: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -215,6 +226,68 @@ pub struct Status {
     pub workspaces: Vec<WorkspaceStatus>,
     pub repos: Vec<RepoStatus>,
     pub orphans: Vec<Orphan>,
+    #[serde(default)]
+    pub jobs: Vec<Job>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum JobKind {
+    Db,
+    Build,
+    Index,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum JobState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct JobProgress {
+    pub percentage: Option<u64>,
+    pub done: Option<u64>,
+    pub total: Option<u64>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub format_version: u32,
+    pub id: String,
+    pub kind: JobKind,
+    pub repo: String,
+    pub repo_path: String,
+    pub unit: String,
+    pub profile: String,
+    pub rebuild: bool,
+    pub state: JobState,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub worker_pid: Option<u32>,
+    pub progress: JobProgress,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub log: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SwitchResult {
+    pub repo: String,
+    pub unit: String,
+    pub profile: String,
+    pub database: bool,
+    pub published: bool,
+    pub clangd_config: Option<String>,
+    pub restart_clangd: bool,
+    pub jobs: Vec<Job>,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
