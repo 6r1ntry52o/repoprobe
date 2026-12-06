@@ -368,6 +368,8 @@ class Fixture:
         shared_include = (
             "..\\..\\..\\共有ソース;" if include_shared_sources else ""
         )
+        # PlatformToolset goes after Microsoft.Cpp.Default.props, which defines DefaultPlatformToolset;
+        # before it the value is empty and MSBuild falls back to v100 (Visual Studio 2010, MSB8020).
         text = f"""<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
@@ -380,10 +382,9 @@ class Fixture:
   <PropertyGroup Label="Globals">
     <ProjectGuid>{{{guid(f"project/{project_name}")}}}</ProjectGuid>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
-    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\\Microsoft.Cpp.Default.props" />
-  <PropertyGroup><ConfigurationType>{config_type}</ConfigurationType>{clr}{nmake}</PropertyGroup>
+  <PropertyGroup><ConfigurationType>{config_type}</ConfigurationType><PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>{clr}{nmake}</PropertyGroup>
   <Import Project="$(VCTargetsPath)\\Microsoft.Cpp.props" />
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
     <ClCompile><PreprocessorDefinitions>FEATURE_NET;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
