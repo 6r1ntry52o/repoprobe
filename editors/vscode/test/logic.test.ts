@@ -55,6 +55,30 @@ test("management model preserves order, blanks repeated left values, and marks c
   assert.equal(model.headings[4]?.kind, "error");
 });
 
+test("build cells show last result, failure, no record, and running override", () => {
+  const model = managementModel(status, "C:\\src\\ws\\一番.code-workspace");
+  assert.equal(model.rows[0]?.cells[5]?.text, "✓ 12/04 13:25");
+  assert.equal(model.rows[0]?.cells[5]?.mark, "good");
+  assert.equal(model.rows[0]?.cells[5]?.title, "成功・エラー 0・警告 2");
+  assert.equal(model.rows[0]?.cells[5]?.log, "C:\\build\\Debug-x64.log");
+  assert.equal(model.rows[1]?.cells[5]?.text, "✕ 12/04 13:20");
+  assert.equal(model.rows[1]?.cells[5]?.mark, "bad");
+  assert.equal(model.rows[1]?.cells[5]?.title, "cannot compile Demo.cpp・エラー 3・警告 1");
+  assert.equal(model.rows[1]?.cells[5]?.log, "C:\\build\\Debug-x86.log");
+  assert.deepEqual(model.rows[2]?.cells[5], { text: "-", mark: "none" });
+
+  const running = {
+    format_version: 1, id: "running-build", kind: "build" as const, repo: "repo-a",
+    unit: "XX.sln", profile: "Debug|x64", state: "running" as const,
+    created_at: new Date(Date.now() - 12_000).toISOString(), started_at: new Date(Date.now() - 12_000).toISOString(),
+    finished_at: null, progress: {}, result: null, error: null, log: "C:\\jobs\\running.log"
+  };
+  const overridden = managementModel(status, "C:\\src\\ws\\一番.code-workspace", undefined, [running]);
+  assert.equal(overridden.rows[0]?.cells[5]?.mark, "progress");
+  assert.match(overridden.rows[0]?.cells[5]?.text ?? "", /^… \d+:\d{2}$/);
+  assert.equal(overridden.rows[0]?.cells[5]?.log, undefined);
+});
+
 test("management filters hidden patterns and target-only rows", () => {
   const shown = managementModel(status, "C:\\src\\ws\\一番.code-workspace", {
     targetOnly: false,

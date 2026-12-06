@@ -161,6 +161,26 @@ pub struct IndexMarkerClangd {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BuildSummary {
+    pub state: String,
+    pub at: String,
+    pub errors: u64,
+    pub warnings: u64,
+    pub error: Option<String>,
+    pub log: String,
+    pub job_log: String,
+    pub job: String,
+    pub binlog: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct BuildsFile {
+    pub format_version: u32,
+    #[serde(default)]
+    pub builds: BTreeMap<String, BuildSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PatternStatus {
     pub configuration: String,
     pub platform: String,
@@ -170,7 +190,7 @@ pub struct PatternStatus {
     pub new: bool,
     pub active: bool,
     pub db: Option<DatabaseSummary>,
-    pub build: Option<serde_json::Value>,
+    pub build: Option<BuildSummary>,
     pub files: Option<PatternFiles>,
     pub index: Option<IndexSummary>,
     pub mirror: Option<serde_json::Value>,

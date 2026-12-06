@@ -27,6 +27,18 @@ export interface IndexSummary {
   at: string;
 }
 
+export interface BuildSummary {
+  state: "succeeded" | "failed";
+  at: string;
+  errors: number;
+  warnings: number;
+  error: string | null;
+  log: string;
+  job_log: string;
+  job: string;
+  binlog: string | null;
+}
+
 export type JobState = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 export type JobKind = "db" | "build" | "index";
 
@@ -62,7 +74,7 @@ export interface PatternStatus {
   new: boolean;
   active: boolean;
   db: DatabaseSummary | null;
-  build: unknown | null;
+  build: BuildSummary | null;
   files: PatternFiles | null;
   index: IndexSummary | null;
   mirror: unknown | null;
@@ -144,6 +156,7 @@ export interface Cell {
   text: string;
   mark: "good" | "warning" | "bad" | "none" | "new" | "progress";
   title?: string;
+  log?: string;
 }
 
 export interface ManagementRow {
@@ -174,6 +187,7 @@ export interface PatternDetail {
   staleProjects: number | null;
   outsideFolders: OutsideFolderDetail[];
   index: { files: number; at: string } | null;
+  build: BuildSummary | null;
 }
 
 export interface RepoHeading {
@@ -526,6 +540,21 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
   const analysed: Cell = pattern.files === null || pattern.db === null
     ? { text: "-", mark: "none" }
     : { text: formatNumber(pattern.files.translation_units), mark: "none", title: `翻訳単位 ${formatNumber(pattern.files.translation_units)}・読まれるヘッダは後の段で数える・${outsideText(pattern.files)}` };
+  const build: Cell = pattern.build === null
+    ? { text: "-", mark: "none" }
+    : pattern.build.state === "succeeded"
+    ? {
+        text: `✓ ${formatTime(pattern.build.at)}`,
+        mark: "good",
+        title: `成功・エラー 0・警告 ${formatNumber(pattern.build.warnings)}`,
+        log: pattern.build.log
+      }
+    : {
+        text: `✕ ${formatTime(pattern.build.at)}`,
+        mark: "bad",
+        title: `${pattern.build.error ? `${pattern.build.error}・` : ""}エラー ${formatNumber(pattern.build.errors)}・警告 ${formatNumber(pattern.build.warnings)}`,
+        log: pattern.build.log
+      };
   const index: Cell = pattern.index === null
     ? { text: "-", mark: "none" }
     : pattern.index.state === "stale"
@@ -537,7 +566,7 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
     { text: sameConfiguration ? "" : pattern.configuration, mark: "none" },
     { text: pattern.platform, mark: "none" },
     policy,
-    { text: "-", mark: "none" },
+    build,
     db,
     coverage,
     analysed,
@@ -653,7 +682,8 @@ export function managementModel(
                 folders: outside.include_folders
               }))
             ),
-            index: pattern.index === null ? null : { files: pattern.index.files, at: formatTime(pattern.index.at) }
+            index: pattern.index === null ? null : { files: pattern.index.files, at: formatTime(pattern.index.at) },
+            build: pattern.build === null ? null : { ...pattern.build, at: formatTime(pattern.build.at) }
           }
         });
         if (effectiveTarget) filteredTargetCount += 1;

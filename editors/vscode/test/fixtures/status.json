@@ -45,7 +45,17 @@
               "configuration": "Debug", "platform": "x64", "profile": "Debug|x64",
               "policy": "target", "new": false, "active": true, "reason": null,
               "db": { "at": "2026-12-04T13:27:00+09:00", "entries": 350, "coverage": [342, 350], "stale_projects": 1, "path": "C:\\db\\debug.json" },
-              "build": null,
+              "build": {
+                "state": "succeeded",
+                "at": "2026-12-04T13:25:00+09:00",
+                "errors": 0,
+                "warnings": 2,
+                "error": null,
+                "log": "C:\\build\\Debug-x64.log",
+                "job_log": "C:\\jobs\\build-success.log",
+                "job": "build-success",
+                "binlog": "C:\\build\\Debug-x64.binlog"
+              },
               "files": { "translation_units": 342, "outside_repo": {
                 "registered": { "translation_units": 2, "include_folders": 1, "folders": ["C:\\src\\同名2"], "repo_ids": { "C:\\src\\同名2": "repo-b" } },
                 "sdk": { "translation_units": 3, "include_folders": 2, "folders": ["C:\\SDK"] },
@@ -58,7 +68,19 @@
             {
               "configuration": "Debug", "platform": "x86", "profile": "Debug|x86",
               "policy": "target", "new": true, "active": false, "reason": null,
-              "db": null, "build": null, "files": null, "index": null, "mirror": null, "gaps": null
+              "db": null,
+              "build": {
+                "state": "failed",
+                "at": "2026-12-04T13:20:00+09:00",
+                "errors": 3,
+                "warnings": 1,
+                "error": "cannot compile Demo.cpp",
+                "log": "C:\\build\\Debug-x86.log",
+                "job_log": "C:\\jobs\\build-failed.log",
+                "job": "build-failed",
+                "binlog": null
+              },
+              "files": null, "index": null, "mirror": null, "gaps": null
             }
           ]
         },

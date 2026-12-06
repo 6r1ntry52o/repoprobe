@@ -1,7 +1,7 @@
 use crate::lsp::{IndexProgress, ProgressAction, read_message, write_message};
 use crate::model::{
-    ClangdPart, FORMAT_VERSION, IndexMarker, IndexMarkerClangd, Job, JobKind, JobProgress,
-    JobState, SwitchResult,
+    BuildSummary, BuildsFile, ClangdPart, FORMAT_VERSION, IndexMarker, IndexMarkerClangd, Job,
+    JobKind, JobProgress, JobState, SwitchResult,
 };
 use crate::process::command;
 use crate::status::{discover_units, lazymsbuild_executable};
@@ -580,11 +580,75 @@ pub fn run_worker(root: &Path, id: &str) -> Result<bool> {
     }
     job.finished_at = Some(now_rfc3339());
     save_job(root, &job)?;
+    if job.kind == JobKind::Build
+        && matches!(job.state, JobState::Succeeded | JobState::Failed)
+        && let Err(error) = save_build_summary(root, &job)
+    {
+        let _ = append_log(
+            root,
+            id,
+            &format!("[{}] cannot write builds.json: {error:#}\n", now_rfc3339()),
+        );
+    }
     append_log(root, id, &format!("[{}] {:?}\n", now_rfc3339(), job.state))?;
     let _ = fs::remove_file(lock_file(root, id));
     let _ = fs::remove_file(worker_file(root, id));
     eprintln!("{}", job_line(&job));
     Ok(job.state == JobState::Cancelled)
+}
+
+fn save_build_summary(root: &Path, job: &Job) -> Result<()> {
+    let path = root.join("repos").join(&job.repo).join("builds.json");
+    // An unreadable or other-version file is replaced rather than blocking every later build.
+    let mut file = read_json::<BuildsFile>(&path)
+        .ok()
+        .filter(|file| file.format_version == FORMAT_VERSION)
+        .unwrap_or_else(|| BuildsFile {
+            format_version: FORMAT_VERSION,
+            builds: Default::default(),
+        });
+    let result = job.result.as_ref();
+    let log = result
+        .and_then(|value| value.get("log"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&job.log)
+        .to_string();
+    let binlog_path = Path::new(&log).with_extension("binlog");
+    let binlog = binlog_path.is_file().then(|| display_path(&binlog_path));
+    let summary = BuildSummary {
+        state: match job.state {
+            JobState::Succeeded => "succeeded",
+            JobState::Failed => "failed",
+            _ => unreachable!(),
+        }
+        .to_string(),
+        at: job.finished_at.clone().unwrap_or_default(),
+        errors: result
+            .and_then(|value| value.get("errors"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        warnings: result
+            .and_then(|value| value.get("warnings"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        error: if job.state == JobState::Failed {
+            job.error
+                .as_deref()
+                .and_then(|value| value.lines().next())
+                .map(str::trim)
+                .map(str::to_string)
+        } else {
+            None
+        },
+        log,
+        job_log: job.log.clone(),
+        job: job.id.clone(),
+        binlog,
+    };
+    file.builds
+        .insert(format!("{}|{}", job.unit, job.profile), summary);
+    write_json_atomic(&path, &file)
 }
 
 fn wait_to_claim(root: &Path, id: &str) -> Result<Option<Job>> {

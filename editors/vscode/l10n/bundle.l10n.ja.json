@@ -1,4 +1,5 @@
 {
+  "repoprobe": "repoprobe",
   "Workspaces": "ワークスペース",
   "This Window's Repositories": "この窓のリポ",
   "Register": "登録",
@@ -46,7 +47,8 @@
   "Files": "ファイル",
   "▶ marks the pattern currently read by the user's editor clangd": "▶＝人のエディタの clangd が今読むパターン",
   "✓ target, excluded (hover for reason), ✱ new (added configuration in a solution; target until decided), or hidden (only when showing hidden items)": "✓ 対象・外す（理由はマウスを置くと）・✱ 新（ソリューションに増えた構成。決めるまで対象）・隠す（「隠したものも出す」の時だけ）",
-  "Result and time of the last build (build comes in a later stage)": "最後のビルドの結果と日時（ビルドは後の段で）",
+  "Result and time of the last build. Click it to open the log": "最後のビルドの結果と日時。押すとログを開く",
+  "Last build": "最後のビルド",
   "Time compile_commands.json was created. ! means an old project; a targeted pattern without it is ✕ missing": "compile_commands.json を作った日時。古いプロジェクトがあれば !。対象なのに無ければ ✕ 無し",
   "Sources compiled by this pattern that have a database entry (not the repository file count)": "このパターンでコンパイルするソースのうち、DB に項目のあるもの（リポのファイル数ではない）",
   "Files analysed by this pattern. Currently translation units only (included headers are added in a later stage)": "このパターンで解析するファイル。今は翻訳単位だけ（読まれるヘッダは後の段で足す）",

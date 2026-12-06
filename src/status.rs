@@ -296,6 +296,11 @@ fn status_repo(
             }
         }
     };
+    let builds_file: BuildsFile =
+        read_json::<BuildsFile>(&root.join("repos").join(&settings.id).join("builds.json"))
+            .ok()
+            .filter(|file| file.format_version == FORMAT_VERSION)
+            .unwrap_or_default();
     let global = global_settings(root)?;
     let mut units = Vec::new();
     if let Some(lazy_status) = lazy {
@@ -361,7 +366,10 @@ fn status_repo(
                     new: pattern_is_new(settings, &relative, &profile.profile),
                     active: profile.active,
                     db,
-                    build: None,
+                    build: builds_file
+                        .builds
+                        .get(&format!("{relative}|{}", profile.profile))
+                        .cloned(),
                     files: pattern_files,
                     index,
                     mirror: None,

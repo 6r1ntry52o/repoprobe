@@ -221,7 +221,7 @@
       const th = node("th", index < 4 ? "fixed-column" : "", value);
       th.title = helps[index] || value;
       if ([7, 8, 10, 11].includes(index)) th.classList.add("numeric");
-      if ([6, 9].includes(index)) th.classList.add("time");
+      if ([5, 6, 9].includes(index)) th.classList.add("time");
       if (index === 3) th.append(node("span", "more-columns", "›"));
       if (index < 4) th.style.setProperty("--fixed-index", String(index));
       headerRow.append(th);
@@ -254,10 +254,20 @@
       const td = node("td", `${cellIndex < 4 ? "fixed-column " : ""}mark-${cell.mark}`);
       if (cellIndex < 4) td.style.setProperty("--fixed-index", String(cellIndex));
       if (cellIndex === 0 && rowModel.active) td.append(node("span", "active-marker", "▶"));
-      if (cell.text) td.append(node("span", "", `${cellIndex === 0 && rowModel.active ? " " : ""}${cell.text}`));
+      if (cell.text) {
+        const prefix = cellIndex === 0 && rowModel.active ? " " : "";
+        if (cell.log) {
+          td.append(button(`${prefix}${cell.text}`, (event) => {
+            event.stopPropagation();
+            post("openLog", { path: cell.log });
+          }, "link-button"));
+        } else {
+          td.append(node("span", "", `${prefix}${cell.text}`));
+        }
+      }
       if (cell.title) td.title = cell.title;
       if ([7, 8, 10, 11].includes(cellIndex)) td.classList.add("numeric");
-      if ([6, 9].includes(cellIndex)) td.classList.add("time");
+      if ([5, 6, 9].includes(cellIndex)) td.classList.add("time");
       row.append(td);
     });
     row.addEventListener("click", (event) => selectRow(event, rowModel.key, index, rows));
@@ -402,6 +412,20 @@
     const grid = node("dl", "detail-grid");
     [["databasePath", detail.databasePath], ["entries", detail.entries === null ? null : number(detail.entries)], ["coverage", detail.coverage ? `${number(detail.coverage[0])}/${number(detail.coverage[1])}` : null], ["staleProjects", detail.staleProjects === null ? null : number(detail.staleProjects)]]
       .forEach(([term, value]) => grid.append(node("dt", "", label(term)), node("dd", "", value ?? "-")));
+    grid.append(node("dt", "", label("lastBuild")));
+    const build = node("dd");
+    if (detail.build) {
+      build.append(node(
+        "span",
+        detail.build.state === "succeeded" ? "mark-good" : "mark-bad",
+        `${detail.build.state === "succeeded" ? "✓ 成功" : "✕ 失敗"}・${detail.build.at}・エラー ${number(detail.build.errors)}・警告 ${number(detail.build.warnings)}`
+      ));
+      build.append(node("span", "", "・"), copyButton(detail.build.log));
+      if (detail.build.binlog) build.append(node("span", "", "・"), copyButton(detail.build.binlog));
+    } else {
+      build.append(node("span", "muted", "-"));
+    }
+    grid.append(build);
     cell.append(grid);
     const outside = node("section", "outside-folders");
     outside.append(node("h4", "", label("outsideFolders")));

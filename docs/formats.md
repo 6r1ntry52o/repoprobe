@@ -136,13 +136,25 @@ Each pattern has:
   time is compared with the database time for compatibility with editor-built indexes.
   `by_repoprobe` is true when the marker is present. `files` and `at` continue to
   describe the shards.
-- `build`, `mirror`, and `gaps`: `null` in stage 1a.
+- `build`: the last completed build for this unit/profile, or `null`. Its shape is
+  `{state, at, errors, warnings, error, log, job_log, job, binlog}`. `state` is
+  `succeeded` or `failed`; the other fields identify the completion time, diagnostics,
+  result and worker logs, job ID, and optional `.binlog` path. A cancelled build does not
+  replace the previous record.
+- `mirror` and `gaps`: `null` in stage 1a.
 
 An orphan has `id`, optional `path`, `reason`, and recursive `size` in bytes. Orphans are
 `repos/<ID>` directories with no settings, a missing settings source path, or no containing
 registered workspace. `settings/<ID>.json` is never deleted by orphan cleanup.
 
 `repos/<ID>/manifest.json` is exactly that repository's object from the `repos` array.
+`repos/<ID>/builds.json` stores the latest succeeded or failed build for each
+`<unit>|<profile>`:
+
+```json
+{"format_version":1,"builds":{"<unit>|<profile>":{"state":"succeeded","at":"<RFC3339>","errors":0,"warnings":0,"error":null,"log":"<result log or job log>","job_log":"<job log>","job":"<job ID>","binlog":null}}}
+```
+
 Files under `repos/<ID>/cache/` are private caches and have no cross-version compatibility
 guarantee.
 

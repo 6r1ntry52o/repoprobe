@@ -257,6 +257,9 @@ fn detached_worker_finishes_after_queueing_parent_exits() {
 #[test]
 fn cancel_kills_a_running_fake_child_tree() {
     let fixture = Fixture::new();
+    let builds_path = fixture.home.join("repos/repo/builds.json");
+    let original_builds = br#"{"format_version":1,"builds":{"old":{"state":"failed","at":"earlier","errors":1,"warnings":0,"error":"old","log":"old.log","job_log":"old-job.log","job":"old-job","binlog":null}}}"#.as_slice();
+    fs::write(&builds_path, original_builds).unwrap();
     let queued =
         successful(fixture.queue_output(&["build", "repo", "Demo.sln", "Debug|x64", "--json"]));
     let id = queued["id"].as_str().unwrap();
@@ -291,6 +294,81 @@ fn cancel_kills_a_running_fake_child_tree() {
     assert!(
         !process_alive(pid),
         "cancelled child PID {pid} is still alive"
+    );
+    assert_eq!(fs::read(&builds_path).unwrap(), original_builds);
+}
+
+#[test]
+fn completed_builds_are_persisted_and_exposed_by_status() {
+    let fixture = Fixture::new();
+    let succeeded = fixture
+        .command()
+        .env("REPOPROBE_FAKE_FAST", "1")
+        .args(["build", "repo", "Demo.sln", "Debug|x64", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert!(succeeded.status.success());
+    let succeeded_job: Value = serde_json::from_slice(&succeeded.stdout).unwrap();
+    let builds_path = fixture.home.join("repos/repo/builds.json");
+    let builds: Value = serde_json::from_slice(&fs::read(&builds_path).unwrap()).unwrap();
+    let summary = &builds["builds"]["Demo.sln|Debug|x64"];
+    assert_eq!(summary["state"], "succeeded");
+    assert_eq!(summary["at"], succeeded_job["finished_at"]);
+    assert_eq!(summary["errors"], 0);
+    assert_eq!(summary["warnings"], 2);
+    assert_eq!(summary["error"], Value::Null);
+    assert_eq!(summary["log"], succeeded_job["log"]);
+    assert_eq!(summary["job_log"], succeeded_job["log"]);
+    assert_eq!(summary["job"], succeeded_job["id"]);
+
+    let workspace = fixture._temp.path().join("workspace.code-workspace");
+    fs::write(
+        &workspace,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "folders": [{"path": fixture.repo}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        fixture.home.join("settings/workspaces.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "format_version": FORMAT_VERSION,
+            "workspaces": [{
+                "file": workspace,
+                "added_at": "2026-12-04T00:00:00+09:00"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let status = successful(fixture.output(&["status", "--json"]));
+    assert_eq!(
+        status["repos"][0]["units"][0]["patterns"][0]["build"]["state"], "succeeded",
+        "{status}"
+    );
+
+    let failed = fixture
+        .command()
+        .env("REPOPROBE_FAKE_FAST", "1")
+        .env("REPOPROBE_FAKE_JSON_FAILED", "1")
+        .args(["build", "repo", "Demo.sln", "Debug|x64", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    let failed_job: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let builds: Value = serde_json::from_slice(&fs::read(&builds_path).unwrap()).unwrap();
+    let summary = &builds["builds"]["Demo.sln|Debug|x64"];
+    assert_eq!(summary["state"], "failed");
+    assert_eq!(summary["errors"], 1);
+    assert_eq!(
+        summary["error"],
+        failed_job["error"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
     );
 }
 

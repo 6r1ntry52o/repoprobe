@@ -103,7 +103,7 @@ function strings(): WebviewStrings {
     files: vscode.l10n.t("Files"),
     repositoryHelp: vscode.l10n.t("▶ marks the pattern currently read by the user's editor clangd"),
     targetHelp: vscode.l10n.t("✓ target, excluded (hover for reason), ✱ new (added configuration in a solution; target until decided), or hidden (only when showing hidden items)"),
-    buildHelp: vscode.l10n.t("Result and time of the last build (build comes in a later stage)"),
+    buildHelp: vscode.l10n.t("Result and time of the last build. Click it to open the log"),
     databaseHelp: vscode.l10n.t("Time compile_commands.json was created. ! means an old project; a targeted pattern without it is ✕ missing"),
     coverageHelp: vscode.l10n.t("Sources compiled by this pattern that have a database entry (not the repository file count)"),
     analysedFilesHelp: vscode.l10n.t("Files analysed by this pattern. Currently translation units only (included headers are added in a later stage)"),
@@ -119,7 +119,8 @@ function strings(): WebviewStrings {
     jobs: vscode.l10n.t("Jobs"),
     cancel: vscode.l10n.t("Cancel"),
     queued: vscode.l10n.t("Queued"),
-    openLog: vscode.l10n.t("Open log")
+    openLog: vscode.l10n.t("Open log"),
+    lastBuild: vscode.l10n.t("Last build")
   };
 }
 
