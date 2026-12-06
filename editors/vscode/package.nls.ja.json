@@ -12,5 +12,5 @@
   "command.cancelJob": "ジョブを中止",
   "view.workspaces": "ワークスペース",
   "view.current": "この窓のリポ",
-  "setting.path": "repoprobe 実行ファイルのパス。空欄なら PATH の repoprobe を使います。"
+  "setting.path": "repoprobe 実行ファイルのパス。空欄ならこの拡張に同梱したものを使い、同梱されていない配布では PATH の repoprobe を使います。"
 }

@@ -18,6 +18,7 @@ import {
   statusBarText,
   workspaceList
 } from "./logic";
+import { cliEnvironment, resolveCli } from "./toolchain";
 
 const execFileAsync = promisify(execFile);
 const ROOT = "repoprobe";
@@ -129,10 +130,6 @@ function strings(): WebviewStrings {
   };
 }
 
-function cliPath(): string {
-  return vscode.workspace.getConfiguration(ROOT).get<string>("path", "").trim() || "repoprobe";
-}
-
 function currentWorkspaceFile(): string | undefined {
   return vscode.workspace.workspaceFile?.scheme === "file" ? vscode.workspace.workspaceFile.fsPath : undefined;
 }
@@ -142,8 +139,10 @@ async function runCli(args: string[]): Promise<string> {
     throw new Error(vscode.l10n.t("repoprobe will not run in an untrusted workspace."));
   }
   try {
-    const result = await execFileAsync(cliPath(), args, {
-      env: process.env,
+    const configured = vscode.workspace.getConfiguration(ROOT).get<string>("path", "");
+    const cli = resolveCli(configured, extensionContext.extensionPath);
+    const result = await execFileAsync(cli.path, args, {
+      env: cliEnvironment(extensionContext.extensionPath, cli.bundled),
       timeout: 60_000,
       windowsHide: true,
       maxBuffer: 16 * 1024 * 1024

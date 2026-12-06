@@ -37,18 +37,25 @@ Workspace removal and orphan cleanup never delete repository settings.
 
 ## VS Code extension
 
-`editors/vscode` contains the read-only repoprobe ledger extension. It shows registered
+`editors/vscode` contains the repoprobe ledger extension. It shows registered
 workspaces, this window's repositories and the active lazymsbuild pattern, and the per-pattern
-database/index state without starting builds, indexing, or gap repair. Set `repoprobe.path` only
-when the CLI is not available on `PATH`.
+database/index state, and can start builds and checks. The packaged Windows extension is
+self-contained: it bundles `repoprobe.exe`, `lazymsbuild.exe`, its logger, and `mixenc.exe`.
+The sibling executables are available to the repoprobe process through its `PATH`; set
+`repoprobe.path` only to override the bundled CLI.
 
 ```console
 cd editors/vscode
 npm install
-npm run compile
-npm test
 npm run package
 ```
+
+Packaging takes release executables from this repository, `../lazymsbuild`, and `../mixenc`.
+`REPOPROBE_EXE`, `LAZYMSBUILD_EXE`, `LAZYMSBUILD_LOGGER`, and `MIXENC_EXE` can name different
+inputs. `cargo-about` must be installed. `npm run package` verifies the three executables,
+generates each binary's third-party license notices, creates the `bin` staging directory, runs
+the extension tests, and produces the Windows x64 VSIX. Generated `bin` and `.vsix` files are
+ignored; the packaged VSIX contains them.
 
 ## Development
 

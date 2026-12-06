@@ -122,7 +122,9 @@
     "compile": "tsc -p .",
     "test": "node --test out/test/*.test.js",
     "smoke": "node test/smoke.cjs",
-    "package": "vsce package --no-dependencies"
+    "stage-tools": "node scripts/stage-tools.cjs",
+    "prepackage": "npm run compile && npm test && npm run stage-tools",
+    "package": "vsce package --no-dependencies --target win32-x64"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

@@ -1,6 +1,7 @@
 node_modules/**
 .tmp-*/**
 out/test/**
+scripts/**
 src/**
 test/**
 tsconfig.json

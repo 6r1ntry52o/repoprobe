@@ -12,5 +12,5 @@
   "command.cancelJob": "Cancel Job",
   "view.workspaces": "Workspaces",
   "view.current": "This Window's Repositories",
-  "setting.path": "Path to the repoprobe executable. Leave empty to use repoprobe from PATH."
+  "setting.path": "Path to the repoprobe executable. Leave empty to use the copy bundled with this extension, or repoprobe from PATH when no bundle is present."
 }
