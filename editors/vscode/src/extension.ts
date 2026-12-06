@@ -107,7 +107,16 @@ function strings(): WebviewStrings {
     matchRate: vscode.l10n.t("Match rate"),
     drift: vscode.l10n.t("Drift"),
     mirror: vscode.l10n.t("Mirror"),
+    mirrorNow: vscode.l10n.t("Mirror now"),
+    mirrorAgain: vscode.l10n.t("Mirror again now"),
     clangdDatabase: vscode.l10n.t("clangd database"),
+    clangdDatabaseState: vscode.l10n.t("State"),
+    expectedDatabase: vscode.l10n.t("Expected database"),
+    loadedDatabase: vscode.l10n.t("Database read by clangd"),
+    checkedFile: vscode.l10n.t("Checked file"),
+    clangdConfigErrors: vscode.l10n.t("clangd setting errors"),
+    checkedAt: vscode.l10n.t("Checked at"),
+    lastSync: vscode.l10n.t("Last sync"),
     targetOnly: vscode.l10n.t("Targets only"),
     showHidden: vscode.l10n.t("Show hidden items"),
     noStatus: vscode.l10n.t("Status has not been loaded."),
@@ -757,7 +766,7 @@ function collectCheckGroups(
   const itemFrom = (kind: string, raw: unknown): CheckItem | undefined => {
     if (typeof raw === "string") return { path: raw, label: relative(raw) };
     if (!raw || typeof raw !== "object") return undefined;
-    const item = raw as { path?: unknown; name?: unknown; reason?: unknown; from?: unknown };
+    const item = raw as { path?: unknown; name?: unknown; reason?: unknown; from?: unknown; msvc?: unknown; clangd?: unknown };
     const path = typeof item.path === "string" ? item.path : undefined;
     const reason = typeof item.reason === "string" ? item.reason : undefined;
     const name = typeof item.name === "string" ? displayCheckName(item.name, reason) : undefined;
@@ -775,6 +784,17 @@ function collectCheckGroups(
     }
     if (!path) return undefined;
     const label = relative(path);
+    if (kind === "build_reading_mismatch") {
+      const msvc = typeof item.msvc === "string" ? item.msvc : "";
+      const clangd = typeof item.clangd === "string" ? item.clangd : "";
+      return { path, label: `${label} — MSVC は ${msvc}・clangd は ${clangd}` };
+    }
+    if (kind === "mirror_missing" || kind === "mirror_stale" || kind === "reading_estimated") {
+      return {
+        path,
+        label: `${label} — ${gapReasonName(kind, reason ?? "")}`
+      };
+    }
     return {
       path,
       label: kind === "clang_unreadable" || kind === "index_stale"
@@ -858,8 +878,14 @@ async function runPatternOperation(operation: "switch" | JobKind, rows: PatternR
     return;
   }
   try {
-    for (const row of operation === "switch" ? rows.slice(0, 1) : rows) {
-      const args = [operation, row.repoId, row.unitPath, row.patternProfile];
+    const targets = operation === "mirror"
+      ? [...new Map(rows.map((row) => [row.repoId, row])).values()]
+        .filter((row) => status?.repos.find((repo) => repo.id === row.repoId)?.mirror?.needed === true)
+      : operation === "switch" ? rows.slice(0, 1) : rows;
+    for (const row of targets) {
+      const args = operation === "mirror"
+        ? ["mirror", row.repoId]
+        : [operation, row.repoId, row.unitPath, row.patternProfile];
       if (operation === "switch" && prepare) args.push("--prepare");
       args.push("--json");
       const output = await runCli(args);

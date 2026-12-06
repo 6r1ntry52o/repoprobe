@@ -10,6 +10,7 @@ import {
   jobBandRows,
   jobCell,
   japaneseOrphanReason,
+  gapReasonName,
   formatSize,
   formatTime,
   managementModel,
@@ -100,12 +101,14 @@ test("mirror and clangd database cells visualize repository-level results", () =
     checked_at: "2026-12-06T18:00:00.000+09:00"
   };
   let rows = managementModel(copy, copy.workspaces[0]!.file).rows;
-  assert.equal(rows[0]?.cells[12]?.text, "✓ 要らない・0");
-  assert.equal(rows[0]?.cells[12]?.mark, "good");
+  assert.equal(rows[0]?.cells[12]?.text, "要らない");
+  assert.equal(rows[0]?.cells[12]?.mark, "none");
+  assert.equal(rows[0]?.cells[12]?.title, "UTF-8 だけのリポ");
   assert.equal(rows[0]?.cells[13]?.text, "✓ 正しい・0");
   assert.equal(rows[0]?.cells[13]?.mark, "good");
-  assert.equal(rows[1]?.cells[12]?.text, "-");
-  assert.equal(rows[1]?.cells[13]?.text, "-");
+  assert.equal(rows[1]?.cells[12]?.text, "");
+  assert.equal(rows[1]?.cells[13]?.text, "");
+  assert.equal(rows.every((row) => row.canMirror === false), true);
 
   repo.mirror = {
     ...repo.mirror,
@@ -115,7 +118,10 @@ test("mirror and clangd database cells visualize repository-level results", () =
     files: 4,
     mirrored: 2,
     failed: 1,
-    undecided: 1
+    undecided: 1,
+    estimated: 1,
+    stale: 1,
+    not_listed: 1
   };
   repo.clangd = {
     ...repo.clangd,
@@ -124,10 +130,47 @@ test("mirror and clangd database cells visualize repository-level results", () =
     loaded: null
   };
   rows = managementModel(copy, copy.workspaces[0]!.file).rows;
-  assert.equal(rows[0]?.cells[12]?.text, "✕ 失敗 1・保留 1");
+  assert.equal(rows[0]?.cells[12]?.text, "✕ 失敗 1・! 保留 1・! 推定 1・! 古い 1・! 写す物に無い 1");
   assert.equal(rows[0]?.cells[12]?.mark, "bad");
+  assert.equal(rows[0]?.cells[12]?.title, "写した 2/4・バイナリ 0・外した 0");
   assert.equal(rows[0]?.cells[13]?.text, "✕ 入口でない");
   assert.equal(rows[0]?.cells[13]?.mark, "bad");
+  assert.equal(rows.every((row) => row.canMirror), true);
+
+  repo.clangd.state = "none";
+  rows = managementModel(copy, copy.workspaces[0]!.file).rows;
+  assert.equal(rows[0]?.cells[13]?.text, "");
+
+  for (const unit of repo.units) for (const pattern of unit.patterns) pattern.active = false;
+  rows = managementModel(copy, copy.workspaces[0]!.file).rows;
+  assert.notEqual(rows[0]?.cells[12]?.text, "");
+  assert.equal(rows.slice(1).every((row) => row.cells[12]?.text === ""), true);
+});
+
+test("mirror missing shows an explicit bad cell and respects mirror jobs", () => {
+  const copy = structuredClone(status);
+  const repo = copy.repos[0]!;
+  repo.mirror = {
+    needed: true, config: null, synced_at: null, files: 3, mirrored: 0, binary: 0,
+    undecided: 0, skipped: 0, failed: 0, estimated: 0, stale: 0, not_listed: 0, non_utf8: 3
+  };
+  let row = managementModel(copy, copy.workspaces[0]!.file).rows[0]!;
+  assert.equal(row.cells[12]?.text, "✕ 写していない");
+  assert.equal(row.cells[12]?.mark, "bad");
+
+  const base = {
+    format_version: 1, id: "mirror-job", kind: "mirror" as const, repo: "repo-a",
+    unit: "", profile: "", created_at: "2026-12-05T22:19:00+09:00",
+    started_at: null, finished_at: null, progress: null, result: null, error: null, log: null
+  };
+  row = managementModel(copy, copy.workspaces[0]!.file, undefined, [
+    { ...base, state: "queued" }
+  ]).rows[0]!;
+  assert.equal(row.cells[12]?.text, "… 待ち");
+  row = managementModel(copy, copy.workspaces[0]!.file, undefined, [
+    { ...base, state: "running", started_at: base.created_at }
+  ]).rows[0]!;
+  assert.equal(row.cells[12]?.text, "… 写し中");
 });
 
 test("build cells show last result, failure, no record, and running override", () => {
@@ -286,6 +329,7 @@ test("builds job cell and band rows for running and finished jobs", () => {
   assert.equal(rows[0]?.elapsed, "0:42");
   assert.equal(rows[1]?.result, "✓ 書けませんでした");
   assert.equal(rows[1]?.detail, "書けませんでした");
+  assert.equal(jobBandRows(status, [{ ...running, kind: "mirror", unit: "", profile: "" }], now)[0]?.kindName, "写し");
 });
 
 test("status bar and quick picks use active patterns, order, skipped policies, and marks", () => {
@@ -408,15 +452,26 @@ test("complete distinguishes missing database, no index, and excluded patterns",
   assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[14]?.text, "");
 });
 
-test("orders all 3b gap kinds in layer order and keeps unknown ids last", () => {
+test("orders all 3c gap kinds in layer order and keeps unknown ids last", () => {
   const definitions = gapKindDefinitions();
   assert.deepEqual(definitions.map((item) => item.kind), [
+    "mirror_missing", "mirror_stale", "reading_estimated", "build_reading_mismatch",
     "db_missing", "db_stale", "coverage_short", "unbuildable_project", "missing_generated",
     "db_build_drift", "outside_workspace", "index_stale", "unindexed", "index_unsavable",
-    "index_old_database", "index_unreadable", "include_not_found", "clang_unreadable", "parse_errors",
-    "clangd_wrong_database"
+    "index_old_database", "index_unreadable", "clangd_wrong_database", "include_not_found",
+    "clang_unreadable", "parse_errors"
   ]);
+  assert.deepEqual(definitions.slice(0, 4).map((item) => item.layer), ["mirror", "mirror", "mirror", "mirror"]);
   assert.equal(definitions.find((item) => item.kind === "coverage_short")?.name, "網羅が欠ける");
+  assert.equal(definitions.find((item) => item.kind === "db_build_drift")?.action, "ビルドし直す（DB の項目をビルドの引数で書き直す）");
+  assert.equal(definitions.find((item) => item.kind === "clangd_wrong_database")?.name, "clangd の DB が違う");
+  assert.equal(gapReasonName("mirror_missing", "no_mirror"), "まだ写していない");
+  assert.equal(gapReasonName("mirror_missing", "undecided"), "保留（読み方が決まらない）");
+  assert.equal(gapReasonName("mirror_missing", "failed"), "失敗");
+  assert.equal(gapReasonName("mirror_missing", "skipped"), "外した（上書き表）");
+  assert.equal(gapReasonName("mirror_missing", "not_listed"), "写す物に無い（git が無視する生成物・リポの外）");
+  assert.equal(gapReasonName("mirror_stale", "source_newer"), "原本が写しより新しい");
+  assert.equal(gapReasonName("mirror_stale", "not_in_sync"), "原本が写しより新しい");
   assert.equal(
     gapKindText({ checked: [], total: 4, kinds: { future_gap: 1, db_stale: 2, outside_workspace: 1 } }),
     "DB が古い 2・ワークスペースの外 1・future_gap 1"

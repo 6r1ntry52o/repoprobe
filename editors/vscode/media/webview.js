@@ -169,9 +169,11 @@
     const buildButton = button(label("build"), () => operate("build", model.rows), "secondary");
     const databaseButton = button(label("makeDatabase"), () => operate("db", model.rows), "secondary");
     const indexButton = button(label("makeIndex"), () => operate("index", model.rows), "secondary");
+    const mirrorButton = button(label("mirrorNow"), () => operate("mirror", model.rows), "secondary");
     for (const element of [buildButton, databaseButton, indexButton]) element.disabled = targets.length === 0;
+    mirrorButton.disabled = mirrorOperationRows(model.rows).length === 0;
     actions.append(
-      breadcrumb, node("span", "", "＞"), switchButton, buildButton, databaseButton, indexButton,
+      breadcrumb, node("span", "", "＞"), switchButton, buildButton, databaseButton, indexButton, mirrorButton,
       button(label("refresh"), () => post("refresh"), "secondary")
     );
     const titlebar = node("header", "toolbar");
@@ -343,8 +345,19 @@
     return focusedRow?.isPattern ? [focusedRow] : [];
   }
 
+  function mirrorOperationRows(rows) {
+    const candidates = selected.size > 0
+      ? rows.filter((row) => selected.has(row.key))
+      : (rows[focused] ? [rows[focused]] : []);
+    const repos = new Map();
+    for (const row of candidates) {
+      if (row.canMirror && !repos.has(row.repoId)) repos.set(row.repoId, row);
+    }
+    return [...repos.values()];
+  }
+
   function operate(operation, rows) {
-    let targets = operationRows(rows);
+    let targets = operation === "mirror" ? mirrorOperationRows(rows) : operationRows(rows);
     if (operation === "switch") targets = targets.slice(0, 1);
     post("operation", { operation, rows: targets.map((row) => ({
       repoId: row.repoId,
@@ -368,13 +381,15 @@
       ["switch", label("switch")],
       ["build", label("build")],
       ["db", label("makeDatabase")],
-      ["index", label("makeIndex")]
+      ["index", label("makeIndex")],
+      ["mirror", label("mirrorNow")]
     ].forEach(([operation, text]) => {
       const item = button(text, () => {
         menu.remove();
         operate(operation, rows);
       });
       if (operation === "switch" && operationRows(rows).length !== 1) item.disabled = true;
+      if (operation === "mirror" && mirrorOperationRows(rows).length === 0) item.disabled = true;
       menu.append(item);
     });
     document.body.append(menu);
@@ -391,7 +406,8 @@
     section.append(node("h2", "", label("jobs")));
     for (const job of jobs) {
       const row = node("div", `job-row job-${job.state}`);
-      const summary = node("span", "job-summary", `${job.repoName}・${job.unit}・${job.profile}・${job.kind === "db" ? "DB" : job.kind === "build" ? "ビルド" : "索引"}`);
+      const kindName = job.kindName ?? (job.kind === "db" ? "DB" : job.kind === "build" ? "ビルド" : "索引");
+      const summary = node("span", "job-summary", [job.repoName, job.unit, job.profile, kindName].filter(Boolean).join("・"));
       const result = node(job.state === "queued" || job.state === "running" ? "span" : "button",
         `job-result ${job.log ? "link-button" : ""}`,
         job.state === "queued" || job.state === "running"
@@ -412,10 +428,70 @@
     cell.colSpan = rowModel.cells.length;
     const detail = rowModel.detail;
     cell.append(node("h3", "", `${detail.unit}${detail.profile ? ` ${detail.profile}` : ""}`));
+    appendRepositoryDetails(cell, rowModel, detail);
     if (detail.unassigned) {
       appendCheckSummary(cell, rowModel, detail);
       outer.append(cell);
       return outer;
+    }
+
+    function appendRepositoryDetails(cell, rowModel, detail) {
+      const CLANGD_REASONS = {
+        not_entry: "入口でない（UTF-8 でないリポは mixenc の入口で読む）",
+        no_database: "DB なし",
+        other_database: "別の DB",
+        no_mirror: "写しなし",
+        clangd_not_found: "clangd が見つからない",
+        clangd_failed: "clangd が失敗した",
+        no_database_report: "clangd が DB を言わなかった"
+      };
+      const mirror = detail.mirror;
+      if (mirror?.needed) {
+        const section = node("section", "repository-detail mirror-summary");
+        section.append(node("h4", "", label("mirror")));
+        section.append(node(
+          "p",
+          "",
+          `写した ${number(mirror.mirrored)}/${number(mirror.files)}・保留 ${number(mirror.undecided)}・失敗 ${number(mirror.failed)}・推定 ${number(mirror.estimated)}・古い ${number(mirror.stale)}・写す物に無い ${number(mirror.not_listed)}・バイナリ ${number(mirror.binary)}・外した ${number(mirror.skipped)}`
+        ));
+        section.append(node("p", "muted", `${label("lastSync")}: ${detailTime(mirror.synced_at)}`));
+        const rerun = button(label("mirrorAgain"), () => operate("mirror", [rowModel]), "secondary");
+        rerun.disabled = !rowModel.canMirror;
+        section.append(rerun);
+        cell.append(section);
+      }
+      const clangd = detail.clangd;
+      if (clangd) {
+        const section = node("section", "repository-detail clangd-database-summary");
+        section.append(node("h4", "", label("clangdDatabase")));
+        const stateText = clangd.state === "correct" ? "正しい"
+          : clangd.state === "entry" ? "入口"
+            : clangd.state === "wrong" ? `違う${clangd.reason ? `・${CLANGD_REASONS[clangd.reason] ?? clangd.reason}` : ""}`
+              : "不明";
+        const grid = node("dl", "detail-grid");
+        [
+          [label("clangdDatabaseState"), stateText],
+          [label("expectedDatabase"), clangd.expected],
+          [label("loadedDatabase"), clangd.loaded],
+          [label("checkedFile"), clangd.file],
+          [label("checkedAt"), detailTime(clangd.checked_at)]
+        ].forEach(([term, value]) => grid.append(node("dt", "", term), node("dd", "", value ?? "-")));
+        if (clangd.config_errors?.length) {
+          grid.append(node("dt", "", label("clangdConfigErrors")));
+          const errors = node("dd");
+          clangd.config_errors.forEach((error) => {
+            errors.append(node("div", "code", `${error.file}:${error.line}:${error.column} ${error.message}`));
+          });
+          grid.append(errors);
+        }
+        section.append(grid);
+        cell.append(section);
+      }
+    }
+
+    function detailTime(value) {
+      const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(value ?? "");
+      return match ? `${match[2]}/${match[3]} ${match[4]}:${match[5]}` : "-";
     }
     const grid = node("dl", "detail-grid");
     [["databasePath", detail.databasePath], ["entries", detail.entries === null ? null : number(detail.entries)], ["coverage", detail.coverage ? `${number(detail.coverage[0])}/${number(detail.coverage[1])}` : null], ["staleProjects", detail.staleProjects === null ? null : number(detail.staleProjects)]]

@@ -232,6 +232,7 @@ export interface ManagementRow {
   key: string;
   repoId: string;
   isPattern: boolean;
+  canMirror: boolean;
   unitPath: string;
   patternProfile: string;
   active: boolean;
@@ -269,6 +270,8 @@ export interface PatternDetail {
     digestMode: string;
   } | null;
   build: BuildSummary | null;
+  mirror: MirrorSummary | null;
+  clangd: ClangdDatabaseSummary | null;
   unassigned?: UnassignedSummary;
   checkRef: { repoId: string; unitPath?: string; patternProfile?: string };
 }
@@ -506,6 +509,7 @@ export interface JobBandRow {
   unit: string;
   profile: string;
   kind: JobKind;
+  kindName: string;
   state: JobState;
   result: string;
   progress: string;
@@ -528,6 +532,7 @@ export function jobBandRows(status: Status, jobs: Job[], now = Date.now()): JobB
       unit: job.unit,
       profile: job.profile,
       kind: job.kind,
+      kindName: job.kind === "db" ? "DB" : job.kind === "build" ? "ビルド" : job.kind === "mirror" ? "写し" : "索引",
       state: job.state,
       result,
       progress: jobProgress(job, now),
@@ -565,22 +570,26 @@ interface GapKindDefinition {
 }
 
 const GAP_KINDS: GapKindDefinition[] = [
+  { kind: "mirror_missing", layer: "mirror", name: "写していない", action: "写し直す。保留は上書き表で読み方を決める・失敗は理由を見る" },
+  { kind: "mirror_stale", layer: "mirror", name: "写しが古い", action: "写し直す" },
+  { kind: "reading_estimated", layer: "mirror", name: "読み方が推定", action: "2 つの読み方を見比べて上書き表で決める" },
+  { kind: "build_reading_mismatch", layer: "mirror", name: "ビルドと読み方が違う", action: "ソースは変えない。理由を書いてファイルごとに外せる" },
   { kind: "db_missing", layer: "db", name: "DB が無い", action: "DB を作る" },
   { kind: "db_stale", layer: "db", name: "DB が古い", action: "DB を作り直す" },
   { kind: "coverage_short", layer: "db", name: "網羅が欠ける", action: "DB を作り直す（直らなければプロジェクトを見る）" },
   { kind: "unbuildable_project", layer: "db", name: "DB を作れないプロジェクト", action: "Makefile 型。MSBuild から引数を取れない" },
   { kind: "missing_generated", layer: "db", name: "まだ無い生成物", action: "ビルドすると作られる（自動ではビルドしない）" },
-  { kind: "db_build_drift", layer: "db", name: "DB とビルドのずれ", action: "（まだ確かめない）" },
+  { kind: "db_build_drift", layer: "db", name: "DB とビルドのずれ", action: "ビルドし直す（DB の項目をビルドの引数で書き直す）" },
   { kind: "outside_workspace", layer: "files", name: "ワークスペースの外", action: "ワークスペースに足すか、中を確かめる" },
   { kind: "index_stale", layer: "index", name: "索引が古い", action: "索引を作り直す" },
   { kind: "unindexed", layer: "index", name: "未索引", action: "索引を作る" },
   { kind: "index_unsavable", layer: "index", name: "索引を保存できない", action: "名前が長すぎる（答えは正しい）" },
   { kind: "index_old_database", layer: "index", name: "索引の後に DB が変わった", action: "索引を作り直す" },
   { kind: "index_unreadable", layer: "index", name: "索引が読めない", action: "索引を作り直す" },
+  { kind: "clangd_wrong_database", layer: "clangd", name: "clangd の DB が違う", action: "窓の clangd の設定を直す（`--compile-commands-dir` を外す・UTF-8 でないリポは mixenc の入口）" },
   { kind: "include_not_found", layer: "read", name: "include が見つからない", action: "生成物ならビルド・ほかはパスを確かめる" },
   { kind: "clang_unreadable", layer: "read", name: "clang が読めない書き方", action: "clang では読めない（C++/CLI・#import）" },
-  { kind: "parse_errors", layer: "read", name: "そのほかの解析のエラー", action: "深い確かめで見る" },
-  { kind: "clangd_wrong_database", layer: "clangd", name: "clangd が違う DB を読む", action: "ワークスペースの clangd.arguments と切り替え中のパターンを確かめる" }
+  { kind: "parse_errors", layer: "read", name: "そのほかの解析のエラー", action: "深い確かめで見る" }
 ];
 const GAP_KIND_BY_ID = new Map(GAP_KINDS.map((item) => [item.kind, item]));
 
@@ -594,6 +603,14 @@ export function gapKindName(kind: string): string {
 
 export function gapReasonName(kind: string, reason: string): string {
   const names: Record<string, Record<string, string>> = {
+    mirror_missing: {
+      no_mirror: "まだ写していない",
+      undecided: "保留（読み方が決まらない）",
+      failed: "失敗",
+      skipped: "外した（上書き表）",
+      not_listed: "写す物に無い（git が無視する生成物・リポの外）"
+    },
+    mirror_stale: { source_newer: "原本が写しより新しい", not_in_sync: "原本が写しより新しい" },
     include_not_found: { not_found: "ファイルが無い", unreadable: "読めない", not_utf8: "パスが UTF-8 でない（写しで直る）" },
     missing_generated: { include: "include", import: "#import", translation_unit: "翻訳単位" },
     clang_unreadable: { clr: "C++/CLI（/clr）", import: "#import" },
@@ -727,7 +744,7 @@ export function statusBarText(status: Status, repoId: string, jobs: Job[] = [], 
   const job = jobs.find((item) => item.repo === repoId && (item.state === "queued" || item.state === "running"));
   const name = repositoryName ?? basename(repo.path);
   if (job) {
-    const kind = job.kind === "db" ? "DB" : job.kind === "build" ? "ビルド" : "索引";
+    const kind = job.kind === "db" ? "DB" : job.kind === "build" ? "ビルド" : job.kind === "mirror" ? "写し" : "索引";
     return `$(sync~spin) ${name}  ${kind} ${jobProgress(job)}`;
   }
   const active = repo.units.flatMap((unit) => unit.patterns.map((pattern) => ({ unit, pattern }))).find(({ pattern }) => pattern.active);
@@ -746,38 +763,42 @@ function outsideText(files: PatternFiles | null): string {
     .join("・");
 }
 
-function mirrorCell(repo: RepoStatus, active: boolean): Cell {
-  if (!active) return { text: "-", mark: "none" };
+function mirrorCell(repo: RepoStatus, representative: boolean): Cell {
+  if (!representative) return { text: "", mark: "none" };
   const mirror = repo.mirror;
   if (!mirror) return { text: "? 未確認", mark: "warning", title: "status に写しの結果がありません" };
   if (!mirror.needed) {
-    return { text: "✓ 要らない・0", mark: "good", title: "写しの問題 0 件" };
+    return { text: "要らない", mark: "none", title: "UTF-8 だけのリポ" };
   }
-  if (!mirror.synced_at || mirror.config === null) {
-    return { text: "✕ 未作成", mark: "bad", title: "対象リポジトリの mixenc の写しを作ってください" };
+  if (!mirror.synced_at) {
+    return {
+      text: "✕ 写していない",
+      mark: "bad",
+      title: `写した ${formatNumber(mirror.mirrored)}/${formatNumber(mirror.files)}・バイナリ ${formatNumber(mirror.binary)}・外した ${formatNumber(mirror.skipped)}`
+    };
   }
   const problems: string[] = [];
-  if (mirror.failed > 0) problems.push(`失敗 ${mirror.failed}`);
-  if (mirror.undecided > 0) problems.push(`保留 ${mirror.undecided}`);
-  if (mirror.estimated > 0) problems.push(`推定 ${mirror.estimated}`);
-  if (mirror.stale > 0) problems.push(`古い ${mirror.stale}`);
-  if (mirror.not_listed > 0) problems.push(`未登録 ${mirror.not_listed}`);
+  if (mirror.failed > 0) problems.push(`失敗 ${formatNumber(mirror.failed)}`);
+  if (mirror.undecided > 0) problems.push(`保留 ${formatNumber(mirror.undecided)}`);
+  if (mirror.estimated > 0) problems.push(`推定 ${formatNumber(mirror.estimated)}`);
+  if (mirror.stale > 0) problems.push(`古い ${formatNumber(mirror.stale)}`);
+  if (mirror.not_listed > 0) problems.push(`写す物に無い ${formatNumber(mirror.not_listed)}`);
   if (problems.length > 0) {
     return {
-      text: `${mirror.failed > 0 ? "✕" : "!"} ${problems.join("・")}`,
+      text: `${mirror.failed > 0 ? "✕" : "!"} ${problems.join("・! ")}`,
       mark: mirror.failed > 0 ? "bad" : "warning",
-      title: `${formatTime(mirror.synced_at)}・写し ${mirror.mirrored}/${mirror.files}`
+      title: `写した ${formatNumber(mirror.mirrored)}/${formatNumber(mirror.files)}・バイナリ ${formatNumber(mirror.binary)}・外した ${formatNumber(mirror.skipped)}`
     };
   }
   return {
     text: `✓ ${formatTime(mirror.synced_at)}`,
     mark: "good",
-    title: `写し ${mirror.mirrored}/${mirror.files}・バイナリ ${mirror.binary}`
+    title: `写した ${formatNumber(mirror.mirrored)}/${formatNumber(mirror.files)}・バイナリ ${formatNumber(mirror.binary)}・外した ${formatNumber(mirror.skipped)}`
   };
 }
 
-function clangdDatabaseCell(repo: RepoStatus, active: boolean): Cell {
-  if (!active) return { text: "-", mark: "none" };
+function clangdDatabaseCell(repo: RepoStatus, representative: boolean): Cell {
+  if (!representative) return { text: "", mark: "none" };
   const clangd = repo.clangd;
   if (!clangd) return { text: "? 未確認", mark: "warning", title: "status に clangd の DB 結果がありません" };
   const title = [
@@ -803,15 +824,11 @@ function clangdDatabaseCell(repo: RepoStatus, active: boolean): Cell {
     case "unknown":
       return { text: "? 不明", mark: "warning", title: title || "clangd の判定に失敗しました" };
     case "none":
-      return {
-        text: "- 未判定",
-        mark: "none",
-        title: "active pattern に検査できる DB と翻訳単位がありません"
-      };
+      return { text: "", mark: "none" };
   }
 }
 
-function patternCells(repo: RepoStatus, pattern: PatternStatus, unit: UnitStatus, previous?: { unit: UnitStatus; pattern: PatternStatus }): Cell[] {
+function patternCells(repo: RepoStatus, pattern: PatternStatus, unit: UnitStatus, representative: boolean, previous?: { unit: UnitStatus; pattern: PatternStatus }): Cell[] {
   const sameUnit = previous?.unit.path === unit.path;
   const sameConfiguration = sameUnit && previous?.pattern.configuration === pattern.configuration;
   const policy: Cell = pattern.policy === "hidden"
@@ -900,8 +917,8 @@ function patternCells(repo: RepoStatus, pattern: PatternStatus, unit: UnitStatus
     index,
     rateCell,
     drift,
-    mirrorCell(repo, pattern.active),
-    clangdDatabaseCell(repo, pattern.active),
+    mirrorCell(repo, representative),
+    clangdDatabaseCell(repo, representative),
     complete
   ];
 }
@@ -967,6 +984,18 @@ export function managementModel(
   for (const folder of workspace.folders) {
     const repo = folder.repo === null ? undefined : repos.get(folder.repo);
     if (!repo) continue;
+    const visiblePatterns = repo.units.flatMap((unit) =>
+      [...unit.patterns].sort((left, right) =>
+        left.configuration.localeCompare(right.configuration, "en", { sensitivity: "base" }) ||
+        left.platform.localeCompare(right.platform, "en", { sensitivity: "base" })
+      )
+        .filter((pattern) => !(
+          (filters.targetOnly && pattern.policy !== "target") ||
+          (pattern.policy === "hidden" && !filters.showHidden)
+        ))
+        .map((pattern) => ({ unit, pattern }))
+    );
+    const representative = visiblePatterns.find(({ pattern }) => pattern.active) ?? visiblePatterns[0];
     let previous: { unit: UnitStatus; pattern: PatternStatus } | undefined;
     for (const unit of repo.units) {
       if (unit.policy === "hidden") hiddenCount += 1;
@@ -981,7 +1010,8 @@ export function managementModel(
         if (effectiveTarget) targetCount += 1;
         const hidden = pattern.policy === "hidden";
         if ((filters.targetOnly && !effectiveTarget) || (hidden && !filters.showHidden)) continue;
-        const cells = patternCells(repo, pattern, unit, previous);
+        const isRepresentative = representative?.unit === unit && representative.pattern === pattern;
+        const cells = patternCells(repo, pattern, unit, isRepresentative, previous);
         cells[0] = { text: previous === undefined ? folder.name || basename(folder.path) : "", mark: "none" };
         for (const [kind, column] of [["build", 5], ["db", 6], ["index", 9]] as const) {
           const job = jobs.find((item) => item.repo === repo.id && item.unit === unit.path &&
@@ -989,10 +1019,20 @@ export function managementModel(
             (item.state === "queued" || item.state === "running"));
           if (job) cells[column] = jobCell(job);
         }
+        const mirrorJob = jobs.find((item) => item.repo === repo.id && item.kind === "mirror" &&
+          (item.state === "queued" || item.state === "running"));
+        if (isRepresentative && mirrorJob) {
+          cells[12] = {
+            text: mirrorJob.state === "queued" ? "… 待ち" : "… 写し中",
+            mark: "progress",
+            title: mirrorJob.progress?.message ?? undefined
+          };
+        }
         rows.push({
           key: `${repo.id}\0${unit.path}\0${pattern.profile}`,
           repoId: repo.id,
           isPattern: true,
+          canMirror: repo.mirror?.needed === true,
           unitPath: unit.path,
           patternProfile: pattern.profile,
           active: pattern.active,
@@ -1028,6 +1068,8 @@ export function managementModel(
                 ? (pattern.index as IndexSummary & { by_repoprobe: boolean }).by_repoprobe : null
             },
             build: pattern.build === null ? null : { ...pattern.build, at: formatTime(pattern.build.at) },
+            mirror: repo.mirror ?? null,
+            clangd: repo.clangd ?? null,
             checkRef: {
               repoId: repo.id,
               unitPath: unit.path,
@@ -1050,6 +1092,7 @@ export function managementModel(
         key: `${repo.id}\0unassigned`,
         repoId: repo.id,
         isPattern: false,
+        canMirror: repo.mirror?.needed === true,
         unitPath: "",
         patternProfile: "",
         active: false,
@@ -1067,6 +1110,8 @@ export function managementModel(
           outsideFolders: [],
           index: null,
           build: null,
+          mirror: repo.mirror ?? null,
+          clangd: repo.clangd ?? null,
           checkRef: { repoId: repo.id }
         }
       });
