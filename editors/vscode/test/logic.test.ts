@@ -69,6 +69,67 @@ test("database cells mark empty databases as bad", () => {
   assert.equal(cell?.title, "項目が 0（DB を作り直す）");
 });
 
+test("mirror and clangd database cells visualize repository-level results", () => {
+  const copy = structuredClone(status);
+  const repo = copy.repos[0]!;
+  repo.mirror = {
+    needed: false,
+    config: null,
+    synced_at: null,
+    files: 0,
+    mirrored: 0,
+    binary: 0,
+    undecided: 0,
+    skipped: 0,
+    failed: 0,
+    estimated: 0,
+    stale: 0,
+    not_listed: 0,
+    non_utf8: 0
+  };
+  repo.clangd = {
+    state: "correct",
+    reason: null,
+    workspace: "C:\\src\\ws\\一番.code-workspace",
+    file: "C:\\src\\共有\\main.cpp",
+    expected: "C:\\state\\Debug_x64\\compile_commands.json",
+    loaded: "C:\\state\\Debug_x64\\compile_commands.json",
+    clangd: "clangd.exe",
+    arguments: [],
+    config_errors: [],
+    checked_at: "2026-12-06T18:00:00.000+09:00"
+  };
+  let rows = managementModel(copy, copy.workspaces[0]!.file).rows;
+  assert.equal(rows[0]?.cells[12]?.text, "✓ 要らない・0");
+  assert.equal(rows[0]?.cells[12]?.mark, "good");
+  assert.equal(rows[0]?.cells[13]?.text, "✓ 正しい・0");
+  assert.equal(rows[0]?.cells[13]?.mark, "good");
+  assert.equal(rows[1]?.cells[12]?.text, "-");
+  assert.equal(rows[1]?.cells[13]?.text, "-");
+
+  repo.mirror = {
+    ...repo.mirror,
+    needed: true,
+    config: "C:\\state\\repo.mixenc.json",
+    synced_at: "2026-12-06T18:00:00.000+09:00",
+    files: 4,
+    mirrored: 2,
+    failed: 1,
+    undecided: 1
+  };
+  repo.clangd = {
+    ...repo.clangd,
+    state: "wrong",
+    reason: "not_entry",
+    loaded: null
+  };
+  rows = managementModel(copy, copy.workspaces[0]!.file).rows;
+  assert.equal(rows[0]?.cells[12]?.text, "✕ 失敗 1・保留 1");
+  assert.equal(rows[0]?.cells[12]?.mark, "bad");
+  assert.equal(rows[0]?.cells[13]?.text, "✕ 入口でない");
+  assert.equal(rows[0]?.cells[13]?.mark, "bad");
+});
+
 test("build cells show last result, failure, no record, and running override", () => {
   const model = managementModel(status, "C:\\src\\ws\\一番.code-workspace");
   assert.equal(model.rows[0]?.cells[5]?.text, "✓ 12/04 13:25");
@@ -352,7 +413,8 @@ test("orders all 3b gap kinds in layer order and keeps unknown ids last", () => 
   assert.deepEqual(definitions.map((item) => item.kind), [
     "db_missing", "db_stale", "coverage_short", "unbuildable_project", "missing_generated",
     "db_build_drift", "outside_workspace", "index_stale", "unindexed", "index_unsavable",
-    "index_old_database", "index_unreadable", "include_not_found", "clang_unreadable", "parse_errors"
+    "index_old_database", "index_unreadable", "include_not_found", "clang_unreadable", "parse_errors",
+    "clangd_wrong_database"
   ]);
   assert.equal(definitions.find((item) => item.kind === "coverage_short")?.name, "網羅が欠ける");
   assert.equal(

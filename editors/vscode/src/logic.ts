@@ -111,6 +111,40 @@ export interface UnassignedSummary {
   complete: boolean;
 }
 
+export interface MirrorSummary {
+  needed: boolean;
+  config: string | null;
+  synced_at: string | null;
+  files: number;
+  mirrored: number;
+  binary: number;
+  undecided: number;
+  skipped: number;
+  failed: number;
+  estimated: number;
+  stale: number;
+  not_listed: number;
+  non_utf8: number;
+}
+
+export interface ClangdDatabaseSummary {
+  state: "none" | "correct" | "entry" | "wrong" | "unknown";
+  reason: string | null;
+  workspace: string | null;
+  file: string | null;
+  expected: string | null;
+  loaded: string | null;
+  clangd: string | null;
+  arguments: string[];
+  config_errors: Array<{
+    file: string;
+    line: number;
+    column: number;
+    message: string;
+  }>;
+  checked_at: string | null;
+}
+
 export interface UnitStatus {
   path: string;
   kind: string;
@@ -138,7 +172,8 @@ export interface RepoStatus {
   unassigned?: UnassignedSummary | null;
   skipped_units: Array<{ path: string; reason: string }>;
   units: UnitStatus[];
-  mirror?: unknown | null;
+  mirror?: MirrorSummary | null;
+  clangd?: ClangdDatabaseSummary | null;
 }
 
 export interface WorkspaceFolder {
@@ -544,7 +579,8 @@ const GAP_KINDS: GapKindDefinition[] = [
   { kind: "index_unreadable", layer: "index", name: "索引が読めない", action: "索引を作り直す" },
   { kind: "include_not_found", layer: "read", name: "include が見つからない", action: "生成物ならビルド・ほかはパスを確かめる" },
   { kind: "clang_unreadable", layer: "read", name: "clang が読めない書き方", action: "clang では読めない（C++/CLI・#import）" },
-  { kind: "parse_errors", layer: "read", name: "そのほかの解析のエラー", action: "深い確かめで見る" }
+  { kind: "parse_errors", layer: "read", name: "そのほかの解析のエラー", action: "深い確かめで見る" },
+  { kind: "clangd_wrong_database", layer: "clangd", name: "clangd が違う DB を読む", action: "ワークスペースの clangd.arguments と切り替え中のパターンを確かめる" }
 ];
 const GAP_KIND_BY_ID = new Map(GAP_KINDS.map((item) => [item.kind, item]));
 
@@ -710,7 +746,72 @@ function outsideText(files: PatternFiles | null): string {
     .join("・");
 }
 
-function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { unit: UnitStatus; pattern: PatternStatus }): Cell[] {
+function mirrorCell(repo: RepoStatus, active: boolean): Cell {
+  if (!active) return { text: "-", mark: "none" };
+  const mirror = repo.mirror;
+  if (!mirror) return { text: "? 未確認", mark: "warning", title: "status に写しの結果がありません" };
+  if (!mirror.needed) {
+    return { text: "✓ 要らない・0", mark: "good", title: "写しの問題 0 件" };
+  }
+  if (!mirror.synced_at || mirror.config === null) {
+    return { text: "✕ 未作成", mark: "bad", title: "対象リポジトリの mixenc の写しを作ってください" };
+  }
+  const problems: string[] = [];
+  if (mirror.failed > 0) problems.push(`失敗 ${mirror.failed}`);
+  if (mirror.undecided > 0) problems.push(`保留 ${mirror.undecided}`);
+  if (mirror.estimated > 0) problems.push(`推定 ${mirror.estimated}`);
+  if (mirror.stale > 0) problems.push(`古い ${mirror.stale}`);
+  if (mirror.not_listed > 0) problems.push(`未登録 ${mirror.not_listed}`);
+  if (problems.length > 0) {
+    return {
+      text: `${mirror.failed > 0 ? "✕" : "!"} ${problems.join("・")}`,
+      mark: mirror.failed > 0 ? "bad" : "warning",
+      title: `${formatTime(mirror.synced_at)}・写し ${mirror.mirrored}/${mirror.files}`
+    };
+  }
+  return {
+    text: `✓ ${formatTime(mirror.synced_at)}`,
+    mark: "good",
+    title: `写し ${mirror.mirrored}/${mirror.files}・バイナリ ${mirror.binary}`
+  };
+}
+
+function clangdDatabaseCell(repo: RepoStatus, active: boolean): Cell {
+  if (!active) return { text: "-", mark: "none" };
+  const clangd = repo.clangd;
+  if (!clangd) return { text: "? 未確認", mark: "warning", title: "status に clangd の DB 結果がありません" };
+  const title = [
+    clangd.reason,
+    clangd.expected ? `期待: ${clangd.expected}` : null,
+    clangd.loaded ? `読込: ${clangd.loaded}` : null,
+    clangd.checked_at ? formatTime(clangd.checked_at) : null
+  ].filter((value): value is string => Boolean(value)).join("・");
+  switch (clangd.state) {
+    case "correct":
+      return { text: "✓ 正しい・0", mark: "good", title: title || "clangd の DB の問題 0 件" };
+    case "entry":
+      return { text: "✓ 入口・0", mark: "good", title: title || "mixenc の写し DB・問題 0 件" };
+    case "wrong":
+      return {
+        text: clangd.reason === "not_entry" ? "✕ 入口でない" :
+          clangd.reason === "no_database" ? "✕ DB なし" :
+          clangd.reason === "other_database" ? "✕ 別の DB" :
+          clangd.reason === "no_mirror" ? "✕ 写しなし" : "✕ 違う",
+        mark: "bad",
+        title
+      };
+    case "unknown":
+      return { text: "? 不明", mark: "warning", title: title || "clangd の判定に失敗しました" };
+    case "none":
+      return {
+        text: "- 未判定",
+        mark: "none",
+        title: "active pattern に検査できる DB と翻訳単位がありません"
+      };
+  }
+}
+
+function patternCells(repo: RepoStatus, pattern: PatternStatus, unit: UnitStatus, previous?: { unit: UnitStatus; pattern: PatternStatus }): Cell[] {
   const sameUnit = previous?.unit.path === unit.path;
   const sameConfiguration = sameUnit && previous?.pattern.configuration === pattern.configuration;
   const policy: Cell = pattern.policy === "hidden"
@@ -799,8 +900,8 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
     index,
     rateCell,
     drift,
-    { text: "-", mark: "none" },
-    { text: "-", mark: "none" },
+    mirrorCell(repo, pattern.active),
+    clangdDatabaseCell(repo, pattern.active),
     complete
   ];
 }
@@ -880,7 +981,7 @@ export function managementModel(
         if (effectiveTarget) targetCount += 1;
         const hidden = pattern.policy === "hidden";
         if ((filters.targetOnly && !effectiveTarget) || (hidden && !filters.showHidden)) continue;
-        const cells = patternCells(pattern, unit, previous);
+        const cells = patternCells(repo, pattern, unit, previous);
         cells[0] = { text: previous === undefined ? folder.name || basename(folder.path) : "", mark: "none" };
         for (const [kind, column] of [["build", 5], ["db", 6], ["index", 9]] as const) {
           const job = jobs.find((item) => item.repo === repo.id && item.unit === unit.path &&
