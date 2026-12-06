@@ -1554,8 +1554,38 @@ fn mason_candidates() -> Vec<(PathBuf, &'static str)> {
         .collect()
 }
 
+/// The clangd the user's VS Code settings name (`clangd.path`), unless it is the mixenc entry.
+fn vscode_setting_clangd() -> Option<PathBuf> {
+    let file = PathBuf::from(std::env::var_os("APPDATA")?).join("Code/User/settings.json");
+    let text = fs::read_to_string(file).ok()?;
+    let parsed = jsonc_parser::parse_to_ast(
+        &text,
+        &jsonc_parser::CollectOptions::default(),
+        &jsonc_parser::ParseOptions::default(),
+    )
+    .ok()?;
+    let settings: Value = parsed.value?.into();
+    let mut value = settings.get("clangd.path")?.as_str()?.to_string();
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        value = value.replace("${userHome}", &home.to_string_lossy());
+    }
+    while let Some(start) = value.find("${env:") {
+        let end = value[start..].find('}')? + start;
+        let name = &value[start + 6..end];
+        let replacement = std::env::var(name).unwrap_or_default();
+        value.replace_range(start..=end, &replacement);
+    }
+    let path = PathBuf::from(value);
+    let mixenc = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("mixenc"));
+    (!mixenc && path.is_file()).then_some(path)
+}
+
 fn vscode_candidates() -> Vec<(PathBuf, &'static str)> {
-    std::env::var_os("APPDATA")
+    let setting = vscode_setting_clangd().map(|path| (path, "vscode"));
+    let downloaded = std::env::var_os("APPDATA")
         .and_then(|root| {
             newest_exe(
                 Path::new(&root),
@@ -1572,9 +1602,8 @@ fn vscode_candidates() -> Vec<(PathBuf, &'static str)> {
                 ],
             )
         })
-        .into_iter()
-        .map(|path| (path, "vscode"))
-        .collect()
+        .map(|path| (path, "vscode"));
+    setting.into_iter().chain(downloaded).collect()
 }
 
 fn visual_studio_clangd() -> Option<PathBuf> {
