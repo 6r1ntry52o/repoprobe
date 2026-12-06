@@ -198,6 +198,29 @@ def main():
         check("two sessions at once: 共通ライブラリ's Common_Log", "common" in answers.get("C", ("", True))[0].lower(), str(answers.get("C"))[:300])
         print(f"   two sessions answered in {took:.1f} s", flush=True)
 
+        # Two sessions, the same pattern, while both their clangds make its index in one folder.
+        same = {}
+
+        def refs(server, key):
+            same[key] = server.tool("references", repository="リポA", unit="XX.sln", profile="Release|x86", symbol="Engine::Init",
+                                    path=str(repo_a / "src" / "Engine" / "Engine.cpp"), line=4, wait_seconds=600)
+
+        t1 = threading.Thread(target=refs, args=(s2, "2"))
+        t2 = threading.Thread(target=refs, args=(s3, "3"))
+        t1.start(); t2.start(); t1.join(); t2.join()
+        check("two sessions on the same pattern while its index is made: both answer (Engine.cpp:11)",
+              all("src/Engine/Engine.cpp:11:" in same.get(k, ("", True))[0] for k in ("2", "3")),
+              str({k: v[0][:200] for k, v in same.items()}))
+        r = run("status", "--json")
+        index = None
+        for repo in json.loads(r.stdout)["repos"]:
+            for u in repo["units"]:
+                for p in u["patterns"]:
+                    if repo["path"].endswith("リポA") and u["path"] == "XX.sln" and p["profile"] == "Release|x86":
+                        index = p["index"]
+        check("and the index they made together reads whole (no unreadable shard)",
+              index is not None and index.get("unreadable_shards", 0) == 0 and index.get("files", 0) > 0, json.dumps(index)[:300])
+
         # A repository that needs the mirror (CP932 with the 0x5C trap): clangd reads the mirror,
         # and the answers name the originals. Raw, line 1's trailing 0x5C would splice line 2
         # (`int trap5c_2 = 2;`) into the comment.
@@ -216,6 +239,20 @@ def main():
         text, error = s1.tool("find_symbol", repository="リポB", symbol="trap5c_2", wait_seconds=900)
         print(f"   リポB index through the mirror (first time, by the session's clangd): {time.time() - started:.0f} s", flush=True)
         check("find_symbol in the mirrored repository (after its index)", not error and "src/モジュール001/source_001.cpp:2" in text, text[:400])
+
+        # A pattern of the mirrored repository the editor does not read: its mirror database is made
+        # for the agent, and the editor's is left as it was.
+        r = run("db", str(repo_b), "B本体.sln", "Release|x64", "--wait", "--json")
+        check("db of B本体.sln Release|x64", r.returncode == 0, (r.stdout or r.stderr)[-300:])
+        settings = json.loads((sb / "repoprobe-home" / "settings" / f"{next(x['id'] for x in json.loads(run('status', '--json').stdout)['repos'] if x['path'].endswith('リポB'))}.mixenc.json").read_text(encoding="utf-8"))
+        editors_db = pathlib.Path(settings["mirror"]) / "リポB" / "compile_commands.json"
+        before_db = sha(editors_db)
+        text, error = s3.tool("definition", repository="リポB", unit="B本体.sln", profile="Release|x64", path=str(trap), line=2, symbol="trap5c_2")
+        check("a pattern the editor does not read, through its own mirror database", not error and "src/モジュール001/source_001.cpp:2" in text
+              and "Release|x64" in text.splitlines()[0], text[:400])
+        made = list((pathlib.Path(settings["mirror"]) / "リポB" / ".mixenc" / "db").glob("*/Release_x64/compile_commands.json"))
+        check("its mirror database sits beside the others", len(made) == 1, str(made))
+        check("the editor's mirror database is as it was", sha(editors_db) == before_db, str(editors_db))
 
         running = sorted((sb / "repoprobe-home" / "run" / "ai-clangd").glob("*.json"))
         check("the sessions' clangds are listed under run/ai-clangd", len(running) >= 2, str([p.name for p in running]))

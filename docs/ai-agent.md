@@ -152,6 +152,6 @@ anyway, marked). `references` adds the text search's other matches, each with a 
 a virtual function the calls through its bases. When a session starts, the server runs `fix` in
 the background.
 
-## Not yet
-
-- A mirrored repository's pattern that the editor has never read has no mirror database yet.
+For a repository that needs the mirror, the server's clangd reads the mirror's database of the
+pattern asked about; for a pattern the editor does not read, mixenc writes that database first
+(`mixenc profile-db`), beside the others, without changing what the editor reads.

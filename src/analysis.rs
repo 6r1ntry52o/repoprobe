@@ -467,7 +467,7 @@ impl Clangd {
             .clone()
             .context("the pattern has no compilation database: call prepare first")?;
         let folder = if map.mirrored() {
-            mirror_database_dir(&map, target, &database)?
+            mirror_database_dir(root, &map, target, &database)?
         } else {
             database
                 .parent()
@@ -1248,7 +1248,17 @@ fn describe_progress(progress: &IndexProgress, elapsed: Duration) -> String {
 }
 
 /// The mirror's database of the pattern (mixenc keeps one per lazymsbuild configuration).
-fn mirror_database_dir(map: &PathMap, target: &Target, database: &Path) -> Result<PathBuf> {
+fn mirror_database_dir(
+    root: &Path,
+    map: &PathMap,
+    target: &Target,
+    database: &Path,
+) -> Result<PathBuf> {
+    // A pattern the editor does not read: mixenc writes (or brings up to date) its mirror database
+    // beside the editor's, without touching what the editor reads.
+    if !target.active {
+        return profile_db(root, target, database);
+    }
     let mirror_repo = map.mirror(&map.repo);
     let profile_dir = target.profile.replace('|', "_");
     let stem: String = Path::new(&target.unit)
@@ -1290,13 +1300,38 @@ fn mirror_database_dir(map: &PathMap, target: &Target, database: &Path) -> Resul
             {
                 return Ok(mirror_repo);
             }
-            bail!(
-                "the mirror has no database for {} {} yet (mixenc makes one for the pattern the editor reads): call fix after the editor has read this pattern once",
-                target.unit,
-                target.profile
-            )
+            profile_db(root, target, database)
         }
     }
+}
+
+/// `mixenc profile-db`: the mirror database of one pattern, for the agent's clangd.
+fn profile_db(root: &Path, target: &Target, database: &Path) -> Result<PathBuf> {
+    let output = command(crate::mirror::mixenc_executable())
+        .arg("--config")
+        .arg(crate::mirror::config_path(root, &target.settings.id))
+        .args(["--json", "profile-db", "--db"])
+        .arg(database)
+        .arg("--solution")
+        .arg(Path::new(&target.settings.path).join(&target.unit))
+        .args(["--profile", &target.profile])
+        .output()
+        .context("cannot run mixenc")?;
+    let value: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+        format!(
+            "mixenc profile-db: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    })?;
+    if value["written"].as_bool() != Some(true) {
+        bail!(
+            "mixenc could not write the mirror database of {} {}: {}",
+            target.unit,
+            target.profile,
+            value["problems"]
+        );
+    }
+    Ok(PathBuf::from(value["dir"].as_str().unwrap_or_default()))
 }
 
 fn first_source(database: &Path) -> Option<PathBuf> {
