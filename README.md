@@ -40,6 +40,7 @@ Workspace removal and orphan cleanup never delete repository settings.
 
 `status --json` is the public machine-readable contract used by integrations. See
 [`docs/formats.md`](docs/formats.md).
+日本語の導入手順は [`docs/setup-ja.md`](docs/setup-ja.md) を参照してください。
 The current AI-agent integration model is terminal/JSON-based, not an MCP server. See
 [`docs/ai-agent.md`](docs/ai-agent.md) for prerequisites, an agent workflow, limitations,
 and the missing pieces required for a one-install MCP experience.
