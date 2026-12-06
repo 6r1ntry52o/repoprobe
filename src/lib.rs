@@ -1,3 +1,4 @@
+pub mod index;
 pub mod jobs;
 pub mod lsp;
 pub mod model;

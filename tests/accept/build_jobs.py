@@ -8,6 +8,8 @@ fixture's deliberate errors), then starts B本体.sln Debug|x64 and cancels it. 
 states, repos/<ID>/builds.json, the `build` field of `status --json`, and that cancelling leaves
 no MSBuild or compiler behind. Never touches the real repoprobe, lazymsbuild, mixenc or clangd
 state: everything goes to --sandbox, deleted only when it carries this script's marker file.
+The builds write their outputs (Debug folders, .tlog, MIDL headers) into the fixture itself:
+regenerate it (gen.py --force) before a stage that compares the fixture with expected.json.
 """
 import argparse
 import hashlib

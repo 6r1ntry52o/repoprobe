@@ -65,9 +65,10 @@ impl IndexFixture {
         .unwrap();
         fs::write(
             repo.join("main.cpp"),
-            "#include <vector>\nint main() { return std::vector<int>{1}.size() == 1 ? 0 : 1; }\n",
+            "#include \"local.h\"\n#include <vector>\nint main() { return std::vector<int>{VALUE}.size() == 1 ? 0 : 1; }\n",
         )
         .unwrap();
+        fs::write(repo.join("local.h"), "#define VALUE 1\n").unwrap();
         fs::write(
             repo.join("Tiny.vcxproj"),
             r#"<?xml version="1.0" encoding="utf-8"?>
@@ -216,11 +217,55 @@ fn real_clangd_builds_a_ready_index_and_rechecks_quickly() {
         ready["repos"][0]["units"][0]["patterns"][0]["index"]["state"],
         "ready"
     );
+    let ready_index = &ready["repos"][0]["units"][0]["patterns"][0]["index"];
+    assert_eq!(ready_index["matched"], ready_index["analysed"]);
+    assert_eq!(ready_index["stale"], 0);
+    assert_eq!(ready_index["unindexed"], 0);
+    fs::write(fixture.repo.join("local.h"), "#define VALUE 2\n").unwrap();
+    let changed: Value = serde_json::from_str(&success(
+        fixture
+            .repoprobe()
+            .args(["status", "--json", "--refresh"])
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(
+        changed["repos"][0]["units"][0]["patterns"][0]["index"]["stale"],
+        1
+    );
+    let checked: Value = serde_json::from_str(&success(
+        fixture
+            .repoprobe()
+            .args(["check", repo_id, "Tiny.sln", "Debug|x64", "--json"])
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(checked["gaps"]["kinds"]["index_stale"], 1);
+    assert!(
+        checked["files"]["index_stale"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("local.h")
+    );
     let (second_time, second) = run_index();
     assert!(
         second.status.success(),
         "{}",
         String::from_utf8_lossy(&second.stderr)
+    );
+    let rebuilt: Value = serde_json::from_str(&success(
+        fixture
+            .repoprobe()
+            .args(["status", "--json", "--refresh"])
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(
+        rebuilt["repos"][0]["units"][0]["patterns"][0]["index"]["stale"],
+        0
     );
     assert!(second_time <= first_time + Duration::from_secs(5));
     eprintln!("real clangd index: first {first_time:?}, second {second_time:?}");

@@ -9,6 +9,7 @@
   let focused = 0;
   let anchor = null;
   let detailKey = null;
+  let checkResults = new Map();
   const filters = { targetOnly: false, showHidden: false };
   const post = (type, value = {}) => vscode.postMessage({ type, ...value });
   const label = (key) => state?.strings?.[key] ?? key;
@@ -88,7 +89,7 @@
         node("td", "number", number(workspace.repositoryCount)),
         node("td", "number", `${number(workspace.targetPatterns)}/${number(workspace.allPatterns)}`),
         node("td", "number", number(workspace.hiddenCount)),
-        node("td", "number muted", "-"),
+        node("td", workspace.gapCount > 0 ? "mark-bad" : "", workspace.gapCount > 0 ? `✕ 漏れ ${number(workspace.gapCount)}` : "-"),
         node("td", "time", workspace.lastChecked)
       );
       row.addEventListener("click", (event) => {
@@ -178,7 +179,8 @@
     fragment.append(titlebar);
     notices(fragment);
     const toolbar = node("div", "filter-bar");
-    toolbar.append(node("span", "summary", `${label("target")} ${number(model.targetCount)}/${number(model.patternCount)}・${label("hidden")} ${number(model.hiddenCount)}`));
+    const gapSummary = model.gapCount > 0 ? `漏れ ${number(model.gapCount)}・` : "";
+    toolbar.append(node("span", "summary", `${gapSummary}${label("target")} ${number(model.targetCount)}/${number(model.patternCount)}・${label("hidden")} ${number(model.hiddenCount)}`));
     addFilter(toolbar, "targetOnly", label("targetOnly"));
     addFilter(toolbar, "showHidden", label("showHidden"));
     fragment.append(toolbar, renderTable(model), renderJobs(state.data?.jobs ?? []));
@@ -313,6 +315,7 @@
       selected = new Set([rowModel.key]);
       detailKey = rowModel.key;
       renderManagement();
+      if (!checkResults.has(rowModel.key)) post("check", rowModel.detail.checkRef);
     } else if (event.key === "Escape") {
       detailKey = null;
       renderManagement();
@@ -439,8 +442,48 @@
     });
     cell.append(outside);
     const index = node("div", "index-summary");
-    index.append(node("strong", "", `${label("indexSummary")}: `), node("span", "time", detail.index ? `${number(detail.index.files)} ${label("files")}・${detail.index.at}` : "-"));
+    index.append(
+      node("strong", "", `${label("indexSummary")}: `),
+      node(
+        "span",
+        detail.index?.state === "stale" ? "mark-warning time" : "time",
+        detail.index
+          ? `一致 ${number(detail.index.matched)}/${number(detail.index.analysed)}・古い ${number(detail.index.stale)}・未索引 ${number(detail.index.unindexed)}・保存できない ${number(detail.index.tooLong)}（${detail.index.digestMode === "mtime" ? "時刻で比べた" : "中身のハッシュで比べた"}）`
+          : "-"
+      )
+    );
     cell.append(index);
+    const check = node("section", "check-summary");
+    const result = checkResults.get(rowModel.key);
+    check.append(button(label("check"), () => {
+      check.replaceChildren(node("span", "muted", label("checking")));
+      post("check", detail.checkRef);
+    }, "secondary"));
+    if (result) {
+      const list = node("ul", "check-paths");
+      const groups = [
+        ["古い", result.indexStale],
+        ["未索引", result.unindexed],
+        ["保存できない", result.indexUnsavable]
+      ];
+      if ((result.gapsTotal ?? 0) > 0 && groups.every(([, group]) => group.count === 0)) {
+        list.append(node("li", "mark-bad", `✕ 漏れ ${number(result.gapsTotal)}`));
+      } else if (groups.every(([, group]) => group.count === 0)) {
+        list.append(node("li", "mark-good", "漏れ 0（索引の層）"));
+      }
+      for (const [name, group] of groups) {
+        if (group.count === 0) continue;
+        list.append(node("li", "", `${name} ${number(group.count)}`));
+        for (const item of group.paths) {
+          const pathItem = node("li");
+          pathItem.append(button(item.label, () => post("openPath", { path: item.path }), "link-button"));
+          list.append(pathItem);
+        }
+        if (group.count > group.paths.length) list.append(node("li", "muted", `先頭 ${number(group.paths.length)} 件`));
+      }
+      check.append(list);
+    }
+    cell.append(check);
     outer.append(cell);
     return outer;
   }
@@ -448,6 +491,7 @@
   window.addEventListener("message", (event) => {
     if (event.data?.type !== "state") return;
     const previousScreen = state?.screen;
+    const previousGeneration = state?.data?.generatedAt;
     state = event.data;
     if (previousScreen !== state.screen) {
       selected.clear();
@@ -456,8 +500,26 @@
       detailKey = null;
       showOrphans = false;
     }
-    if (state.screen === "management") renderManagement();
+    const generationChanged = previousGeneration !== state.data?.generatedAt;
+    if (generationChanged) checkResults.clear();
+    if (state.screen === "management") {
+      renderManagement();
+      const row = state.data?.model?.rows?.find((item) => item.key === detailKey);
+      if (generationChanged && detailKey && row) post("check", row.detail.checkRef);
+    }
     else renderList();
+  });
+  window.addEventListener("message", (event) => {
+    if (event.data?.type !== "checkResult") return;
+    const key = `${event.data.repoId}\0${event.data.unitPath}\0${event.data.patternProfile}`;
+    const empty = { count: 0, paths: [] };
+    checkResults.set(key, {
+      indexStale: event.data.indexStale ?? empty,
+      unindexed: event.data.unindexed ?? empty,
+      indexUnsavable: event.data.indexUnsavable ?? empty,
+      gapsTotal: event.data.gapsTotal ?? 0
+    });
+    if (state?.screen === "management") renderManagement();
   });
   window.addEventListener("keydown", (event) => {
     if (event.key === "F5" && state?.screen === "management") {

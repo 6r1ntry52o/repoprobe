@@ -40,6 +40,8 @@ enum Command {
     },
     /// Show the repository and pattern ledger.
     Status(StatusArgs),
+    /// List index gaps for a pattern.
+    Check(CheckArgs),
     /// Make a unit/profile active.
     Switch(SwitchArgs),
     /// Queue a compilation database sync.
@@ -136,6 +138,15 @@ struct SwitchArgs {
 }
 
 #[derive(Debug, Args)]
+struct CheckArgs {
+    repo: String,
+    unit: String,
+    profile: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct OperationArgs {
     repo: String,
     unit: String,
@@ -212,6 +223,7 @@ fn run(cli: Cli) -> Result<()> {
             RepoCommand::Move { id, path } => move_repo_setting(&root, &id, &path),
         },
         Command::Status(args) => status_command(&root, args),
+        Command::Check(args) => check_command(&root, args),
         Command::Orphans { delete } => orphan_command(&root, delete.as_deref()),
         Command::Switch(args) => switch_command(&root, args),
         Command::Db(args) => operation_command(&root, jobs::JobKindArg::Db, args),
@@ -224,9 +236,36 @@ fn run(cli: Cli) -> Result<()> {
             if cancelled {
                 std::process::exit(130);
             }
+
             Ok(())
         }
     }
+}
+
+fn check_command(root: &Path, args: CheckArgs) -> Result<()> {
+    let result = repoprobe::status::check_pattern(root, &args.repo, &args.unit, &args.profile)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    for (kind, count) in &result.gaps.kinds {
+        println!("{kind}\t{count}");
+        let paths: Vec<String> = match kind.as_str() {
+            "index_stale" => result
+                .files
+                .index_stale
+                .iter()
+                .map(|item| item.path.clone())
+                .collect(),
+            "unindexed" => result.files.unindexed.clone(),
+            "index_unsavable" => result.files.index_unsavable.clone(),
+            _ => Vec::new(),
+        };
+        for path in paths.into_iter().take(20) {
+            println!("  {path}");
+        }
+    }
+    Ok(())
 }
 
 fn switch_command(root: &Path, args: SwitchArgs) -> Result<()> {

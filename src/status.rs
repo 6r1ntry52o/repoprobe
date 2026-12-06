@@ -235,6 +235,76 @@ pub fn discover_units(
     status_repo(root, settings, &all, refresh).map(|status| status.units)
 }
 
+pub fn check_pattern(
+    root: &Path,
+    repository: &str,
+    unit: &str,
+    profile: &str,
+) -> Result<crate::index::CheckResult> {
+    let settings = resolve_setting(root, repository)?;
+    let unit_name = unit.replace('\\', "/");
+    let units = discover_units(root, &settings, false)?;
+    let pattern = units
+        .iter()
+        .find(|candidate| candidate.path.replace('\\', "/") == unit_name)
+        .and_then(|candidate| {
+            candidate
+                .patterns
+                .iter()
+                .find(|candidate| candidate.profile == profile)
+        })
+        .with_context(|| format!("cannot find pattern {unit_name}|{profile}"))?;
+    let mut files = crate::index::CheckFiles::default();
+    let (gaps, analysis) = if let Some(database) = &pattern.db {
+        let database_path = PathBuf::from(&database.path);
+        let all_settings = all_repo_settings(root)?;
+        let global = global_settings(root)?;
+        let sdk_env = program_files_roots();
+        let cache_dir = root.join("repos").join(&settings.id).join("cache");
+        let translation_units =
+            database_translation_units(&database_path, Path::new(&settings.path))?;
+        let analysis = crate::index::analyse(
+            &database_path,
+            &cache_dir,
+            Path::new(&settings.path),
+            &translation_units,
+            |file| {
+                classify_outside_with_sdk(
+                    file,
+                    Path::new(&settings.path),
+                    &all_settings,
+                    &global,
+                    &sdk_env,
+                )
+            },
+        )?;
+        let gaps = crate::index::gaps(
+            true,
+            pattern.index.is_some(),
+            analysis.as_ref(),
+            pattern
+                .index
+                .as_ref()
+                .is_some_and(|index| index.state == "stale"),
+        );
+        (gaps, analysis)
+    } else {
+        (crate::index::gaps(false, false, None, false), None)
+    };
+    if let Some(analysis) = analysis {
+        files.index_stale = analysis.stale_files;
+        files.unindexed = analysis.unindexed_files;
+        files.index_unsavable = analysis.unsavable_files;
+    }
+    Ok(crate::index::CheckResult {
+        repo: settings.id,
+        unit: unit_name,
+        profile: profile.to_string(),
+        gaps,
+        files,
+    })
+}
+
 fn status_repo(
     root: &Path,
     settings: &RepoSettings,
@@ -331,7 +401,7 @@ fn status_repo(
                 let (policy, reason) =
                     effective_policy(settings, &relative, Some(&profile.profile));
                 let database_path = Path::new(&profile.folder).join("compile_commands.json");
-                let (db, pattern_files) = if profile.database_exists && database_path.exists() {
+                let (db, mut pattern_files) = if profile.database_exists && database_path.exists() {
                     let summary = summarize_database(
                         &database_path,
                         &path,
@@ -356,7 +426,77 @@ fn status_repo(
                     (None, None)
                 };
                 let split = profile.profile.split_once('|');
-                let index = summarize_index(&database_path, &cache_dir)?;
+                let mut index = summarize_index(&database_path, &cache_dir)?;
+                let mut index_analysis = None;
+                if let Some(summary) = index.as_mut()
+                    && pattern_files.is_some()
+                {
+                    let sdk_env = program_files_roots();
+                    // A broken index is a gap of this pattern (index_unreadable), not a failure
+                    // of the whole status.
+                    let analysis = database_translation_units(&database_path, &path).and_then(
+                        |translation_units| {
+                            crate::index::analyse(
+                                &database_path,
+                                &cache_dir,
+                                &path,
+                                &translation_units,
+                                |file| {
+                                    classify_outside_with_sdk(
+                                        file,
+                                        &path,
+                                        all_settings,
+                                        &global,
+                                        &sdk_env,
+                                    )
+                                },
+                            )
+                        },
+                    );
+                    let analysis = match analysis {
+                        Ok(Some(analysis)) => Some(analysis),
+                        Ok(None) => {
+                            summary.error = Some("no shard could be read".to_string());
+                            None
+                        }
+                        Err(error) => {
+                            summary.error = Some(format!("{error:#}"));
+                            None
+                        }
+                    };
+                    if let Some(analysis) = analysis {
+                        summary.analysed = analysis.analysed;
+                        summary.inside = analysis.inside;
+                        summary.registered = analysis.registered;
+                        summary.other = analysis.other;
+                        summary.translation_units = analysis.translation_units;
+                        summary.headers = analysis.headers;
+                        summary.matched = analysis.matched;
+                        summary.stale = analysis.stale;
+                        summary.unindexed = analysis.unindexed;
+                        summary.too_long = analysis.too_long;
+                        summary.had_errors = analysis.had_errors;
+                        summary.digest_mode = analysis.digest_mode.to_string();
+                        summary.version = analysis.version;
+                        summary.unreadable_shards = analysis.unreadable_shards;
+                        index_analysis = Some(analysis);
+                        if let Some(files) = pattern_files.as_mut() {
+                            files.read = Some(summary.headers);
+                        }
+                    }
+                }
+                let gaps = if policy == Policy::Target {
+                    Some(serde_json::to_value(crate::index::gaps(
+                        db.is_some(),
+                        index.is_some(),
+                        index_analysis.as_ref(),
+                        index
+                            .as_ref()
+                            .is_some_and(|summary| summary.state == "stale"),
+                    ))?)
+                } else {
+                    None
+                };
                 patterns.push(PatternStatus {
                     configuration: split.map(|x| x.0).unwrap_or(&profile.profile).to_string(),
                     platform: split.map(|x| x.1).unwrap_or_default().to_string(),
@@ -373,7 +513,7 @@ fn status_repo(
                     files: pattern_files,
                     index,
                     mirror: None,
-                    gaps: None,
+                    gaps,
                 });
             }
             let unit_new = !settings.seen.contains(&relative)
@@ -388,6 +528,7 @@ fn status_repo(
             });
         }
     }
+
     let (analysed, not_in_db) =
         repository_totals(&path, &classes, &skip_globs, &units, &cache_dir, refresh)?;
     skipped_units.sort_by(|a, b| a.path.cmp(&b.path));
@@ -403,6 +544,21 @@ fn status_repo(
         skipped_units,
         units,
     })
+}
+
+fn database_translation_units(database: &Path, repo: &Path) -> Result<Vec<PathBuf>> {
+    let entries: Vec<CompileEntry> = serde_json::from_slice(&fs::read(database)?)?;
+    let mut files = BTreeMap::new();
+    for entry in entries {
+        let directory = if Path::new(&entry.directory).is_absolute() {
+            PathBuf::from(entry.directory)
+        } else {
+            repo.join(entry.directory)
+        };
+        let file = resolve_path(&directory, &entry.file);
+        files.insert(path_key(&file), file);
+    }
+    Ok(files.into_values().collect())
 }
 
 fn discover_files(path: &Path) -> Result<DiscoveredFiles> {
@@ -1118,6 +1274,7 @@ fn classify_outside_with_sdk(
     let lower = display_path(path).to_lowercase();
     if lower.contains("\\windows kits\\")
         || lower.contains("\\microsoft visual studio\\")
+        || is_clang_resource_path(&lower)
         || global
             .toolchain_roots
             .iter()
@@ -1134,6 +1291,17 @@ fn classify_outside_with_sdk(
         return "sdk".to_string();
     }
     "other".to_string()
+}
+
+/// clang's own headers (`<install>\lib\clang\<version>\include\stdarg.h`, ...), which clangd adds
+/// to every translation unit wherever clangd is installed (Mason, LLVM, Visual Studio).
+fn is_clang_resource_path(lower: &str) -> bool {
+    lower.split("\\lib\\clang\\").skip(1).any(|rest| {
+        let mut parts = rest.split('\\');
+        parts.next().is_some_and(|version| {
+            !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        }) && parts.next() == Some("include")
+    })
 }
 
 fn program_files_roots() -> Vec<PathBuf> {
@@ -1234,6 +1402,21 @@ fn summarize_index(database: &Path, cache_dir: &Path) -> Result<Option<IndexSumm
         files: scan.files,
         at: scan.at,
         by_repoprobe: marker.is_some(),
+        analysed: 0,
+        inside: 0,
+        registered: 0,
+        other: 0,
+        translation_units: 0,
+        headers: 0,
+        matched: 0,
+        stale: 0,
+        unindexed: 0,
+        too_long: 0,
+        had_errors: 0,
+        digest_mode: String::new(),
+        version: None,
+        unreadable_shards: 0,
+        error: None,
     }))
 }
 
@@ -1712,6 +1895,18 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn clang_resource_headers_are_toolchain() {
+        assert!(is_clang_resource_path(
+            r"c:\users\a\appdata\local\nvim-data\mason\packages\clangd\clangd_23.1.0\lib\clang\23\include\stdarg.h"
+        ));
+        assert!(is_clang_resource_path(
+            r"d:\llvm\lib\clang\17.0.6\include\intrin.h"
+        ));
+        assert!(!is_clang_resource_path(r"c:\src\repo\lib\clang\notes.h"));
+        assert!(!is_clang_resource_path(r"c:\src\repo\lib\clang\23\src\a.h"));
+    }
+
+    #[test]
     fn classifies_outside_registered_toolchain_sdk_and_other_paths() {
         let own = Path::new(r"C:\src\repo");
         let registered = vec![

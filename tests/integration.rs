@@ -272,6 +272,19 @@ fn messy_fixture_matches_expected_ledger_contract() {
         pattern["files"]["outside_repo"]["registered"]["include_folders"],
         1
     );
+    let check: Value = serde_json::from_str(&successful(run(&[
+        "check",
+        b_id,
+        "B本体.sln",
+        "Debug|x64",
+        "--json",
+    ])))
+    .unwrap();
+    assert_eq!(check["gaps"]["checked"], json!(["db"]));
+    assert_eq!(check["gaps"]["total"], 0);
+    assert_eq!(check["files"]["index_stale"], json!([]));
+    assert_eq!(check["files"]["unindexed"], json!([]));
+    assert_eq!(check["files"]["index_unsavable"], json!([]));
 
     let mut global: Value =
         serde_json::from_slice(&fs::read(home.join("settings/settings.json")).unwrap()).unwrap();

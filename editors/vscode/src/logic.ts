@@ -25,6 +25,20 @@ export interface IndexSummary {
   state: string;
   files: number;
   at: string;
+  by_repoprobe?: boolean;
+  analysed?: number;
+  inside?: number;
+  registered?: number;
+  other?: number;
+  translation_units?: number;
+  headers?: number;
+  matched?: number;
+  stale?: number;
+  unindexed?: number;
+  too_long?: number;
+  had_errors?: number;
+  digest_mode?: string;
+  version?: number | null;
 }
 
 export interface BuildSummary {
@@ -78,7 +92,13 @@ export interface PatternStatus {
   files: PatternFiles | null;
   index: IndexSummary | null;
   mirror: unknown | null;
-  gaps: unknown | null;
+  gaps: GapSummary | null;
+}
+
+export interface GapSummary {
+  checked: string[];
+  total: number;
+  kinds: Record<string, number>;
 }
 
 export interface UnitStatus {
@@ -150,6 +170,8 @@ export interface WorkspaceListRow {
   hiddenCount: number;
   lastChecked: string;
   moved: boolean;
+  complete: boolean;
+  gapCount: number;
 }
 
 export interface Cell {
@@ -186,8 +208,20 @@ export interface PatternDetail {
   coverage: [number, number] | null;
   staleProjects: number | null;
   outsideFolders: OutsideFolderDetail[];
-  index: { files: number; at: string } | null;
+  index: {
+    files: number;
+    at: string;
+    state: string;
+    byRepoprobe: boolean | null;
+    analysed: number;
+    matched: number;
+    stale: number;
+    unindexed: number;
+    tooLong: number;
+    digestMode: string;
+  } | null;
   build: BuildSummary | null;
+  checkRef: { repoId: string; unitPath: string; patternProfile: string };
 }
 
 export interface RepoHeading {
@@ -209,6 +243,7 @@ export interface ManagementModel {
   patternCount: number;
   hiddenCount: number;
   filteredTargetCount: number;
+  gapCount: number;
 }
 
 export interface ManagementFilters {
@@ -305,6 +340,7 @@ export function workspaceList(status: Status, currentFile?: string): WorkspaceLi
       let allPatterns = 0;
       let hiddenCount = 0;
       let moved = false;
+      let gapRows = 0;
       for (const repoId of referenced) {
         const repo = repos.get(repoId);
         if (!repo) continue;
@@ -321,6 +357,7 @@ export function workspaceList(status: Status, currentFile?: string): WorkspaceLi
             }
             allPatterns += 1;
             if (pattern.policy === "target") targetPatterns += 1;
+            if (pattern.policy === "target" && gapCount(pattern) > 0) gapRows += 1;
           }
         }
       }
@@ -335,7 +372,9 @@ export function workspaceList(status: Status, currentFile?: string): WorkspaceLi
         allPatterns,
         hiddenCount,
         lastChecked: formatTime(status.generated_at),
-        moved
+        moved,
+        complete: targetPatterns > 0 && gapRows === 0,
+        gapCount: gapRows
       };
     })
     .sort((left, right) => Number(right.current) - Number(left.current));
@@ -458,9 +497,80 @@ export interface PatternQuickPickItem {
   active: boolean;
 }
 
-function indexDescription(pattern: PatternStatus): string {
-  if (pattern.index === null) return "- 索引 無し";
-  return pattern.index.state === "stale" ? "! 索引 古い" : "✓ 索引 済";
+const GAP_KIND_NAMES: Record<string, string> = {
+  db_missing: "DB が無い",
+  index_stale: "古い",
+  unindexed: "未索引",
+  index_unsavable: "保存できない",
+  index_old_database: "索引の後に DB が変わった",
+  index_unreadable: "索引が読めない"
+};
+
+/** Non-zero gap kinds in a stable order, named for people (unknown kinds keep their id). */
+export function gapKindText(gaps: GapSummary): string {
+  return Object.entries(gaps.kinds)
+    .filter(([, count]) => count > 0)
+    .map(([kind, count]) => `${GAP_KIND_NAMES[kind] ?? kind} ${formatNumber(count)}`)
+    .join("・");
+}
+
+function gapCount(pattern: PatternStatus): number {
+  return pattern.gaps?.total
+    ?? Object.values(pattern.gaps?.kinds ?? {}).reduce((sum, value) => sum + value, 0);
+}
+
+function analysedCount(pattern: PatternStatus): number | null {
+  if (pattern.index?.analysed !== undefined) return pattern.index.analysed;
+  if (!pattern.files) return null;
+  return pattern.files.translation_units + (pattern.files.read ?? 0);
+}
+
+function matchRate(pattern: PatternStatus): number | null {
+  const matched = pattern.index?.matched;
+  const total = pattern.index?.analysed;
+  if (!pattern.index || matched === undefined || total === undefined || total === 0) return null;
+  return Math.max(0, Math.min(1, matched / total));
+}
+
+function fullyChecked(pattern: PatternStatus): boolean {
+  const layers = ["mirror", "db", "files", "index", "read", "clangd"];
+  return layers.every((layer) => pattern.gaps?.checked.includes(layer));
+}
+
+function matchRateText(pattern: PatternStatus): string | null {
+  const rate = matchRate(pattern);
+  if (rate === null) return null;
+  return `${pattern.index?.digest_mode === "mtime" ? "≈" : ""}${(rate * 100).toFixed(1)}%`;
+}
+
+function uncheckedLayerText(pattern: PatternStatus): string {
+  const names: Record<string, string> = {
+    mirror: "写し",
+    db: "DB",
+    files: "ファイル",
+    index: "索引",
+    read: "読み",
+    clangd: "clangd の DB"
+  };
+  return ["mirror", "db", "files", "index", "read", "clangd"]
+    .filter((layer) => !pattern.gaps?.checked.includes(layer))
+    .map((layer) => names[layer])
+    .join("・");
+}
+
+function completenessDescription(pattern: PatternStatus): string {
+  if (pattern.policy !== "target") return "";
+  const gaps = gapCount(pattern);
+  return gaps > 0 ? ` ✕ 漏れ ${formatNumber(gaps)}` : "";
+}
+
+function indexDescription(pattern: PatternStatus, complete = false): string {
+  const base = pattern.index === null
+    ? "- 索引 無し"
+    : pattern.index.state === "stale" ? "! 索引 古い" : "✓ 索引 済";
+  const rate = matchRateText(pattern);
+  const suffix = rate === null ? base : `${base}・一致 ${rate}`;
+  return complete ? `${suffix}${completenessDescription(pattern)}` : suffix;
 }
 
 export function patternQuickPickItems(status: Status, repoId: string, jobs: Job[] = []): PatternQuickPickItem[] {
@@ -476,7 +586,8 @@ export function patternQuickPickItems(status: Status, repoId: string, jobs: Job[
     for (const pattern of sorted) {
       if (pattern.policy === "hidden" || pattern.policy === "excluded") continue;
       const job = activeJobs.find((item) => item.unit === unit.path && item.profile === pattern.profile && item.kind === "index");
-      const description = job ? `… 索引 ${jobProgress(job)}` : pattern.db === null ? "- DB 無し" : indexDescription(pattern);
+      const description = job ? `… 索引 ${jobProgress(job)}`
+        : `${pattern.db === null ? "- DB 無し" : indexDescription(pattern)}${completenessDescription(pattern)}`;
       rows.push({
         label: `${pattern.active ? "▶ " : "  "}${basename(unit.path)}  ${pattern.profile}`,
         description,
@@ -502,7 +613,7 @@ export function statusBarText(status: Status, repoId: string, jobs: Job[] = [], 
   const active = repo.units.flatMap((unit) => unit.patterns.map((pattern) => ({ unit, pattern }))).find(({ pattern }) => pattern.active);
   if (!active) return `$(symbol-structure) ${name}  - 索引 無し`;
   const unit = basename(active.unit.path).replace(/\.slnx?$/i, "");
-  return `$(symbol-structure) ${name}  ${unit} ${active.pattern.profile}  ${indexDescription(active.pattern)}`;
+  return `$(symbol-structure) ${name}  ${unit} ${active.pattern.profile}  ${indexDescription(active.pattern, true)}`;
 }
 
 function outsideText(files: PatternFiles | null): string {
@@ -537,9 +648,17 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
   const coverage: Cell = pattern.db === null
     ? { text: "-", mark: "none" }
     : { text: `${formatNumber(pattern.db.coverage[0])}/${formatNumber(pattern.db.coverage[1])}`, mark: "none", title: "このパターンでコンパイルするソースのうち、DB に項目のあるもの" };
-  const analysed: Cell = pattern.files === null || pattern.db === null
+  const analysedCountValue = analysedCount(pattern);
+  const filesTitle = pattern.index === null
+    ? `翻訳単位 ${formatNumber(pattern.files?.translation_units ?? 0)}`
+    : `翻訳単位 ${formatNumber(pattern.index.translation_units ?? pattern.files?.translation_units ?? 0)}・読まれるヘッダ ${formatNumber(pattern.index.headers ?? pattern.files?.read ?? 0)}・リポの中 ${formatNumber(pattern.index.inside ?? 0)}・登録したフォルダ ${formatNumber(pattern.index.registered ?? 0)}・そのほか ${formatNumber(pattern.index.other ?? 0)}`;
+  const analysed: Cell = analysedCountValue === null || pattern.db === null
     ? { text: "-", mark: "none" }
-    : { text: formatNumber(pattern.files.translation_units), mark: "none", title: `翻訳単位 ${formatNumber(pattern.files.translation_units)}・読まれるヘッダは後の段で数える・${outsideText(pattern.files)}` };
+    : {
+        text: formatNumber(pattern.index?.analysed ?? pattern.files!.translation_units),
+        mark: "none",
+        title: `${filesTitle}・${outsideText(pattern.files)}`
+      };
   const build: Cell = pattern.build === null
     ? { text: "-", mark: "none" }
     : pattern.build.state === "succeeded"
@@ -560,6 +679,49 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
     : pattern.index.state === "stale"
       ? { text: "! 古い", mark: "warning" }
       : { text: `✓ 済 ${formatTime(pattern.index.at)}`, mark: "good" };
+  const rateText = matchRateText(pattern);
+  const rateCell: Cell = rateText === null
+    ? { text: "-", mark: "none" }
+    : {
+        text: rateText,
+        mark: matchRate(pattern) === 1 ? "good" : "warning",
+        title: pattern.index?.digest_mode === "mtime"
+          ? "索引の版が古く、中身でなく更新時刻で比べた"
+          : undefined
+      };
+  const missing = gapCount(pattern);
+  const staleCount = pattern.index?.stale ?? 0;
+  const unindexedCount = pattern.index?.unindexed ?? 0;
+  const driftCount = staleCount + unindexedCount;
+  const drift: Cell = pattern.index === null
+    ? { text: "-", mark: "none" }
+    : {
+        text: formatNumber(driftCount),
+        mark: driftCount === 0 ? "good" : "warning",
+        title: `古い ${formatNumber(staleCount)}・未索引 ${formatNumber(unindexedCount)}`
+      };
+  let complete: Cell;
+  if (pattern.gaps === null || pattern.policy !== "target") {
+    complete = { text: "", mark: "none" };
+  } else if ((pattern.gaps.kinds.db_missing ?? 0) > 0) {
+    complete = { text: "✕ 漏れ 1", mark: "bad", title: "DB が無い" };
+  } else if (!pattern.gaps.checked.includes("index")) {
+    complete = { text: "-", mark: "none" };
+  } else if (missing > 0) {
+    complete = {
+      text: `✕ 漏れ ${formatNumber(missing)}`,
+      mark: "bad",
+      title: `${gapKindText(pattern.gaps)}\n確かめていない層: ${uncheckedLayerText(pattern)}`
+    };
+  } else if (fullyChecked(pattern)) {
+    complete = { text: "✓ 万全", mark: "good" };
+  } else {
+    complete = {
+      text: "- 一部だけ",
+      mark: "none",
+      title: `索引の層は漏れ 0。確かめていない層: ${uncheckedLayerText(pattern)}`
+    };
+  }
   return [
     { text: "repo", mark: "none" },
     { text: sameUnit ? "" : unit.path, mark: "none" },
@@ -571,11 +733,11 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
     coverage,
     analysed,
     index,
+    rateCell,
+    drift,
     { text: "-", mark: "none" },
     { text: "-", mark: "none" },
-    { text: "-", mark: "none" },
-    { text: "-", mark: "none" },
-    { text: "-", mark: "none" }
+    complete
   ];
 }
 
@@ -633,6 +795,7 @@ export function managementModel(
   let patternCount = 0;
   let hiddenCount = 0;
   let filteredTargetCount = 0;
+  let gapCountTotal = 0;
   for (const folder of workspace.folders) {
     const repo = folder.repo === null ? undefined : repos.get(folder.repo);
     if (!repo) continue;
@@ -682,14 +845,32 @@ export function managementModel(
                 folders: outside.include_folders
               }))
             ),
-            index: pattern.index === null ? null : { files: pattern.index.files, at: formatTime(pattern.index.at) },
-            build: pattern.build === null ? null : { ...pattern.build, at: formatTime(pattern.build.at) }
+            index: pattern.index === null ? null : {
+              files: pattern.index.files,
+              at: formatTime(pattern.index.at),
+              state: pattern.index.state,
+              analysed: pattern.index.analysed ?? 0,
+              matched: pattern.index.matched ?? 0,
+              stale: pattern.index.stale ?? 0,
+              unindexed: pattern.index.unindexed ?? 0,
+              tooLong: pattern.index.too_long ?? 0,
+              digestMode: pattern.index.digest_mode ?? "xxh3",
+              byRepoprobe: typeof (pattern.index as IndexSummary & { by_repoprobe?: boolean }).by_repoprobe === "boolean"
+                ? (pattern.index as IndexSummary & { by_repoprobe: boolean }).by_repoprobe : null
+            },
+            build: pattern.build === null ? null : { ...pattern.build, at: formatTime(pattern.build.at) },
+            checkRef: {
+              repoId: repo.id,
+              unitPath: unit.path,
+              patternProfile: pattern.profile
+            }
           }
         });
         if (effectiveTarget) filteredTargetCount += 1;
+        if (effectiveTarget && gapCount(pattern) > 0) gapCountTotal += 1;
         previous = { unit, pattern };
       }
     }
   }
-  return { workspace, headings, rows, targetCount, patternCount, hiddenCount, filteredTargetCount };
+  return { workspace, headings, rows, targetCount, patternCount, hiddenCount, filteredTargetCount, gapCount: gapCountTotal };
 }

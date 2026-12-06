@@ -143,6 +143,37 @@ pub struct IndexSummary {
     pub files: usize,
     pub at: String,
     pub by_repoprobe: bool,
+    #[serde(default)]
+    pub analysed: usize,
+    #[serde(default)]
+    pub inside: usize,
+    #[serde(default)]
+    pub registered: usize,
+    #[serde(default)]
+    pub other: usize,
+    #[serde(default)]
+    pub translation_units: usize,
+    #[serde(default)]
+    pub headers: usize,
+    #[serde(default)]
+    pub matched: usize,
+    #[serde(default)]
+    pub stale: usize,
+    #[serde(default)]
+    pub unindexed: usize,
+    #[serde(default)]
+    pub too_long: usize,
+    #[serde(default)]
+    pub had_errors: usize,
+    #[serde(default)]
+    pub digest_mode: String,
+    #[serde(default)]
+    pub version: Option<u32>,
+    #[serde(default)]
+    pub unreadable_shards: usize,
+    /// Why the shards could not be analysed (the pattern then has an index_unreadable gap).
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

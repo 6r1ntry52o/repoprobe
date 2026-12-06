@@ -127,21 +127,47 @@ Each pattern has:
 - Effective `policy`, optional `reason`, `new`, and editor/current `active`.
 - `db`: `null`, or `{at, entries, coverage:[covered,total], stale_projects, path}`.
 - `files`: `null` without a database, otherwise `{translation_units, outside_repo, read}`.
-  `read` is `null` in stage 1a. `outside_repo` contains `registered`, `toolchain`, `sdk`,
+  `read` is the number of reachable headers while an index is present, and `null`
+  otherwise. `outside_repo` contains `registered`, `toolchain`, `sdk`,
   and `other`, each with `translation_units`, `include_folders`, up to 20 distinct `folders`,
   and `repo_ids` for registered-folder paths when applicable.
-- `index`: `null` without shards, otherwise `{state, files, at, by_repoprobe}`. `state`
+- `index`: `null` without shards, otherwise
+  `{state, files, at, by_repoprobe, analysed, inside, registered, other,
+  translation_units, headers, matched, stale, unindexed, too_long, had_errors,
+  digest_mode, version, unreadable_shards, error}`. `state`
   is `ready` only when the repoprobe marker describes the current database modification
   time; it is `stale` when that time differs. Without a marker, clangd's newest shard
   time is compared with the database time for compatibility with editor-built indexes.
-  `by_repoprobe` is true when the marker is present. `files` and `at` continue to
-  describe the shards.
+  `by_repoprobe` is true when the marker is present. `files` and `at` describe the
+  shards. `analysed` is the reachable translation units and headers, split by
+  `inside`, `registered`, and `other` locations; toolchain and SDK headers are
+  excluded. `translation_units` and `headers` split the reachable set. `matched`,
+  `stale`, `unindexed`, and `too_long` classify each reachable path. `too_long`
+  means the original filename alone is at least 235 UTF-16 code units, which makes
+  a clangd shard filename unsavable. `had_errors` counts translation-unit source
+  records carrying the `HadErrors` flag. `digest_mode` is `xxh3` for trusted format
+  version 20 and `mtime` otherwise. `version` is the most common shard version.
+  Toolchain includes clang's own resource headers (`<install>\lib\clang\<version>\include`),
+  which clangd adds wherever it is installed. A shard that cannot be read is skipped and
+  counted in `unreadable_shards` (its file is then unindexed); a file that cannot be read
+  now is stale with reason `unreadable`. `error` is set, and the index fields stay zero,
+  when the shards could not be analysed at all.
 - `build`: the last completed build for this unit/profile, or `null`. Its shape is
   `{state, at, errors, warnings, error, log, job_log, job, binlog}`. `state` is
   `succeeded` or `failed`; the other fields identify the completion time, diagnostics,
   result and worker logs, job ID, and optional `.binlog` path. A cancelled build does not
   replace the previous record.
-- `mirror` and `gaps`: `null` in stage 1a.
+- `gaps` is `null` for excluded and hidden patterns. Target patterns with no
+  database use `{"checked":["db"],"total":1,"kinds":{"db_missing":1}}`; a database
+  without an index uses `{"checked":["db"],"total":0,"kinds":{}}`. With an index,
+  `checked` is `["db","index"]` and `kinds` always includes `index_stale`,
+  `unindexed`, `index_unsavable`, and `index_old_database` (including zero values).
+  `total` is their sum. `index_old_database` is 1 when `index.state` is `stale`.
+  When shards exist but cannot be analysed, `kinds` is `{"index_unreadable":1}`.
+  The layers are `mirror`, `db`, `files`, `index`, `read`, and `clangd`; a pattern is
+  complete only when every layer is in `checked` and `total` is 0, which no stage-3a
+  pattern reaches.
+- `mirror` remains `null`.
 
 An orphan has `id`, optional `path`, `reason`, and recursive `size` in bytes. Orphans are
 `repos/<ID>` directories with no settings, a missing settings source path, or no containing
@@ -156,7 +182,45 @@ registered workspace. `settings/<ID>.json` is never deleted by orphan cleanup.
 ```
 
 Files under `repos/<ID>/cache/` are private caches and have no cross-version compatibility
-guarantee.
+guarantee. Stage 3a uses `index-shards-<hash of the index folder>.json` (one per
+index folder, since the patterns of a repository share `cache/`), keyed by shard path,
+size, and modification time, and `index-digests.json`, keyed by source path, size, and
+modification time. Cached shard reads retain the own source path, flags, digest,
+direct includes, format version, and shard time. Cached digest reads retain the
+XXH3-64 value; unchanged data is not read again.
+
+## `check --json`
+
+`repoprobe check <repo> <unit> <profile> [--json]` uses the same target resolution
+as build and switch operations. JSON has:
+
+```json
+{
+  "repo":"sample-1a2b3c",
+  "unit":"Demo.sln",
+  "profile":"Debug|x64",
+  "gaps":{
+    "checked":["db","index"],
+    "total":23,
+    "kinds":{
+      "index_stale":15,
+      "unindexed":7,
+      "index_unsavable":1,
+      "index_old_database":0
+    }
+  },
+  "files":{
+    "index_stale":[{"path":"C:\\src\\header.h","reason":"changed"}],
+    "unindexed":[],
+    "index_unsavable":[]
+  }
+}
+```
+
+`index_stale` reason is `changed`, `missing`, or `unreadable`. Paths are sorted. The command
+works when the index is absent, returning that pattern's database-only gaps and
+empty `files`. Text output prints each gap kind and count, followed by at most 20
+paths for kinds that have file details.
 
 ## Operations and jobs
 

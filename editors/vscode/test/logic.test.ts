@@ -235,6 +235,104 @@ test("status bar and quick picks use active patterns, order, skipped policies, a
   assert.equal(items[1]?.description, "- DB 無し");
 });
 
+test("stage 3a cells distinguish checked and full file gaps", () => {
+  const copy = structuredClone(status);
+  const pattern = copy.repos[0]!.units[0]!.patterns[0]!;
+  pattern.files = {
+    ...pattern.files!,
+    read: 4
+  };
+  pattern.index = {
+    ...pattern.index!,
+    analysed: 346,
+    translation_units: 342,
+    headers: 4,
+    inside: 300,
+    registered: 40,
+    other: 6,
+    matched: 341,
+    stale: 1,
+    unindexed: 3,
+    too_long: 1
+  };
+  pattern.gaps = {
+    checked: ["db", "index"],
+    total: 5,
+    kinds: {
+      index_stale: 1,
+      unindexed: 3,
+      index_unsavable: 1,
+      index_old_database: 0
+    }
+  };
+  const row = managementModel(copy, copy.workspaces[0]!.file).rows[0]!;
+  assert.equal(row.cells[8]?.text, "346");
+  assert.match(row.cells[8]?.title ?? "", /翻訳単位 342・読まれるヘッダ 4・リポの中 300/);
+  assert.equal(row.cells[10]?.text, "98.6%");
+  assert.equal(row.cells[11]?.text, "4");
+  assert.equal(row.cells[11]?.title, "古い 1・未索引 3");
+  assert.equal(row.cells[14]?.text, "✕ 漏れ 5");
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).gapCount, 1);
+  assert.equal(workspaceList(copy)[0]?.gapCount, 1);
+  assert.equal(statusBarText(copy, "repo-a").endsWith("✕ 漏れ 5"), true);
+  assert.match(statusBarText(copy, "repo-a"), /一致 98\.6%/);
+  assert.equal(patternQuickPickItems(copy, "repo-a")[0]?.description.endsWith("✕ 漏れ 5"), true);
+  assert.match(patternQuickPickItems(copy, "repo-a")[0]?.description ?? "", /一致 98\.6%/);
+
+  pattern.gaps = {
+    checked: ["db", "index"],
+    total: 0,
+    kinds: {
+      index_stale: 0,
+      unindexed: 0,
+      index_unsavable: 0,
+      index_old_database: 0
+    }
+  };
+  pattern.index.matched = pattern.index.analysed!;
+  const complete = managementModel(copy, copy.workspaces[0]!.file);
+  assert.equal(complete.rows[0]?.cells[14]?.text, "- 一部だけ");
+  assert.equal(complete.gapCount, 0);
+  assert.equal(workspaceList(copy)[0]?.gapCount, 0);
+
+  pattern.index.digest_mode = "mtime";
+  const approximate = managementModel(copy, copy.workspaces[0]!.file).rows[0]!;
+  assert.equal(approximate.cells[10]?.text, "≈100.0%");
+  assert.equal(approximate.cells[10]?.title, "索引の版が古く、中身でなく更新時刻で比べた");
+});
+
+test("complete stays partial until every layer is checked", () => {
+  const copy = structuredClone(status);
+  const pattern = copy.repos[0]!.units[0]!.patterns[0]!;
+  pattern.gaps = {
+    checked: ["db", "index"],
+    total: 0,
+    kinds: { index_stale: 0, unindexed: 0, index_unsavable: 0, index_old_database: 0 }
+  };
+  assert.equal(statusBarText(copy, "repo-a").endsWith("✓ 万全"), false);
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[14]?.text, "- 一部だけ");
+  pattern.gaps.checked = ["mirror", "db", "files", "index", "read", "clangd"];
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[14]?.text, "✓ 万全");
+  pattern.index!.state = "stale";
+  assert.equal(statusBarText(copy, "repo-a").endsWith("✓ 万全"), false);
+});
+
+test("complete distinguishes missing database, no index, and excluded patterns", () => {
+  const copy = structuredClone(status);
+  const pattern = copy.repos[0]!.units[0]!.patterns[0]!;
+  pattern.index = null;
+  pattern.gaps = { checked: ["db"], total: 0, kinds: {} };
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[10]?.text, "-");
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[11]?.text, "-");
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[14]?.text, "-");
+  pattern.db = null;
+  pattern.gaps = { checked: ["db"], total: 1, kinds: { db_missing: 1 } };
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[14]?.text, "✕ 漏れ 1");
+  pattern.policy = "excluded";
+  pattern.gaps = null;
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[14]?.text, "");
+});
+
 test("finds the longest registered repository path for a file on Windows", () => {
   const copy = structuredClone(status);
   copy.workspaces[0]!.folders.push({

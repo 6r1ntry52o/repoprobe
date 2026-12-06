@@ -48,6 +48,9 @@ interface WebviewAction {
   path?: string;
   filters?: ManagementFilters;
   operation?: "switch" | JobKind;
+  repoId?: string;
+  unitPath?: string;
+  patternProfile?: string;
   rows?: Array<{ repoId: string; unitPath: string; patternProfile: string }>;
   jobId?: string;
 }
@@ -106,13 +109,13 @@ function strings(): WebviewStrings {
     buildHelp: vscode.l10n.t("Result and time of the last build. Click it to open the log"),
     databaseHelp: vscode.l10n.t("Time compile_commands.json was created. ! means an old project; a targeted pattern without it is ✕ missing"),
     coverageHelp: vscode.l10n.t("Sources compiled by this pattern that have a database entry (not the repository file count)"),
-    analysedFilesHelp: vscode.l10n.t("Files analysed by this pattern. Currently translation units only (included headers are added in a later stage)"),
+    analysedFilesHelp: vscode.l10n.t("Translation units and headers reachable from them, excluding toolchain and SDK files"),
     indexHelp: vscode.l10n.t("Time clangd built its index, or - when unavailable"),
-    matchRateHelp: vscode.l10n.t("How much the index matches the current file contents (later stage)"),
-    driftHelp: vscode.l10n.t("Number of stale indexed files and files not yet indexed (later stage)"),
+    matchRateHelp: vscode.l10n.t("How much the index matches the current file contents"),
+    driftHelp: vscode.l10n.t("Number of stale indexed files and unindexed files"),
     mirrorHelp: vscode.l10n.t("mixenc UTF-8 mirror (later stage)"),
     clangdDatabaseHelp: vscode.l10n.t("Whether clangd reads this repository's files with the current pattern's database (later stage)"),
-    completeHelp: vscode.l10n.t("✓ when no entries are missing (later stage)"),
+    completeHelp: vscode.l10n.t("✓ only when every verification layer is checked and has no gaps"),
     switch: vscode.l10n.t("Switch"),
     makeDatabase: vscode.l10n.t("Make database"),
     makeIndex: vscode.l10n.t("Make index"),
@@ -120,7 +123,9 @@ function strings(): WebviewStrings {
     cancel: vscode.l10n.t("Cancel"),
     queued: vscode.l10n.t("Queued"),
     openLog: vscode.l10n.t("Open log"),
-    lastBuild: vscode.l10n.t("Last build")
+    lastBuild: vscode.l10n.t("Last build"),
+    check: vscode.l10n.t("Check"),
+    checking: vscode.l10n.t("Checking…")
   };
 }
 
@@ -365,6 +370,7 @@ function panelData(): Record<string, unknown> {
     }
   }
   return {
+    generatedAt: status.generated_at,
     workspaceRows,
     orphans: status.orphans.map((orphan) => ({
       ...orphan,
@@ -453,7 +459,80 @@ async function handleWebviewMessage(message: WebviewAction): Promise<void> {
     case "openLog":
       if (message.path) await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(message.path));
       break;
+    case "check":
+      if (message.repoId && message.unitPath && message.patternProfile) {
+        await checkPattern(message.repoId, message.unitPath, message.patternProfile);
+      }
+      break;
+    case "openPath":
+      if (message.path) {
+        const uri = vscode.Uri.file(message.path);
+        try {
+          const document = await vscode.workspace.openTextDocument(uri);
+          await vscode.window.showTextDocument(document, { preview: true });
+        } catch {
+          await vscode.commands.executeCommand("revealInExplorer", uri);
+        }
+      }
+      break;
   }
+}
+
+async function checkPattern(repoId: string, unitPath: string, patternProfile: string): Promise<void> {
+  try {
+    const output = await runCli(["check", repoId, unitPath, patternProfile, "--json"]);
+    const value = JSON.parse(output) as unknown;
+    const repoPath = status?.repos.find((repo) => repo.id === repoId)?.path;
+    const paths = collectCheckPaths(value, repoPath);
+    const gaps = (value as { gaps?: { total?: unknown } })?.gaps;
+    // Only the first paths of each kind and the real counts go to the webview.
+    await currentPanel?.webview.postMessage({
+      type: "checkResult",
+      repoId,
+      unitPath,
+      patternProfile,
+      ...paths,
+      gapsTotal: typeof gaps?.total === "number" ? gaps.total : 0
+    });
+  } catch (error) {
+    await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function collectCheckPaths(
+  value: unknown,
+  repoPath?: string
+): {
+  indexStale: { count: number; paths: Array<{ path: string; label: string }> };
+  unindexed: { count: number; paths: Array<{ path: string; label: string }> };
+  indexUnsavable: { count: number; paths: Array<{ path: string; label: string }> };
+} {
+  const files = (value as { files?: Record<string, unknown> })?.files ?? {};
+  const paths = (key: string): { count: number; paths: Array<{ path: string; label: string }> } => {
+    const entries = files[key];
+    if (!Array.isArray(entries)) return { count: 0, paths: [] };
+    return { count: entries.length, paths: entries.slice(0, 20).flatMap((item) => {
+      const path = typeof item === "string"
+        ? item
+        : item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string"
+          ? (item as { path: string }).path
+          : undefined;
+      if (!path) return [];
+      const repoPrefix = repoPath?.replace(/[\\/]+$/, "").toLocaleLowerCase();
+      const lowerPath = path.toLocaleLowerCase();
+      const inside = repoPrefix !== undefined &&
+        (lowerPath === repoPrefix || lowerPath.startsWith(`${repoPrefix}\\`) || lowerPath.startsWith(`${repoPrefix}/`));
+      return [{
+        path,
+        label: inside && repoPath ? path.slice(repoPath.length).replace(/^[\\/]+/, "").replace(/\\/g, "/") : path
+      }];
+    }) };
+  };
+  return {
+    indexStale: paths("index_stale"),
+    unindexed: paths("unindexed"),
+    indexUnsavable: paths("index_unsavable")
+  };
 }
 
 interface PatternRef {
