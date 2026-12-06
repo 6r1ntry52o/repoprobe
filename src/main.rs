@@ -54,6 +54,15 @@ enum Command {
     Mirror(MirrorArgs),
     /// Make every repository of a workspace analysable with clangd, in one call.
     Prepare(PrepareArgs),
+    /// Run the automatic remedies (database, mirror, index) and report what is left.
+    Fix(FixArgs),
+    /// Install, remove or show the git hooks that run fix after a checkout, merge or rebase.
+    Hooks {
+        #[command(subcommand)]
+        command: HooksCommand,
+    },
+    /// Install or update the hooks, the agent skill, the MCP server and the editor parts.
+    Install(InstallArgs),
     /// List jobs.
     Jobs(JobsArgs),
     /// Cancel jobs.
@@ -76,6 +85,28 @@ enum WorkspaceCommand {
     List,
     /// Unregister a workspace without deleting repository data.
     Remove { file: PathBuf },
+}
+
+#[derive(Debug, Subcommand)]
+enum HooksCommand {
+    /// Put the hooks into these repositories (all of the registered workspaces when none).
+    Install {
+        repos: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take the hooks out (and remember it: install then leaves the repository alone).
+    Uninstall {
+        repos: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the hooks of these repositories (all registered when none).
+    Status {
+        repos: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -211,6 +242,53 @@ struct PrepareArgs {
 }
 
 #[derive(Debug, Args)]
+struct FixArgs {
+    /// The repository (ID, path, folder name, or a folder inside it).
+    #[arg(long)]
+    repo: Option<String>,
+    /// The repositories of this .code-workspace (default: every registered workspace).
+    #[arg(long, value_name = "FILE")]
+    workspace: Option<PathBuf>,
+    /// The build unit (with --profile and --repo).
+    #[arg(long, requires = "profile")]
+    unit: Option<String>,
+    /// The CONFIGURATION|PLATFORM (with --unit).
+    #[arg(long, requires = "unit")]
+    profile: Option<String>,
+    /// Every target pattern with a database, not only the one the editor reads.
+    #[arg(long)]
+    all_patterns: bool,
+    /// What started it (manual, post-checkout, post-merge, post-rewrite, open, session, db, build).
+    #[arg(long, default_value = "manual")]
+    trigger: String,
+    /// Start in the background and return at once (the hooks and editors use it).
+    #[arg(long)]
+    detach: bool,
+    /// Report the plan without running anything.
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct InstallArgs {
+    /// Install the VS Code extension from this VSIX.
+    #[arg(long, value_name = "FILE")]
+    vsix: Option<PathBuf>,
+    /// Only these parts (bin, vscode, hooks, skill, mcp, nvim).
+    #[arg(long, value_delimiter = ',')]
+    only: Vec<String>,
+    /// Take everything out again.
+    #[arg(long)]
+    remove: bool,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct JobsArgs {
     #[arg(long)]
     all: bool,
@@ -282,6 +360,9 @@ fn run(cli: Cli) -> Result<()> {
         Command::Index(args) => operation_command(&root, jobs::JobKindArg::Index, args),
         Command::Mirror(args) => mirror_command(&root, args),
         Command::Prepare(args) => prepare_command(&root, args),
+        Command::Fix(args) => fix_command(&root, args),
+        Command::Hooks { command } => hooks_command(&root, command),
+        Command::Install(args) => install_command(&root, args),
         Command::Jobs(args) => jobs_command(&root, args),
         Command::Cancel(args) => cancel_command(&root, args),
         Command::JobWorker { job_id } => {
@@ -423,7 +504,7 @@ fn operation_command(root: &Path, kind: jobs::JobKindArg, args: OperationArgs) -
     if args.rebuild && kind != jobs::JobKindArg::Build {
         bail!("--rebuild is only valid for build");
     }
-    let (job, created) = jobs::queue_with_created(
+    let (job, created) = jobs::queue_follow_up(
         root,
         kind,
         &args.repo,
@@ -507,6 +588,118 @@ fn prepare_command(root: &Path, args: PrepareArgs) -> Result<()> {
         print!("{}", repoprobe::prepare::text(&report));
     }
     if !report.ready && !report.dry_run {
+        std::process::exit(3);
+    }
+    Ok(())
+}
+
+fn fix_command(root: &Path, args: FixArgs) -> Result<()> {
+    if args.detach {
+        let forwarded: Vec<std::ffi::OsString> = std::env::args_os()
+            .skip(1)
+            .filter(|arg| arg != "--detach")
+            .collect();
+        let name = match &args.repo {
+            Some(repo) => resolve_setting(root, repo)
+                .map(|settings| settings.id)
+                .unwrap_or_else(|_| "repo".to_string()),
+            None => "all".to_string(),
+        };
+        return jobs::spawn_detached(
+            &forwarded,
+            &root.join("logs").join(format!("fix-{name}.log")),
+        );
+    }
+    let options = repoprobe::fix::Options {
+        workspace: args.workspace,
+        repo: args.repo,
+        unit: args.unit,
+        profile: args.profile,
+        all_patterns: args.all_patterns,
+        trigger: args.trigger,
+        dry_run: args.dry_run,
+    };
+    let report = repoprobe::fix::run(root, &options)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", repoprobe::fix::text(&report));
+    }
+    if report.remaining > 0 && options.trigger == "manual" && !report.dry_run {
+        std::process::exit(3);
+    }
+    Ok(())
+}
+
+fn hooks_command(root: &Path, command: HooksCommand) -> Result<()> {
+    use repoprobe::hooks;
+    let (repos, json, action) = match command {
+        HooksCommand::Install { repos, json } => (repos, json, "install"),
+        HooksCommand::Uninstall { repos, json } => (repos, json, "uninstall"),
+        HooksCommand::Status { repos, json } => (repos, json, "status"),
+    };
+    let named = !repos.is_empty();
+    let settings = if named {
+        repos
+            .iter()
+            .map(|repo| resolve_setting(root, repo))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        all_repo_settings(root)?
+    };
+    let exe = hooks::hook_executable()?;
+    let mut states = Vec::new();
+    for settings in settings {
+        let state = match action {
+            "install" if !named && settings.hooks == Some(false) => hooks::status(&settings),
+            "install" => {
+                let state = hooks::install(&settings, &exe)?;
+                if named && settings.hooks == Some(false) {
+                    hooks::remember(root, &settings, true)?;
+                }
+                state
+            }
+            "uninstall" => {
+                hooks::uninstall(&settings)?;
+                hooks::status(&hooks::remember(root, &settings, false)?)
+            }
+            _ => hooks::status(&settings),
+        };
+        states.push(state);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&states)?);
+    } else {
+        for state in states {
+            println!(
+                "{}\t{}\t{}{}",
+                state.state,
+                state.path,
+                state.installed.join(","),
+                state
+                    .detail
+                    .map(|detail| format!("\t{detail}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn install_command(root: &Path, args: InstallArgs) -> Result<()> {
+    let options = repoprobe::install::Options {
+        dry_run: args.dry_run,
+        remove: args.remove,
+        vsix: args.vsix,
+        only: args.only,
+    };
+    let report = repoprobe::install::run(root, &options)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", repoprobe::install::text(&report));
+    }
+    if report.items.iter().any(|item| item.state == "failed") {
         std::process::exit(3);
     }
     Ok(())

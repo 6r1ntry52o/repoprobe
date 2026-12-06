@@ -230,6 +230,7 @@ fn queue_resolved(
         result: None,
         error: None,
         log: display_path(&log),
+        follow_up: false,
     };
     save_job(root, &job)?;
     Ok((job, true))
@@ -299,6 +300,24 @@ pub fn queue_with_created(
         bail!("the pattern has no compilation database; make the database first");
     }
     queue_resolved(root, kind, target, rebuild)
+}
+
+/// Queues like `queue_with_created`, and a new database or build job runs `repoprobe fix` for its
+/// pattern when it succeeds (the mirror and index then follow the database without being asked).
+pub fn queue_follow_up(
+    root: &Path,
+    kind: JobKindArg,
+    repo: &str,
+    unit: &str,
+    profile: &str,
+    rebuild: bool,
+) -> Result<(Job, bool)> {
+    let (mut job, created) = queue_with_created(root, kind, repo, unit, profile, rebuild)?;
+    if created && matches!(kind, JobKindArg::Db | JobKindArg::Build) {
+        job.follow_up = true;
+        save_job(root, &job)?;
+    }
+    Ok((job, created))
 }
 
 pub fn queue_mirror_with_created(root: &Path, repo: &str, rebuild: bool) -> Result<(Job, bool)> {
@@ -496,6 +515,51 @@ pub fn spawn_worker(_root: &Path, id: &str) -> Result<()> {
     }
 }
 
+/// Runs repoprobe again with `args`, detached from this process and its console, so that the
+/// caller (a git hook, an editor, a finished job) returns at once; its output goes to `log`.
+pub fn spawn_detached(args: &[std::ffi::OsString], log: &Path) -> Result<()> {
+    if let Some(parent) = log.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let out = File::create(log).with_context(|| format!("cannot write {}", log.display()))?;
+    let make = |out: &File| -> Result<Command> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out.try_clone()?);
+        Ok(command)
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
+        disinherit_std_handles();
+        let mut command = make(&out)?;
+        command.creation_flags(
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+        );
+        if let Err(first) = command.spawn() {
+            let mut retry = make(&out)?;
+            retry.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+            retry.spawn().with_context(|| {
+                format!("cannot start repoprobe in the background (breakaway failed: {first})")
+            })?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        make(&out)?
+            .spawn()
+            .context("cannot start repoprobe in the background")?;
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 fn disinherit_std_handles() {
     #[link(name = "Kernel32")]
@@ -624,6 +688,38 @@ pub fn run_worker(root: &Path, id: &str) -> Result<bool> {
         );
     }
     append_log(root, id, &format!("[{}] {:?}\n", now_rfc3339(), job.state))?;
+    if job.follow_up && job.state == JobState::Succeeded {
+        let trigger = if job.kind == JobKind::Build {
+            "build"
+        } else {
+            "db"
+        };
+        let args: Vec<std::ffi::OsString> = [
+            "fix",
+            "--trigger",
+            trigger,
+            "--repo",
+            &job.repo,
+            "--unit",
+            &job.unit,
+            "--profile",
+            &job.profile,
+        ]
+        .iter()
+        .map(Into::into)
+        .collect();
+        let log = root.join("logs").join(format!("fix-{}.log", job.repo));
+        if let Err(error) = spawn_detached(&args, &log) {
+            let _ = append_log(
+                root,
+                id,
+                &format!(
+                    "[{}] cannot start repoprobe fix: {error:#}\n",
+                    now_rfc3339()
+                ),
+            );
+        }
+    }
     let _ = fs::remove_file(lock_file(root, id));
     let _ = fs::remove_file(worker_file(root, id));
     eprintln!("{}", job_line(&job));
@@ -976,7 +1072,7 @@ fn write_early_process_marker(root: &Path, id: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn process_start_time(pid: u32) -> Option<u64> {
+pub(crate) fn process_start_time(pid: u32) -> Option<u64> {
     #[link(name = "Kernel32")]
     unsafe extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
@@ -1014,7 +1110,7 @@ fn process_start_time(pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn process_start_time(pid: u32) -> Option<u64> {
+pub(crate) fn process_start_time(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(") ")
         .and_then(|(_, fields)| fields.split_whitespace().nth(19))?

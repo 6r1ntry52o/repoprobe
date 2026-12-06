@@ -112,7 +112,7 @@ pub struct MirrorReport {
     pub stale: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Step {
     pub step: String,
     pub state: String,
@@ -734,7 +734,7 @@ fn run_job(root: &Path, kind: JobKindArg, plan: &Plan, label: &str, other: bool)
     }
 }
 
-fn job_step(name: &str, started: Instant, job: &crate::model::Job) -> Step {
+pub(crate) fn job_step(name: &str, started: Instant, job: &crate::model::Job) -> Step {
     let state = match job.state {
         JobState::Succeeded => "succeeded",
         JobState::Failed => "failed",
@@ -767,7 +767,7 @@ fn job_step(name: &str, started: Instant, job: &crate::model::Job) -> Step {
     }
 }
 
-fn failed_step(name: &str, started: Instant, error: anyhow::Error) -> Step {
+pub(crate) fn failed_step(name: &str, started: Instant, error: anyhow::Error) -> Step {
     Step {
         step: name.to_string(),
         state: "failed".to_string(),
@@ -776,7 +776,7 @@ fn failed_step(name: &str, started: Instant, error: anyhow::Error) -> Step {
     }
 }
 
-fn round(seconds: f64) -> f64 {
+pub(crate) fn round(seconds: f64) -> f64 {
     (seconds * 10.0).round() / 10.0
 }
 

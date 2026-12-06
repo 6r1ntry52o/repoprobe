@@ -1027,6 +1027,19 @@ async function chooseJobToCancel(): Promise<void> {
   }
 }
 
+/**
+ * The automatic upkeep when a registered workspace opens: `repoprobe fix` in the background
+ * (database, mirror, index; it returns at once and its jobs show in the jobs bar).
+ */
+function startAutoFix(file: string): void {
+  if (!vscode.workspace.getConfiguration(ROOT).get<boolean>("autoFix", true)) return;
+  void runCli(["fix", "--workspace", file, "--trigger", "open", "--detach"])
+    .then(() => { setTimeout(() => { void refreshAll(); }, 3_000); })
+    .catch((error: unknown) => {
+      output().appendLine(`repoprobe fix: ${error instanceof Error ? error.message : String(error)}`);
+    });
+}
+
 async function suggestRegisterCurrent(): Promise<void> {
   const file = currentWorkspaceFile();
   if (!file || !vscode.workspace.isTrusted || registrationOfferStarted) return;
@@ -1040,7 +1053,10 @@ async function suggestRegisterCurrent(): Promise<void> {
   } catch {
     return;
   }
-  if (workspaceFiles.some((registered) => registered.toLocaleLowerCase() === file.toLocaleLowerCase())) return;
+  if (workspaceFiles.some((registered) => registered.toLocaleLowerCase() === file.toLocaleLowerCase())) {
+    startAutoFix(file);
+    return;
+  }
   const registerLabel = vscode.l10n.t("Register");
   const choice = await vscode.window.showInformationMessage(
     vscode.l10n.t("This workspace is not registered with repoprobe. Register it?"),

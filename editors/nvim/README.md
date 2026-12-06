@@ -2,7 +2,8 @@
 
 ## 日本語
 
-`require("repoprobe").setup({ cmd = "repoprobe", restart = <function|nil> })` で有効にします。
+`require("repoprobe").setup({ cmd = "repoprobe", restart = <function|nil>, auto_fix = true })` で有効にします。
+`auto_fix`（既定 true）は、登録したリポジトリのバッファを初めて開いた時に、裏で `repoprobe fix` を 1 回走らせます（DB の作り直し・写し・索引）。
 ローカルのチェックアウトを lazy.nvim で使う設定例:
 
 ```lua

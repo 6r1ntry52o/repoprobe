@@ -81,6 +81,16 @@ current index (`ready` with files), and clangd reads that database (`clangd` is 
 `entry` through the mixenc entry). It is **complete** when it is ready and the check found no
 gap. The JSON form is described in [`formats.md`](formats.md#prepare---json).
 
+## `fix`
+
+`repoprobe fix --repo REPO --json` (or `--workspace FILE`) checks the pattern each repository's
+editor reads, runs what needs no decision (the database again, the mirror, the index), checks
+again and returns `fixed`, `remaining`, and per pattern `left`: each kind with `count`, `who`
+(`ai`: build, prepare, or decide a file's reading; `human`: tell the person) and `how`. It never
+builds and never writes settings. A remedy that already ran against the same check is not
+repeated, so calling it again is cheap. The git hooks, the editors and finished database jobs
+already run it in the background, so usually only the `human` items are left.
+
 ## Agent workflow
 
 1. Install the extension when it is missing (see the README's "For AI agents").
@@ -115,4 +125,3 @@ only while lazymsbuild keeps the matching build events.
 - An MCP server (for Copilot CLI and other MCP clients) with the analysis tools of the
   specification (find symbol, references, call hierarchy with the gap line).
 - Tracking the agents' own clangd processes and their memory.
-- Automatic upkeep (git hooks, `fix`).

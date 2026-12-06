@@ -79,6 +79,10 @@ pub struct RepoSettings {
     pub patterns: BTreeMap<String, PolicySetting>,
     #[serde(default)]
     pub seen: Vec<String>,
+    /// `false` when the git hooks were taken out of this repository (`repoprobe install` then
+    /// leaves it alone); `true` when they were put in by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -403,6 +407,10 @@ pub struct Job {
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
     pub log: String,
+    /// Run `repoprobe fix` for the pattern when the job succeeds (a database or build that a
+    /// person or the screen asked for; prepare and fix run their own next steps).
+    #[serde(default)]
+    pub follow_up: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

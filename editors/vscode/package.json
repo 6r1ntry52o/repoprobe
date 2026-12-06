@@ -120,6 +120,11 @@
           "tags": [
             "untrusted"
           ]
+        },
+        "repoprobe.autoFix": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "%setting.autoFix%"
         }
       }
     },

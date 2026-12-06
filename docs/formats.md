@@ -421,6 +421,28 @@ defined in [`ai-agent.md`](ai-agent.md#prepare). `next` items are sentences for 
 agent. `settings` lists only files that changed; `backup` is `null` for a file that did not
 exist. With `--dry-run`, `steps` and `settings` are empty and nothing is registered or run.
 
+## `fix --json`
+
+```json
+{"trigger":"manual","at":"2026-12-07T07:27:05.416+09:00","dry_run":false,
+ "fixed":1,"remaining":1,"ai":1,"human":0,
+ "repos":[{"id":"common-30bf6e","path":"D:\\src\\common",
+   "patterns":[{"unit":"common.slnx","profile":"Debug|x64","active":true,
+     "before":{"index_stale":1,"clangd_wrong_database":1},"after":{"clangd_wrong_database":1},
+     "steps":[{"step":"index","state":"succeeded","seconds":4.1,"detail":"files 9"}],
+     "fixed":1,
+     "left":[{"kind":"clangd_wrong_database","count":1,"who":"ai","how":"run repoprobe prepare: ..."}],
+     "unchecked":["db_build_drift"]}]}],
+ "next":[]}
+```
+
+`before` and `after` hold the kinds with gaps (none: left out). A step's `state` is a job state,
+`planned` (`--dry-run`) or `skipped` (the same remedy already ran against the same check result,
+kept per pattern in `repos/<id>/cache/last-fix.json`). A repository that cannot be fixed has
+`skipped` with the reason and no patterns. `--detach` returns at once and writes the report as
+text to `logs/fix-<id>.log` (`fix-all.log` without `--repo`). Exit code 3 when something is left
+(manual runs only).
+
 ## Operations and jobs
 
 `switch`, `db`, `build`, `index`, and `mirror` resolve the repository as `set` does

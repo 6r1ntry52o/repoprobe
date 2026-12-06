@@ -13,6 +13,7 @@
   "view.workspaces": "ワークスペース",
   "view.current": "この窓のリポ",
   "setting.path": "repoprobe 実行ファイルのパス。空欄ならこの拡張に同梱したものを使い、同梱されていない配布では PATH の repoprobe を使います。",
+  "setting.autoFix": "登録したワークスペースを開いた時に、裏で `repoprobe fix` を走らせます。DB の作り直し・変わったファイルの写しと索引を済ませ、人の手が要るものだけが残ります。",
   "command.prepareWorkspace": "このワークスペースを解析できるようにする",
   "tool.prepare.displayName": "repoprobe: リポを解析できるようにする",
   "tool.prepare.userDescription": "ワークスペースの各リポに DB・要ればビルド・写し・索引・clangd の設定を用意する",

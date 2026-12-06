@@ -38,6 +38,7 @@ impl Fixture {
             units: BTreeMap::new(),
             patterns: BTreeMap::new(),
             seen: vec!["Demo.sln|Debug|x64".to_string()],
+            hooks: None,
         };
         fs::write(
             home.join("settings/repo.json"),

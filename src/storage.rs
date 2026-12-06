@@ -157,6 +157,7 @@ pub fn register_repo(root: &Path, path: &Path) -> Result<RepoSettings> {
         units: Default::default(),
         patterns: Default::default(),
         seen: Vec::new(),
+        hooks: None,
     };
     save_repo_settings(root, &settings)?;
     let repo_dir = root.join("repos").join(&id);
@@ -489,6 +490,7 @@ mod tests {
                 units: BTreeMap::new(),
                 patterns: BTreeMap::new(),
                 seen: Vec::new(),
+                hooks: None,
             })
             .unwrap(),
         )
@@ -508,6 +510,7 @@ mod tests {
             units: Default::default(),
             patterns: Default::default(),
             seen: Vec::new(),
+            hooks: None,
         };
         set_policy(
             &mut settings,

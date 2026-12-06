@@ -367,6 +367,12 @@ pub fn discover_units(
     status_repo(root, settings, &all, refresh).map(|status| status.units)
 }
 
+/// One repository's status (units, patterns, mirror) without the workspace-wide parts.
+pub fn repo_status(root: &Path, settings: &RepoSettings, refresh: bool) -> Result<RepoStatus> {
+    let all = all_repo_settings(root)?;
+    status_repo(root, settings, &all, refresh)
+}
+
 pub fn check_pattern(
     root: &Path,
     repository: &str,
@@ -3463,6 +3469,7 @@ mod tests {
             units: BTreeMap::new(),
             patterns: BTreeMap::new(),
             seen: Vec::new(),
+            hooks: None,
         }
     }
 

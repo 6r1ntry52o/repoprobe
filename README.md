@@ -94,6 +94,10 @@ repoprobe db|build|index REPO UNIT CONFIGURATION|PLATFORM [--wait] [--json]
 repoprobe mirror REPO [--rebuild] [--wait] [--json]
 repoprobe prepare [REPO] [--workspace FILE.code-workspace] [--unit UNIT --profile PROFILE]
                   [--all-patterns] [--build auto|always|never] [--no-settings] [--dry-run] [--json]
+repoprobe fix [--repo REPO | --workspace FILE.code-workspace] [--unit UNIT --profile PROFILE]
+              [--all-patterns] [--detach] [--trigger NAME] [--dry-run] [--json]
+repoprobe hooks install|uninstall|status [REPO...] [--json]
+repoprobe install [--vsix FILE] [--only bin,vscode,hooks,skill,mcp,nvim] [--remove] [--dry-run] [--json]
 repoprobe jobs [--all] [--json]
 repoprobe cancel [JOB_ID] [--all] [--json]
 repoprobe orphans [--delete ID]
@@ -102,6 +106,16 @@ repoprobe orphans [--delete ID]
 `REPO` may be a stored ID, an exact repository path, or an unambiguous folder name.
 `repoprobe root --set` only changes the root pointer; it does not move existing data.
 Workspace removal and orphan cleanup never delete repository settings.
+
+`fix` runs the automatic remedies for the pattern each repository's editor reads: the
+database again when lazymsbuild reports it stale or a translation unit is gone, the mirror when
+files are unmirrored or stale, the index when files changed. It never builds and never writes
+settings; what is left comes back with `who` (`ai` or `human`) and one line of `how`. The git
+hooks (`post-checkout`, `post-merge`, `post-rewrite`), the editors when a registered workspace
+opens, and a database or build job that a person asked for all run it in the background.
+`install` puts in the hooks of every registered repository, the agent skill
+(`skills/repoprobe/SKILL.md` into `~/.claude/skills` and `~/.copilot/skills`) and the Neovim
+plugin files; `hooks uninstall REPO` takes one repository's hooks out for good.
 
 `status --json` is the public machine-readable contract used by integrations. See
 [`docs/formats.md`](docs/formats.md).

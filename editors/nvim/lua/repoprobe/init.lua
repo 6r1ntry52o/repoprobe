@@ -5,7 +5,7 @@ local select = require("repoprobe.select")
 local status = require("repoprobe.status")
 
 local M = {
-  config = { cmd = "repoprobe", restart = nil },
+  config = { cmd = "repoprobe", restart = nil, auto_fix = true },
   status = nil,
   jobs = {},
 }
@@ -77,6 +77,18 @@ function M.statusline()
   return M.status and status.line(M.status, nil, M.jobs) or ""
 end
 
+local fixed = {}
+
+-- The automatic upkeep, once per repository and session: `repoprobe fix` in the background
+-- (database, mirror, index) for the repository of the current buffer.
+local function auto_fix()
+  if not M.config.auto_fix or not M.status then return end
+  local repo = require("repoprobe.path").repository(M.status)
+  if not repo or fixed[repo.id] then return end
+  fixed[repo.id] = true
+  cli.run(M.config.cmd, { "fix", "--repo", repo.path, "--trigger", "open", "--detach" }, function() end)
+end
+
 local function finish_refresh(ok, value, message)
   refreshing = false
   if ok then
@@ -85,6 +97,7 @@ local function finish_refresh(ok, value, message)
       M.status = parsed
       replace_jobs(parsed.jobs or {})
       sync_timer()
+      auto_fix()
     else
       notify(parsed, vim.log.levels.ERROR)
     end
@@ -248,6 +261,7 @@ function M.setup(opts)
   M.config = vim.tbl_deep_extend("force", M.config, opts)
   assert(type(M.config.cmd) == "string" and M.config.cmd ~= "", "repoprobe.cmd must be a string")
   assert(M.config.restart == nil or type(M.config.restart) == "function", "repoprobe.restart must be a function")
+  assert(type(M.config.auto_fix) == "boolean", "repoprobe.auto_fix must be a boolean")
   augroup = augroup or vim.api.nvim_create_augroup("repoprobe", { clear = true })
   vim.api.nvim_create_autocmd({ "BufEnter", "DirChanged" }, { group = augroup, callback = M.refresh })
   vim.api.nvim_create_user_command("Repoprobe", function(command) M.command(command.fargs) end, {
