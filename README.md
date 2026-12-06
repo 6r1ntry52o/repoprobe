@@ -25,7 +25,12 @@ repoprobe skip REPO GLOB [--remove]
 repoprobe ack REPO
 repoprobe repo move ID NEW_PATH
 repoprobe status [--workspace FILE.code-workspace] [--json] [--refresh]
+repoprobe check REPO [UNIT CONFIGURATION|PLATFORM] [--json]
+repoprobe switch REPO UNIT CONFIGURATION|PLATFORM [--prepare] [--json]
+repoprobe db|build|index REPO UNIT CONFIGURATION|PLATFORM [--wait] [--json]
 repoprobe mirror REPO [--rebuild] [--wait] [--json]
+repoprobe jobs [--all] [--json]
+repoprobe cancel [JOB_ID] [--all] [--json]
 repoprobe orphans [--delete ID]
 ```
 
@@ -35,6 +40,9 @@ Workspace removal and orphan cleanup never delete repository settings.
 
 `status --json` is the public machine-readable contract used by integrations. See
 [`docs/formats.md`](docs/formats.md).
+The current AI-agent integration model is terminal/JSON-based, not an MCP server. See
+[`docs/ai-agent.md`](docs/ai-agent.md) for prerequisites, an agent workflow, limitations,
+and the missing pieces required for a one-install MCP experience.
 
 ## VS Code extension
 
