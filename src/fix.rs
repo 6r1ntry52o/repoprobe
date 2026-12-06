@@ -130,16 +130,16 @@ pub fn left(kind: &str, count: usize, check: Option<&CheckResult>) -> Left {
                 .files
                 .mirror_missing
                 .iter()
-                .all(|gap| gap.reason == "undecided")
+                .all(|gap| matches!(gap.reason.as_str(), "undecided" | "override-mismatch"))
     });
     let (who, how) = match kind {
         "mirror_missing" if mirror_undecided => (
             "ai",
-            "decide how to read each file (repoprobe readings) and record it in mixenc's overrides",
+            "decide how to read each file and record it in mixenc's overrides (for an override that does not fit, the detail names the readings that do)",
         ),
         "mirror_missing" => (
             "human",
-            "mixenc cannot mirror it (read its reason in repoprobe check): close the program that holds it, or add or skip it in mixenc's settings",
+            "mixenc cannot mirror it (repoprobe check --json gives the reason and, for a file in use, the program that holds it): close that program, or add or skip the file in mixenc's settings",
         ),
         "mirror_stale" => (
             "human",
@@ -716,6 +716,7 @@ mod tests {
             msvc: None,
             clangd: None,
             translation_unit: None,
+            detail: None,
         }
     }
 

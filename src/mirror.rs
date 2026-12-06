@@ -56,6 +56,9 @@ pub struct MixencFile {
     pub judged: String,
     #[serde(default)]
     pub read_as: Option<String>,
+    /// The reading mixenc estimated for a file ambiguous between CP932 and EUC-JP (mixenc stage 7).
+    #[serde(default)]
+    pub guess: Option<String>,
     #[serde(default)]
     pub mirrored: bool,
     #[serde(default)]
@@ -101,6 +104,9 @@ pub struct MirrorGap {
     pub clangd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translation_unit: Option<String>,
+    /// mixenc's own words on it (which readings fit an override; who holds a file in use).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -327,11 +333,21 @@ pub fn clangd_reading(file: Option<&MixencFile>) -> String {
     let Some(file) = file else {
         return "utf8".to_string();
     };
-    normalize_mixenc_reading(file.read_as.as_deref().unwrap_or(&file.judged))
+    let read = file.read_as.as_deref().unwrap_or(&file.judged);
+    // Mirrored by an estimate (mixenc stage 7): clangd reads what the estimate chose.
+    if read == "ambiguous-cp932-euc-jp"
+        && let Some(guess) = &file.guess
+    {
+        return normalize_mixenc_reading(guess);
+    }
+    normalize_mixenc_reading(read)
 }
 
 fn normalize_mixenc_reading(value: &str) -> String {
-    if matches!(value, "ascii" | "utf8" | "utf8-bom") {
+    if matches!(
+        value,
+        "ascii" | "utf8" | "utf8-bom" | "ambiguous-utf8-cp932"
+    ) {
         return "utf8".to_string();
     }
     if value.starts_with("utf16") {
@@ -678,6 +694,7 @@ pub fn gap_for_pattern(
                     msvc: None,
                     clangd: None,
                     translation_unit: None,
+                    detail: None,
                 });
             }
         } else if state.summary.needed {
@@ -699,6 +716,10 @@ pub fn gap_for_pattern(
                     msvc: None,
                     clangd: None,
                     translation_unit: None,
+                    detail: file
+                        .problem
+                        .as_ref()
+                        .and_then(|problem| problem.detail.clone()),
                 });
             } else if let Some(file) = mixenc {
                 if reading_is_estimated(file) {
@@ -706,8 +727,10 @@ pub fn gap_for_pattern(
                         path: display_path(path),
                         reason: file.judged.clone(),
                         msvc: None,
-                        clangd: None,
+                        // The reading the mirror was made with (UTF-8 for ambiguous-utf8-cp932).
+                        clangd: Some(clangd_reading(Some(file))),
                         translation_unit: None,
+                        detail: None,
                     });
                 }
                 if path_under(path, repo) && file_is_stale(file, state.mirror_root.as_deref(), repo)
@@ -718,6 +741,7 @@ pub fn gap_for_pattern(
                         msvc: None,
                         clangd: None,
                         translation_unit: None,
+                        detail: None,
                     });
                 }
             } else {
@@ -736,6 +760,7 @@ pub fn gap_for_pattern(
                         msvc: None,
                         clangd: None,
                         translation_unit: None,
+                        detail: None,
                     });
                 } else if within_roots || matches!(encoding, Encoding::Utf16 | Encoding::Other) {
                     mirror_missing = true;
@@ -745,6 +770,7 @@ pub fn gap_for_pattern(
                         msvc: None,
                         clangd: None,
                         translation_unit: None,
+                        detail: None,
                     });
                 }
             }
@@ -765,6 +791,7 @@ pub fn gap_for_pattern(
                 msvc: Some(msvc),
                 clangd: Some(clangd),
                 translation_unit: (!unit.is_empty()).then(|| unit.to_string()),
+                detail: None,
             });
         }
     }
@@ -880,6 +907,7 @@ mod tests {
             external: false,
             judged: "ambiguous-utf8-cp932".to_string(),
             read_as: Some("ambiguous-utf8-cp932".to_string()),
+            guess: None,
             mirrored: true,
             problem: None,
             readonly: false,
@@ -903,6 +931,7 @@ mod tests {
             external: false,
             judged: "binary".to_string(),
             read_as: None,
+            guess: None,
             mirrored: false,
             problem: Some(MixencProblem {
                 kind: "undecided".to_string(),
@@ -917,6 +946,7 @@ mod tests {
             external: false,
             judged: "ambiguous-utf8-cp932".to_string(),
             read_as: None,
+            guess: None,
             mirrored: false,
             problem: Some(MixencProblem {
                 kind: "undecided".to_string(),
@@ -967,6 +997,7 @@ mod tests {
             external: false,
             judged: "cp932".to_string(),
             read_as: Some("cp932".to_string()),
+            guess: None,
             mirrored: true,
             problem: None,
             readonly: false,
@@ -1088,6 +1119,7 @@ mod tests {
             external: false,
             judged: "utf8".to_string(),
             read_as: None,
+            guess: None,
             mirrored: false,
             problem: Some(MixencProblem {
                 kind: "skipped".to_string(),
@@ -1123,6 +1155,7 @@ mod tests {
             external: false,
             judged: "utf8".to_string(),
             read_as: None,
+            guess: None,
             mirrored: true,
             problem: None,
             readonly: false,
