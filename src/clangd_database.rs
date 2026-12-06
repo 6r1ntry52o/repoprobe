@@ -225,11 +225,7 @@ pub fn apply_gap(repo: &mut RepoStatus) {
 
 /// The clangd layer of one pattern's gaps: checked when clangd answered, one gap on the
 /// editor's pattern when it reads another database (or none).
-fn apply_to_gaps(
-    gaps: &mut crate::index::GapSummary,
-    clangd: &ClangdDatabaseStatus,
-    active: bool,
-) {
+fn apply_to_gaps(gaps: &mut crate::index::GapSummary, clangd: &ClangdDatabaseStatus, active: bool) {
     if !matches!(clangd.state.as_str(), "correct" | "entry" | "wrong") {
         return;
     }

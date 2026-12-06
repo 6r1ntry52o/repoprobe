@@ -376,7 +376,10 @@ pub fn check_pattern(
             .cloned()
     }) {
         return Ok(crate::clangd_database::apply_cached_to_check(
-            root, &settings.id, active, result,
+            root,
+            &settings.id,
+            active,
+            result,
         ));
     }
     let mut files = crate::index::CheckFiles::default();
@@ -526,7 +529,10 @@ pub fn check_pattern(
         files,
     };
     Ok(crate::clangd_database::apply_cached_to_check(
-        root, &settings.id, active, result,
+        root,
+        &settings.id,
+        active,
+        result,
     ))
 }
 
@@ -1527,10 +1533,9 @@ fn mirror_pattern_inputs(
                 crate::include_scan::TranslationUnit::new(
                     file,
                     directory,
-                    entry
-                        .arguments
-                        .clone()
-                        .unwrap_or_else(|| split_command(entry.command.as_deref().unwrap_or_default())),
+                    entry.arguments.clone().unwrap_or_else(|| {
+                        split_command(entry.command.as_deref().unwrap_or_default())
+                    }),
                 )
             })
         })
@@ -1552,27 +1557,19 @@ fn mirror_pattern_inputs(
         })
         .cloned()
         .collect::<Vec<_>>();
-    files.extend(
-        units
-            .iter()
-            .map(|unit| unit.file.clone())
-            .filter(|file| {
-                !matches!(
-                    classify_outside_with_sdk(file, repo, all_settings, global, &sdk_env).as_str(),
-                    "toolchain" | "sdk"
-                )
-            }),
-    );
+    files.extend(units.iter().map(|unit| unit.file.clone()).filter(|file| {
+        !matches!(
+            classify_outside_with_sdk(file, repo, all_settings, global, &sdk_env).as_str(),
+            "toolchain" | "sdk"
+        )
+    }));
     files.sort();
     files.dedup_by(|left, right| path_key(left) == path_key(right));
     let mut translation_units = BTreeMap::new();
     for unit in &units {
         translation_units.insert(
             path_key(&unit.file),
-            (
-                display_path(&unit.file),
-                unit.arguments.clone(),
-            ),
+            (display_path(&unit.file), unit.arguments.clone()),
         );
     }
     for unit in &scan.translation_units {
@@ -1844,15 +1841,9 @@ fn short_check_key(
                 hasher.update(file.class);
             }
         }
-        hash_optional_file_fingerprint(
-            &mut hasher,
-            &cache_dir.join("encodings.json"),
-        )?;
+        hash_optional_file_fingerprint(&mut hasher, &cache_dir.join("encodings.json"))?;
         hasher.update(crate::mirror::mixenc_state_key(mixenc_config)?);
-        hash_optional_file_fingerprint(
-            &mut hasher,
-            &cache_dir.join("mixenc-files.json"),
-        )?;
+        hash_optional_file_fingerprint(&mut hasher, &cache_dir.join("mixenc-files.json"))?;
         if let Ok(cache) = read_json::<LazyCache>(&cache_dir.join("lazymsbuild.json")) {
             hasher.update(cache.key);
             hasher.update(cache.database_key);
@@ -2756,8 +2747,7 @@ fn database_build_drift(database: &Path, build: Option<&BuildSummary>) -> Option
         let args = split_command(command);
         let compiler = args
             .first()
-            .map(|arg| Path::new(arg).file_stem().and_then(|stem| stem.to_str()))
-            .flatten()
+            .and_then(|arg| Path::new(arg).file_stem().and_then(|stem| stem.to_str()))
             .is_some_and(|stem| {
                 stem.eq_ignore_ascii_case("cl") || stem.eq_ignore_ascii_case("clang-cl")
             });
@@ -2768,7 +2758,7 @@ fn database_build_drift(database: &Path, build: Option<&BuildSummary>) -> Option
             .get("project")
             .and_then(serde_json::Value::as_str)
             .map(Path::new);
-        let directory = project.and_then(Path::parent).unwrap_or_else(|| folder);
+        let directory = project.and_then(Path::parent).unwrap_or(folder);
         for arg in &args[1..] {
             let extension = Path::new(arg)
                 .extension()

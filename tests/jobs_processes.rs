@@ -591,6 +591,14 @@ throw "unexpected mixenc command"
     let config = fixture.home.join("settings/repo.mixenc.json");
     let config: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
     assert_eq!(config["format_version"], 1);
-    assert_eq!(config["repos"][0]["path"].as_str().unwrap(), fixture.repo.to_string_lossy());
-    assert!(config["mirror"].as_str().unwrap().ends_with(r"repos\repo\mirror"));
+    assert_eq!(
+        config["repos"][0]["path"].as_str().unwrap(),
+        fixture.repo.to_string_lossy()
+    );
+    assert!(
+        config["mirror"]
+            .as_str()
+            .unwrap()
+            .ends_with(r"repos\repo\mirror")
+    );
 }

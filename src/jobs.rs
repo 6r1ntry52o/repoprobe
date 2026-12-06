@@ -301,11 +301,7 @@ pub fn queue_with_created(
     queue_resolved(root, kind, target, rebuild)
 }
 
-pub fn queue_mirror_with_created(
-    root: &Path,
-    repo: &str,
-    rebuild: bool,
-) -> Result<(Job, bool)> {
+pub fn queue_mirror_with_created(root: &Path, repo: &str, rebuild: bool) -> Result<(Job, bool)> {
     let settings = resolve_setting(root, repo)?;
     queue_resolved(
         root,
@@ -1668,18 +1664,14 @@ fn execute_mirror_job(root: &Path, job: &Job) -> Result<Value> {
 
 fn mixenc_sync_number(value: &Value, key: &str) -> u64 {
     match value {
-        Value::Object(object) => object
-            .get(key)
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            + object
-                .values()
-                .map(|child| mixenc_sync_number(child, key))
-                .sum::<u64>(),
-        Value::Array(items) => items
-            .iter()
-            .map(|item| mixenc_sync_number(item, key))
-            .sum(),
+        Value::Object(object) => {
+            object.get(key).and_then(Value::as_u64).unwrap_or(0)
+                + object
+                    .values()
+                    .map(|child| mixenc_sync_number(child, key))
+                    .sum::<u64>()
+        }
+        Value::Array(items) => items.iter().map(|item| mixenc_sync_number(item, key)).sum(),
         _ => 0,
     }
 }
@@ -1715,13 +1707,7 @@ fn mixenc_problem_counts(value: &Value) -> (u64, u64, u64, u64) {
         }
     }
     let (mut total, mut failed, mut undecided, mut skipped) = (0, 0, 0, 0);
-    visit(
-        value,
-        &mut total,
-        &mut failed,
-        &mut undecided,
-        &mut skipped,
-    );
+    visit(value, &mut total, &mut failed, &mut undecided, &mut skipped);
     (total, failed, undecided, skipped)
 }
 
