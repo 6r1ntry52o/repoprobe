@@ -29,8 +29,10 @@ When a user asks to install repoprobe and make their repositories analysable:
 
    ```powershell
    $vsix = Join-Path $env:TEMP "repoprobe.vsix"
-   gh release download --repo 6r1ntry52o/repoprobe --pattern "repoprobe-win32-x64-*.vsix" --output $vsix --clobber
-   # without gh: Invoke-WebRequest (the asset URL from https://api.github.com/repos/6r1ntry52o/repoprobe/releases/latest)
+   $asset = (Invoke-RestMethod https://api.github.com/repos/6r1ntry52o/repoprobe/releases/latest).assets |
+     Where-Object name -like "repoprobe-win32-x64-*.vsix" | Select-Object -First 1
+   Invoke-WebRequest $asset.browser_download_url -OutFile $vsix
+   # or: gh release download --repo 6r1ntry52o/repoprobe --pattern "repoprobe-win32-x64-*.vsix" --output $vsix --clobber
    code --install-extension $vsix --force
    ```
 
@@ -40,7 +42,10 @@ When a user asks to install repoprobe and make their repositories analysable:
 
    ```powershell
    $rp = "$env:LOCALAPPDATA\repoprobe\bin\repoprobe.exe"   # after the first prepare or extension start
-   if (-not (Test-Path $rp)) { $rp = (Get-ChildItem "$env:USERPROFILE\.vscode\extensions\6r1ntry52o.repoprobe-*\bin\repoprobe.exe" | Sort-Object FullName | Select-Object -Last 1).FullName }
+   if (-not (Test-Path $rp)) {
+     $extensions = if ($env:VSCODE_EXTENSIONS) { $env:VSCODE_EXTENSIONS } else { "$env:USERPROFILE\.vscode\extensions" }
+     $rp = (Get-ChildItem "$extensions\6r1ntry52o.repoprobe-*\bin\repoprobe.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+   }
    & $rp prepare --workspace C:\path\to\project.code-workspace --json
    ```
 
