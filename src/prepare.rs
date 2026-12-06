@@ -413,7 +413,7 @@ fn target_patterns(repo: &RepoStatus) -> Vec<(String, String)> {
 
 /// The pattern to prepare: the one asked for, else the one the editor already reads, else the
 /// shallowest solution's `Debug|x64` (or the nearest to it).
-fn choose_pattern(
+pub(crate) fn choose_pattern(
     repo: &RepoStatus,
     explicit: Option<(&str, &str)>,
 ) -> Result<Option<(String, String, &'static str)>> {

@@ -21,6 +21,7 @@ ctrlc = "3"
 twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash3_64", "std"] }
 miniz_oxide = "0.8"
 percent-encoding = "2.3"
+regex = "1.12"
 
 [dev-dependencies]
 tempfile = "3"

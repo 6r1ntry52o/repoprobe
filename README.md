@@ -98,6 +98,7 @@ repoprobe fix [--repo REPO | --workspace FILE.code-workspace] [--unit UNIT --pro
               [--all-patterns] [--detach] [--trigger NAME] [--dry-run] [--json]
 repoprobe hooks install|uninstall|status [REPO...] [--json]
 repoprobe install [--vsix FILE] [--only bin,vscode,hooks,skill,mcp,nvim] [--remove] [--dry-run] [--json]
+repoprobe mcp
 repoprobe jobs [--all] [--json]
 repoprobe cancel [JOB_ID] [--all] [--json]
 repoprobe orphans [--delete ID]
@@ -120,8 +121,9 @@ plugin files; `hooks uninstall REPO` takes one repository's hooks out for good.
 `status --json` is the public machine-readable contract used by integrations. See
 [`docs/formats.md`](docs/formats.md).
 日本語の導入手順は [`docs/setup-ja.md`](docs/setup-ja.md) を参照してください。
-AI agents use the extension's language model tools in VS Code, or the CLI and its JSON
-anywhere else; there is no MCP server yet. See [`docs/ai-agent.md`](docs/ai-agent.md).
+AI agents use the MCP server `repoprobe mcp` (registered by `repoprobe install` for Claude
+Code, Copilot CLI and VS Code), the extension's language model tools in VS Code, or the CLI and
+its JSON anywhere else. See [`docs/ai-agent.md`](docs/ai-agent.md).
 
 ## VS Code extension
 

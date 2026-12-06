@@ -10,8 +10,9 @@ builds when generated files are missing, mirrors files that are not UTF-8, switc
 the pattern, builds clangd's index, puts the clangd settings right and checks the result. The
 agent then analyses with clangd through the editor's language features or Copilot CLI's LSP.
 
-There is no MCP server yet: the tools are VS Code language model tools, and the CLI's JSON is
-the contract for every other agent.
+For the analysis itself every agent (Claude Code, Copilot CLI, VS Code's Copilot) can use the
+MCP server `repoprobe mcp`, which `repoprobe install` registers at the user level. It answers
+about any repository and any pattern with its own clangd, without changing the editor's pattern.
 
 ## What the extension gives an agent
 
@@ -120,8 +121,37 @@ A correct database does not prove that every diagnostic is resolved; it proves t
 reads the checked translation unit with the expected database. Build/database drift is checked
 only while lazymsbuild keeps the matching build events.
 
+## The MCP server
+
+`repoprobe mcp` speaks MCP over stdin and stdout; each agent session starts its own, so sessions
+never wait for each other. `repoprobe install` registers it for Claude Code
+(`claude mcp add --scope user`), Copilot CLI (`~/.copilot/mcp-config.json`) and VS Code (the
+user's `mcp.json`), keeping a copy of each file it changes; `install --remove` takes it out.
+
+| Tool | What it does |
+|---|---|
+| `status` | Workspaces, repositories and patterns: database, index, gaps, mirror, the editor's clangd |
+| `check` | A pattern's gaps by kind, with who resolves each (`ai`/`human`) and how |
+| `fix` | Every automatic remedy; what is left, with who and how |
+| `prepare` | Makes a workspace analysable (long: "still running" until done; call again) |
+| `switch` | Changes the person's editor pattern; only when asked (`settings/agent.json` `switch`: `ask` (default), `never`, `follow`) |
+| `build` | Builds the pattern and returns its errors briefly |
+| `mirror_readings`, `set_reading` | Files whose encoding is estimated or open; two readings side by side; record one with a reason (`settings/readings.log`) |
+| `find_symbol`, `definition`, `references`, `call_hierarchy`, `type_hierarchy`, `outline`, `diagnose` | clangd's answers for the pattern asked |
+| `read_lines`, `search` | The files' text, read in their own encoding (the mirror's text where there is one) |
+
+Every tool takes `repository` (a path, folder name or ID, or a file's path), `unit` and
+`profile`; without them it uses the pattern the editor reads, and it never uses the current
+folder. Every answer about a pattern starts with its gap line (`gaps 0 (complete) · ...` or the
+kinds that may be missing). The server starts a clangd per pattern on the pattern's database (the
+mirror's database of that pattern for a repository that needs the mirror) with the index saved
+beside it, keeps the three it used last, stops the oldest when free memory is below 1.5 GB, and
+lists them in `run/ai-clangd/`. A question the index answers waits for the index (60 s, or
+`wait_seconds`) and otherwise answers `incomplete` with how far it is (`partial: true` answers
+anyway, marked). `references` adds the text search's other matches, each with a reason, and for
+a virtual function the calls through its bases. When a session starts, the server runs `fix` in
+the background.
+
 ## Not yet
 
-- An MCP server (for Copilot CLI and other MCP clients) with the analysis tools of the
-  specification (find symbol, references, call hierarchy with the gap line).
-- Tracking the agents' own clangd processes and their memory.
+- A mirrored repository's pattern that the editor has never read has no mirror database yet.

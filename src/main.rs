@@ -63,6 +63,8 @@ enum Command {
     },
     /// Install or update the hooks, the agent skill, the MCP server and the editor parts.
     Install(InstallArgs),
+    /// The MCP server for agents (JSON-RPC over stdin and stdout; one per agent session).
+    Mcp,
     /// List jobs.
     Jobs(JobsArgs),
     /// Cancel jobs.
@@ -363,6 +365,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Fix(args) => fix_command(&root, args),
         Command::Hooks { command } => hooks_command(&root, command),
         Command::Install(args) => install_command(&root, args),
+        Command::Mcp => repoprobe::mcp::serve(&root),
         Command::Jobs(args) => jobs_command(&root, args),
         Command::Cancel(args) => cancel_command(&root, args),
         Command::JobWorker { job_id } => {
@@ -652,6 +655,12 @@ fn hooks_command(root: &Path, command: HooksCommand) -> Result<()> {
     for settings in settings {
         let state = match action {
             "install" if !named && settings.hooks == Some(false) => hooks::status(&settings),
+            "install" if hooks::eligible(&settings).is_err() => {
+                let mut state = hooks::status(&settings);
+                state.state = "skipped".to_string();
+                state.detail = hooks::eligible(&settings).err();
+                state
+            }
             "install" => {
                 let state = hooks::install(&settings, &exe)?;
                 if named && settings.hooks == Some(false) {

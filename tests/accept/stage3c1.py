@@ -230,13 +230,17 @@ def main():
         b_files = [root_b / f["path"] for f in exp_b["files"] if f.get("tracked", True)]
         oracle_undecided = {str(p).lower() for p in b_files if p.is_file() and undecided(p.read_bytes())}
         check("repo.mirror: synced, and the time is set", mb.get("needed") is True and mb.get("synced_at"), json.dumps(mb))
-        check("repo.mirror: undecided = files reading as CP932 and EUC-JP alike (bytes; binaries apart)", mb.get("undecided") == len(oracle_undecided),
+        # mixenc stage 7 mirrors those files by an estimate instead of leaving them undecided.
+        stage7 = mb.get("undecided") == 0 and len(oracle_undecided) > 0
+        check("repo.mirror: undecided = files reading as CP932 and EUC-JP alike (bytes; binaries apart), or 0 from mixenc stage 7",
+              mb.get("undecided") == (0 if stage7 else len(oracle_undecided)),
               f"{mb.get('undecided')} vs {len(oracle_undecided)}")
         oracle_binary = [f for f in exp_b["files"] if f["category"] in ("binary", "binary-cpp-ext") and f.get("tracked", True)]
         check("repo.mirror: binaries counted apart (the answer table's binary files)", mb.get("binary") == len(oracle_binary) > 0,
               f"{mb.get('binary')} vs {len(oracle_binary)}")
         ambiguous = lower_set(str(root_b / f["path"]) for f in exp_b["files"] if f["category"] == "ambiguous-utf8-cp932")
-        check("repo.mirror: estimated = the 20 UTF-8-or-CP932 files", mb.get("estimated") == len(ambiguous), f"{mb.get('estimated')}")
+        check("repo.mirror: estimated = the 20 UTF-8-or-CP932 files (+ the CP932-or-EUC-JP files from mixenc stage 7)",
+              mb.get("estimated") == len(ambiguous) + (len(oracle_undecided) if stage7 else 0), f"{mb.get('estimated')}")
         check("repo.mirror: nothing stale right after the sync", mb.get("stale") == 0, json.dumps(mb))
 
         # The pattern's mirror layer.

@@ -148,6 +148,34 @@ pub fn remember(root: &Path, settings: &RepoSettings, on: bool) -> Result<RepoSe
     Ok(settings)
 }
 
+/// Whether the hooks belong in this registered folder: the top of a git repository (a folder inside
+/// one shares its hooks) that has a `.sln` or `.slnx` (otherwise there is nothing to keep current).
+pub fn eligible(settings: &RepoSettings) -> std::result::Result<(), String> {
+    let repo = Path::new(&settings.path);
+    let git = |args: &[&str]| {
+        crate::process::command("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    if !repo.is_dir() {
+        return Err(format!("{} is not there", display_path(repo)));
+    }
+    let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {
+        return Err("not a git repository".to_string());
+    };
+    if !paths_equal(Path::new(&top), repo) {
+        return Err(format!("not the top of its git repository ({top})"));
+    }
+    if git(&["ls-files", "--", "*.sln", "*.slnx"]).is_none_or(|list| list.is_empty()) {
+        return Err("no .sln or .slnx: nothing for the hooks to keep current".to_string());
+    }
+    Ok(())
+}
+
 /// The repoprobe that the hooks run: the stable folder when there is one (it follows the VS Code
 /// extension's updates), otherwise this executable.
 pub fn hook_executable() -> Result<PathBuf> {

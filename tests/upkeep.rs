@@ -49,6 +49,8 @@ fn registered_repo(temp: &Path) -> (PathBuf, PathBuf) {
     fs::create_dir_all(&repo).unwrap();
     assert!(git(&repo, &["init", "-q", "-b", "main"]).status.success());
     fs::write(repo.join("a.txt"), "a\n").unwrap();
+    // A solution: the hooks only go where there is something to keep current.
+    fs::write(repo.join("A.sln"), "\n").unwrap();
     assert!(git(&repo, &["add", "."]).status.success());
     assert!(git(&repo, &["commit", "-q", "-m", "a"]).status.success());
     let workspace = temp.join("w.code-workspace");
@@ -273,4 +275,75 @@ fn install_writes_the_skill_and_the_neovim_plugin_and_removes_them() {
     );
     assert!(!claude.join("skills/repoprobe").exists());
     assert!(!home.join("nvim").exists());
+}
+
+#[test]
+fn install_registers_the_mcp_server_for_copilot_and_vs_code_and_takes_it_out() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    let copilot = temp.path().join("copilot");
+    let vscode = temp.path().join("vscode-user");
+    fs::create_dir_all(&copilot).unwrap();
+    fs::create_dir_all(&vscode).unwrap();
+    fs::write(
+        copilot.join("mcp-config.json"),
+        r#"{"mcpServers":{"other":{"type":"local","command":"x","args":[],"tools":["*"]}}}"#,
+    )
+    .unwrap();
+    let install = |extra: &[&str]| {
+        json(
+            repoprobe(&home)
+                .env("COPILOT_HOME", &copilot)
+                .env("REPOPROBE_VSCODE_USER", &vscode)
+                .env("CLAUDE_CONFIG_DIR", temp.path().join("claude"))
+                .env("PATH", "")
+                .args(["install", "--only", "mcp", "--json"])
+                .args(extra)
+                .output()
+                .unwrap(),
+        )
+    };
+    let report = install(&[]);
+    let states: Vec<String> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            format!(
+                "{} {}",
+                i["target"].as_str().unwrap(),
+                i["state"].as_str().unwrap()
+            )
+        })
+        .collect();
+    // No `claude` on the PATH here: Claude Code is skipped, the two files get the server.
+    assert!(states[0].starts_with("Claude Code skipped"), "{states:?}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(copilot.join("mcp-config.json")).unwrap()).unwrap();
+    assert_eq!(
+        config["mcpServers"]["repoprobe"]["args"],
+        serde_json::json!(["mcp"])
+    );
+    assert_eq!(config["mcpServers"]["repoprobe"]["type"], "local");
+    assert!(
+        config["mcpServers"]["other"].is_object(),
+        "other servers stay"
+    );
+    let user: Value = serde_json::from_slice(&fs::read(vscode.join("mcp.json")).unwrap()).unwrap();
+    assert_eq!(user["servers"]["repoprobe"]["type"], "stdio");
+    assert!(
+        report["items"][1]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("copy of the file"),
+        "{report}"
+    );
+    let again = install(&[]);
+    assert_eq!(again["items"][1]["state"], "unchanged");
+    assert_eq!(again["items"][2]["state"], "unchanged");
+    install(&["--remove"]);
+    let config: Value =
+        serde_json::from_slice(&fs::read(copilot.join("mcp-config.json")).unwrap()).unwrap();
+    assert!(config["mcpServers"].get("repoprobe").is_none());
+    assert!(config["mcpServers"]["other"].is_object());
 }

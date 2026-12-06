@@ -298,6 +298,12 @@ fn all_hooks(root: &Path, options: &Options) -> Result<Vec<Item>> {
     for settings in repos {
         let before = hooks::status(&settings);
         let target = settings.path.clone();
+        if !options.remove
+            && let Err(reason) = hooks::eligible(&settings)
+        {
+            items.push(Item::new("hooks", target, "skipped", Some(reason)));
+            continue;
+        }
         if !options.remove && settings.hooks == Some(false) {
             items.push(Item::new(
                 "hooks",

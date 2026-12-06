@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod clangd_database;
 pub mod fix;
 pub mod hooks;
