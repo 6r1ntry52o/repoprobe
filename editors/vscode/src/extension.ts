@@ -6,9 +6,14 @@ import {
   JobKind,
   ManagementFilters,
   Status,
+  CHECK_LAYERS,
   currentRepoRows,
+  displayCheckName,
   formatSize,
   formatTime,
+  gapKindDefinitions,
+  gapKindName,
+  gapReasonName,
   jobBandRows,
   japaneseOrphanReason,
   managementModel,
@@ -16,6 +21,7 @@ import {
   patternQuickPickItems,
   repositoryForPath,
   statusBarText,
+  uncheckedText,
   workspaceList
 } from "./logic";
 import { cliEnvironment, resolveCli } from "./toolchain";
@@ -459,8 +465,8 @@ async function handleWebviewMessage(message: WebviewAction): Promise<void> {
       if (message.path) await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(message.path));
       break;
     case "check":
-      if (message.repoId && message.unitPath && message.patternProfile) {
-        await checkPattern(message.repoId, message.unitPath, message.patternProfile);
+      if (message.repoId) {
+        await checkDetails(message.repoId, message.unitPath, message.patternProfile);
       }
       break;
     case "openPath":
@@ -477,60 +483,147 @@ async function handleWebviewMessage(message: WebviewAction): Promise<void> {
   }
 }
 
-async function checkPattern(repoId: string, unitPath: string, patternProfile: string): Promise<void> {
+async function checkDetails(repoId: string, unitPath?: string, patternProfile?: string): Promise<void> {
   try {
-    const output = await runCli(["check", repoId, unitPath, patternProfile, "--json"]);
+    const args = unitPath && patternProfile
+      ? ["check", repoId, unitPath, patternProfile, "--json"]
+      : ["check", repoId, "--json"];
+    const output = await runCli(args);
     const value = JSON.parse(output) as unknown;
     const repoPath = status?.repos.find((repo) => repo.id === repoId)?.path;
-    const paths = collectCheckPaths(value, repoPath);
-    const gaps = (value as { gaps?: { total?: unknown } })?.gaps;
-    // Only the first paths of each kind and the real counts go to the webview.
     await currentPanel?.webview.postMessage({
       type: "checkResult",
       repoId,
       unitPath,
       patternProfile,
-      ...paths,
-      gapsTotal: typeof gaps?.total === "number" ? gaps.total : 0
+      ...(unitPath && patternProfile ? collectCheckGroups(value, repoPath) : collectUnassigned(value, repoPath))
     });
   } catch (error) {
     await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
   }
 }
 
-function collectCheckPaths(
+interface CheckItem {
+  label: string;
+  path?: string;
+  from?: Array<{ path: string; label: string }>;
+}
+
+function collectCheckGroups(
   value: unknown,
   repoPath?: string
-): {
-  indexStale: { count: number; paths: Array<{ path: string; label: string }> };
-  unindexed: { count: number; paths: Array<{ path: string; label: string }> };
-  indexUnsavable: { count: number; paths: Array<{ path: string; label: string }> };
-} {
-  const files = (value as { files?: Record<string, unknown> })?.files ?? {};
-  const paths = (key: string): { count: number; paths: Array<{ path: string; label: string }> } => {
-    const entries = files[key];
-    if (!Array.isArray(entries)) return { count: 0, paths: [] };
-    return { count: entries.length, paths: entries.slice(0, 20).flatMap((item) => {
-      const path = typeof item === "string"
-        ? item
-        : item && typeof item === "object" && typeof (item as { path?: unknown }).path === "string"
-          ? (item as { path: string }).path
-          : undefined;
-      if (!path) return [];
-      const repoPrefix = repoPath?.replace(/[\\/]+$/, "").toLocaleLowerCase();
-      const lowerPath = path.toLocaleLowerCase();
-      const inside = repoPrefix !== undefined &&
-        (lowerPath === repoPrefix || lowerPath.startsWith(`${repoPrefix}\\`) || lowerPath.startsWith(`${repoPrefix}/`));
-      return [{
-        path,
-        label: inside && repoPath ? path.slice(repoPath.length).replace(/^[\\/]+/, "").replace(/\\/g, "/") : path
-      }];
-    }) };
+): { gapsTotal: number; checked: string; unchecked: string; groups: Array<{ kind: string; name: string; action: string; count: number; items: CheckItem[] }> } {
+  const data = value as { gaps?: { checked?: unknown; total?: unknown; kinds?: unknown; unchecked_kinds?: unknown }; files?: unknown };
+  const rawGaps = data.gaps ?? {};
+  const kinds = rawGaps.kinds && typeof rawGaps.kinds === "object"
+    ? rawGaps.kinds as Record<string, unknown>
+    : {};
+  const checked = Array.isArray(rawGaps.checked) ? rawGaps.checked.filter((item): item is string => typeof item === "string") : [];
+  const uncheckedKinds = Array.isArray(rawGaps.unchecked_kinds)
+    ? rawGaps.unchecked_kinds.filter((item): item is string => typeof item === "string")
+    : [];
+  const files = data.files && typeof data.files === "object" ? data.files as Record<string, unknown> : {};
+  const definitions = gapKindDefinitions();
+  const definitionByKind = new Map(definitions.map((item) => [item.kind, item]));
+  const orderedKinds = [
+    ...definitions.map((item) => item.kind).filter((kind) => kind in kinds),
+    ...Object.keys(kinds).filter((kind) => !definitionByKind.has(kind)).sort()
+  ];
+  const relative = (path: string): string => {
+    const root = repoPath?.replace(/[\\/]+$/, "").toLocaleLowerCase();
+    const lower = path.toLocaleLowerCase();
+    const inside = root !== undefined &&
+      (lower === root || lower.startsWith(`${root}\\`) || lower.startsWith(`${root}/`));
+    return inside && repoPath ? path.slice(repoPath.length).replace(/^[\\/]+/, "").replace(/\\/g, "/") : path;
   };
+  const itemFrom = (kind: string, raw: unknown): CheckItem | undefined => {
+    if (typeof raw === "string") return { path: raw, label: relative(raw) };
+    if (!raw || typeof raw !== "object") return undefined;
+    const item = raw as { path?: unknown; name?: unknown; reason?: unknown; from?: unknown };
+    const path = typeof item.path === "string" ? item.path : undefined;
+    const reason = typeof item.reason === "string" ? item.reason : undefined;
+    const name = typeof item.name === "string" ? displayCheckName(item.name, reason) : undefined;
+    const from = Array.isArray(item.from) ? item.from.filter((entry): entry is string => typeof entry === "string")
+      .slice(0, 3).map((source) => ({ path: source, label: relative(source) })) : [];
+    if (kind === "db_stale" || kind === "unbuildable_project") {
+      if (!name || !path) return undefined;
+      return { path, label: `${name}（${path.replace(/\\/g, "/").split("/").at(-1) ?? path}）` };
+    }
+    if (kind === "missing_generated" || kind === "include_not_found") {
+      if (!name) return undefined;
+      // A decoded not_utf8 name already says why (displayCheckName).
+      const decoded = reason === "not_utf8" && name !== item.name;
+      return { label: decoded ? name : `${name}（${gapReasonName(kind, reason ?? "")}）`, from };
+    }
+    if (!path) return undefined;
+    const label = relative(path);
+    return {
+      path,
+      label: kind === "clang_unreadable" || kind === "index_stale"
+        ? `${label} — ${gapReasonName(kind, reason ?? "")}`
+        : label
+    };
+  };
+  const groups = orderedKinds.flatMap((kind) => {
+    const count = typeof kinds[kind] === "number" ? kinds[kind] as number : 0;
+    if (count <= 0) return [];
+    const definition = definitionByKind.get(kind);
+    const entries = Array.isArray(files[kind]) ? files[kind] : [];
+    return [{
+      kind,
+      name: definition?.name ?? gapKindName(kind),
+      action: definition?.action ?? "",
+      count,
+      items: entries.slice(0, 20).flatMap((item) => {
+        const converted = itemFrom(kind, item);
+        return converted ? [converted] : [];
+      })
+    }];
+  });
+  const gaps = { checked, kinds: kinds as Record<string, number>, total: typeof rawGaps.total === "number" ? rawGaps.total : 0, unchecked_kinds: uncheckedKinds };
   return {
-    indexStale: paths("index_stale"),
-    unindexed: paths("unindexed"),
-    indexUnsavable: paths("index_unsavable")
+    gapsTotal: gaps.total,
+    checked: CHECK_LAYERS.filter((layer) => checked.includes(layer)).map((layer) => layer === "db" ? "DB" : layer === "files" ? "ファイル" : layer === "index" ? "索引" : layer === "read" ? "読み" : layer === "mirror" ? "写し" : "clangd の DB").join("・"),
+    unchecked: uncheckedText(gaps),
+    groups
+  };
+}
+
+function collectUnassigned(
+  value: unknown,
+  repoPath?: string
+): { unassignedGroups: Array<{ name: string; count: number; folders: Array<{ name: string; count: number; items: Array<{ path: string; label: string }> }> }> } {
+  const unassigned = (value as { unassigned?: { not_in_any_project?: unknown; excluded_everywhere?: unknown } })?.unassigned ?? {};
+  const groups: Array<{ key: "not_in_any_project" | "excluded_everywhere"; name: string }> = [
+    { key: "not_in_any_project", name: "どのプロジェクトにも無い" },
+    { key: "excluded_everywhere", name: "全部の構成でビルドから外した" }
+  ];
+  return {
+    unassignedGroups: groups.map(({ key, name }) => {
+      const paths = Array.isArray(unassigned[key]) ? unassigned[key].filter((path): path is string => typeof path === "string") : [];
+      const byFolder = new Map<string, Array<{ path: string; label: string }>>();
+      for (const path of paths) {
+        const root = repoPath?.replace(/[\\/]+$/, "").toLocaleLowerCase();
+        const lowerPath = path.toLocaleLowerCase();
+        const inside = root !== undefined && (lowerPath === root || lowerPath.startsWith(`${root}\\`) || lowerPath.startsWith(`${root}/`));
+        const relative = inside && repoPath
+          ? path.slice(repoPath.length).replace(/^[\\/]+/, "").replace(/\\/g, "/")
+          : path.replace(/\\/g, "/");
+        const parts = relative.split("/");
+        const file = parts.pop() ?? relative;
+        const folder = parts.join("/") || ".";
+        const items = byFolder.get(folder) ?? [];
+        items.push({ path, label: file });
+        byFolder.set(folder, items);
+      }
+      let remaining = 200;
+      const folders = [...byFolder.entries()].flatMap(([folder, items]) => {
+        const shown = items.slice(0, remaining);
+        remaining -= shown.length;
+        return shown.length > 0 ? [{ name: `${folder}/`, count: items.length, items: shown }] : [];
+      });
+      return { name, count: paths.length, folders };
+    })
   };
 }
 

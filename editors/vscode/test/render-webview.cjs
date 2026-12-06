@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const [extDir, statusFile, outDir, workspaceFile] = process.argv.slice(2);
-const logic = require(path.join(extDir, "out", "src", "logic.js"));
+const logic = require(path.resolve(extDir, "out", "src", "logic.js"));
 const status = logic.parseStatus(fs.readFileSync(statusFile, "utf8"));
 
 // strings(): the extension maps keys to vscode.l10n.t("English"); read that mapping from its source.

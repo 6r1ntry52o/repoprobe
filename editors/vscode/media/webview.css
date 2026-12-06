@@ -234,6 +234,10 @@ th.number, th.numeric, th.time { font-family: inherit; }
 .check-summary { display: grid; gap: var(--space-2); margin-top: var(--space-3); }
 .check-paths { margin: 0; padding-left: 1.4rem; }
 .check-paths li { padding: 2px 0; }
+.check-paths .check-kind { list-style: none; margin: 6px 0 0 -1.4rem; font-weight: 600; }
+.check-paths .check-folder { list-style: none; margin-left: -0.2rem; }
+.check-paths .check-item { margin-left: 1rem; }
+.check-paths .check-deep { margin-left: 2.2rem; }
 .detail-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; }
 .detail-grid dt { font-weight: 600; }
 .detail-grid dd { margin: 0; overflow-wrap: anywhere; }

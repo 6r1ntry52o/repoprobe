@@ -4,6 +4,9 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   currentRepoRows,
+  displayCheckName,
+  gapKindDefinitions,
+  gapKindText,
   jobBandRows,
   jobCell,
   japaneseOrphanReason,
@@ -333,6 +336,115 @@ test("complete distinguishes missing database, no index, and excluded patterns",
   assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[14]?.text, "");
 });
 
+test("orders all 3b gap kinds in layer order and keeps unknown ids last", () => {
+  const definitions = gapKindDefinitions();
+  assert.deepEqual(definitions.map((item) => item.kind), [
+    "db_missing", "db_stale", "coverage_short", "unbuildable_project", "missing_generated",
+    "db_build_drift", "outside_workspace", "index_stale", "unindexed", "index_unsavable",
+    "index_old_database", "index_unreadable", "include_not_found", "clang_unreadable", "parse_errors"
+  ]);
+  assert.equal(definitions.find((item) => item.kind === "coverage_short")?.name, "網羅が欠ける");
+  assert.equal(
+    gapKindText({ checked: [], total: 4, kinds: { future_gap: 1, db_stale: 2, outside_workspace: 1 } }),
+    "DB が古い 2・ワークスペースの外 1・future_gap 1"
+  );
+});
+
+test("short-check gaps without an index are not gap rows", () => {
+  const copy = structuredClone(status);
+  const pattern = copy.repos[0]!.units[0]!.patterns[0]!;
+  pattern.index = null;
+  pattern.gaps = {
+    checked: ["db", "files", "read"],
+    total: 12,
+    kinds: { outside_workspace: 4, db_stale: 3, include_not_found: 5 },
+    unchecked_kinds: ["db_build_drift"]
+  };
+  const model = managementModel(copy, copy.workspaces[0]!.file);
+  const complete = model.rows[0]!.cells[14]!;
+  assert.equal(complete.text, "-");
+  assert.equal(complete.title, "索引が無い（使う時に作る）\n短い確かめで見つけたもの: DB が古い 3・ワークスペースの外 4・include が見つからない 5");
+  assert.equal(model.gapCount, 0);
+  assert.equal(workspaceList(copy)[0]?.gapCount, 0);
+  assert.equal(patternQuickPickItems(copy, "repo-a")[0]?.description.includes("✕ 漏れ"), false);
+  assert.equal(statusBarText(copy, "repo-a").includes("✕ 漏れ"), false);
+});
+
+test("indexed 3b gaps use layer order and include every unchecked item", () => {
+  const copy = structuredClone(status);
+  const pattern = copy.repos[0]!.units[0]!.patterns[0]!;
+  pattern.gaps = {
+    checked: ["db", "files", "index", "read"],
+    total: 13,
+    kinds: { clang_unreadable: 3, include_not_found: 2, index_unsavable: 1, outside_workspace: 4, unbuildable_project: 1, missing_generated: 2 },
+    unchecked_kinds: ["db_build_drift"]
+  };
+  const complete = managementModel(copy, copy.workspaces[0]!.file).rows[0]!.cells[14]!;
+  assert.equal(complete.text, "✕ 漏れ 13");
+  assert.equal(
+    complete.title,
+    "DB を作れないプロジェクト 1・まだ無い生成物 2・ワークスペースの外 4・索引を保存できない 1・include が見つからない 2・clang が読めない書き方 3\n確かめていない: 写し・clangd の DB・DB とビルドのずれ"
+  );
+});
+
+test("zero gaps with unchecked kinds stay partial", () => {
+  const copy = structuredClone(status);
+  const pattern = copy.repos[0]!.units[0]!.patterns[0]!;
+  pattern.gaps = {
+    checked: ["mirror", "db", "files", "index", "read", "clangd"],
+    total: 0,
+    kinds: {},
+    unchecked_kinds: ["db_build_drift"]
+  };
+  const cell = managementModel(copy, copy.workspaces[0]!.file).rows[0]!.cells[14]!;
+  assert.equal(cell.text, "- 一部だけ");
+  assert.match(cell.title ?? "", /DB とビルドのずれ/);
+});
+
+test("unassigned is a final non-pattern gap row and never changes pattern counts", () => {
+  const copy = structuredClone(status);
+  copy.repos[0]!.unassigned = { total: 47, not_in_any_project: 42, excluded_everywhere: 5, complete: true };
+  const model = managementModel(copy, copy.workspaces[0]!.file);
+  const row = model.rows.at(-1)!;
+  assert.equal(model.rows.filter((item) => item.repoId === "repo-a").at(-1), row);
+  assert.equal(row.isPattern, false);
+  assert.equal(row.cells[1]?.text, "（どこにも無い）");
+  assert.equal(row.cells[14]?.text, "✕ 漏れ 47");
+  assert.equal(row.cells[14]?.title, "どのプロジェクトにも無い 42・全部の構成でビルドから外した 5");
+  assert.equal(model.targetCount, 3);
+  assert.equal(model.patternCount, 4);
+  assert.equal(model.gapCount, 1);
+  assert.equal(workspaceList(copy)[0]?.gapCount, 1);
+  assert.match(model.headings[0]?.text ?? "", /・どこにも無い 47$/);
+  for (const filters of [{ targetOnly: true, showHidden: false }, { targetOnly: false, showHidden: true }]) {
+    assert.equal(managementModel(copy, copy.workspaces[0]!.file, filters).rows.at(-1)?.isPattern, false);
+  }
+});
+
+test("incomplete unassignment is marked partial", () => {
+  const copy = structuredClone(status);
+  copy.repos[0]!.unassigned = { total: 47, not_in_any_project: 42, excluded_everywhere: 5, complete: false };
+  let row = managementModel(copy, copy.workspaces[0]!.file).rows.at(-1)!;
+  assert.equal(row.cells[14]?.text, "✕ 漏れ 47・一部");
+  assert.match(row.cells[14]?.title ?? "", /読めなかったビルドの単位がある/);
+  assert.match(modelHeading(copy), /どこにも無い 47（一部）/);
+  copy.repos[0]!.unassigned = { total: 0, not_in_any_project: 0, excluded_everywhere: 0, complete: false };
+  row = managementModel(copy, copy.workspaces[0]!.file).rows.at(-1)!;
+  assert.equal(row.cells[14]?.text, "! 一部");
+  assert.equal(row.cells[14]?.mark, "warning");
+});
+
+test("decodes not_utf8 names as CP932 and leaves unreadable names alone", () => {
+  const escaped = String.raw`\x8b\xa4\x92\xca\x83\x43\x83\x93\x83\x4e`;
+  assert.equal(displayCheckName(escaped, "not_utf8"), "共通インク（パスが UTF-8 でない・CP932 として読んだ・写しで直る）");
+  assert.equal(displayCheckName(String.raw`\x81`, "not_utf8"), String.raw`\x81`);
+  assert.equal(displayCheckName("ordinary.h", "not_found"), "ordinary.h");
+});
+
+function modelHeading(value: typeof status): string {
+  return managementModel(value, value.workspaces[0]!.file).headings[0]?.text ?? "";
+}
+
 test("finds the longest registered repository path for a file on Windows", () => {
   const copy = structuredClone(status);
   copy.workspaces[0]!.folders.push({
@@ -355,7 +467,9 @@ test("accepts a status generated by the real CLI", { skip: !process.env.REAL_STA
     assert.equal(model.headings.length, workspace.folders.length);
     const expectedPatterns = workspace.folders.reduce((total, folder) => {
       const repo = real.repos.find((candidate) => candidate.id === folder.repo);
-      return total + (repo?.units.reduce((count, unit) => count + unit.patterns.length, 0) ?? 0);
+      const patterns = repo?.units.reduce((count, unit) => count + unit.patterns.length, 0) ?? 0;
+      const unassigned = repo?.unassigned && (repo.unassigned.total > 0 || !repo.unassigned.complete) ? 1 : 0;
+      return total + patterns + unassigned;
     }, 0);
     assert.equal(model.rows.length, expectedPatterns);
   }

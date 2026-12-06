@@ -1,3 +1,5 @@
+import { TextDecoder } from "node:util";
+
 export type Policy = "target" | "excluded" | "hidden";
 
 export interface OutsideCount {
@@ -99,6 +101,14 @@ export interface GapSummary {
   checked: string[];
   total: number;
   kinds: Record<string, number>;
+  unchecked_kinds?: string[];
+}
+
+export interface UnassignedSummary {
+  total: number;
+  not_in_any_project: number;
+  excluded_everywhere: number;
+  complete: boolean;
 }
 
 export interface UnitStatus {
@@ -125,6 +135,7 @@ export interface RepoStatus {
   };
   analysed_translation_units: number;
   cpp_sources_not_in_any_target_database: number;
+  unassigned?: UnassignedSummary | null;
   skipped_units: Array<{ path: string; reason: string }>;
   units: UnitStatus[];
 }
@@ -184,6 +195,7 @@ export interface Cell {
 export interface ManagementRow {
   key: string;
   repoId: string;
+  isPattern: boolean;
   unitPath: string;
   patternProfile: string;
   active: boolean;
@@ -221,7 +233,8 @@ export interface PatternDetail {
     digestMode: string;
   } | null;
   build: BuildSummary | null;
-  checkRef: { repoId: string; unitPath: string; patternProfile: string };
+  unassigned?: UnassignedSummary;
+  checkRef: { repoId: string; unitPath?: string; patternProfile?: string };
 }
 
 export interface RepoHeading {
@@ -357,9 +370,10 @@ export function workspaceList(status: Status, currentFile?: string): WorkspaceLi
             }
             allPatterns += 1;
             if (pattern.policy === "target") targetPatterns += 1;
-            if (pattern.policy === "target" && gapCount(pattern) > 0) gapRows += 1;
+            if (pattern.policy === "target" && patternCompleteness(pattern).mark === "bad") gapRows += 1;
           }
         }
+        if (repo.unassigned !== null && repo.unassigned !== undefined && unassignedCompleteness(repo.unassigned).mark === "bad") gapRows += 1;
       }
       return {
         file: workspace.file,
@@ -497,26 +511,76 @@ export interface PatternQuickPickItem {
   active: boolean;
 }
 
-const GAP_KIND_NAMES: Record<string, string> = {
-  db_missing: "DB が無い",
-  index_stale: "古い",
-  unindexed: "未索引",
-  index_unsavable: "保存できない",
-  index_old_database: "索引の後に DB が変わった",
-  index_unreadable: "索引が読めない"
+export const CHECK_LAYERS = ["mirror", "db", "files", "index", "read", "clangd"] as const;
+const LAYER_NAMES: Record<string, string> = {
+  mirror: "写し",
+  db: "DB",
+  files: "ファイル",
+  index: "索引",
+  read: "読み",
+  clangd: "clangd の DB"
 };
+
+interface GapKindDefinition {
+  kind: string;
+  layer: string;
+  name: string;
+  action: string;
+}
+
+const GAP_KINDS: GapKindDefinition[] = [
+  { kind: "db_missing", layer: "db", name: "DB が無い", action: "DB を作る" },
+  { kind: "db_stale", layer: "db", name: "DB が古い", action: "DB を作り直す" },
+  { kind: "coverage_short", layer: "db", name: "網羅が欠ける", action: "DB を作り直す（直らなければプロジェクトを見る）" },
+  { kind: "unbuildable_project", layer: "db", name: "DB を作れないプロジェクト", action: "Makefile 型。MSBuild から引数を取れない" },
+  { kind: "missing_generated", layer: "db", name: "まだ無い生成物", action: "ビルドすると作られる（自動ではビルドしない）" },
+  { kind: "db_build_drift", layer: "db", name: "DB とビルドのずれ", action: "（まだ確かめない）" },
+  { kind: "outside_workspace", layer: "files", name: "ワークスペースの外", action: "ワークスペースに足すか、中を確かめる" },
+  { kind: "index_stale", layer: "index", name: "索引が古い", action: "索引を作り直す" },
+  { kind: "unindexed", layer: "index", name: "未索引", action: "索引を作る" },
+  { kind: "index_unsavable", layer: "index", name: "索引を保存できない", action: "名前が長すぎる（答えは正しい）" },
+  { kind: "index_old_database", layer: "index", name: "索引の後に DB が変わった", action: "索引を作り直す" },
+  { kind: "index_unreadable", layer: "index", name: "索引が読めない", action: "索引を作り直す" },
+  { kind: "include_not_found", layer: "read", name: "include が見つからない", action: "生成物ならビルド・ほかはパスを確かめる" },
+  { kind: "clang_unreadable", layer: "read", name: "clang が読めない書き方", action: "clang では読めない（C++/CLI・#import）" },
+  { kind: "parse_errors", layer: "read", name: "そのほかの解析のエラー", action: "深い確かめで見る" }
+];
+const GAP_KIND_BY_ID = new Map(GAP_KINDS.map((item) => [item.kind, item]));
+
+export function gapKindDefinitions(): GapKindDefinition[] {
+  return GAP_KINDS.map((item) => ({ ...item }));
+}
+
+export function gapKindName(kind: string): string {
+  return GAP_KIND_BY_ID.get(kind)?.name ?? kind;
+}
+
+export function gapReasonName(kind: string, reason: string): string {
+  const names: Record<string, Record<string, string>> = {
+    include_not_found: { not_found: "ファイルが無い", unreadable: "読めない", not_utf8: "パスが UTF-8 でない（写しで直る）" },
+    missing_generated: { include: "include", import: "#import", translation_unit: "翻訳単位" },
+    clang_unreadable: { clr: "C++/CLI（/clr）", import: "#import" },
+    index_stale: { changed: "中身が変わった", missing: "消えた", unreadable: "読めない" }
+  };
+  return names[kind]?.[reason] ?? reason;
+}
+
+function orderedGapKinds(kinds: Record<string, number>): string[] {
+  const known = GAP_KINDS.map((item) => item.kind).filter((kind) => kind in kinds);
+  const unknown = Object.keys(kinds).filter((kind) => !GAP_KIND_BY_ID.has(kind)).sort();
+  return [...known, ...unknown];
+}
 
 /** Non-zero gap kinds in a stable order, named for people (unknown kinds keep their id). */
 export function gapKindText(gaps: GapSummary): string {
-  return Object.entries(gaps.kinds)
-    .filter(([, count]) => count > 0)
-    .map(([kind, count]) => `${GAP_KIND_NAMES[kind] ?? kind} ${formatNumber(count)}`)
+  return orderedGapKinds(gaps.kinds)
+    .filter((kind) => (gaps.kinds[kind] ?? 0) > 0)
+    .map((kind) => `${gapKindName(kind)} ${formatNumber(gaps.kinds[kind]!)}`)
     .join("・");
 }
 
-function gapCount(pattern: PatternStatus): number {
-  return pattern.gaps?.total
-    ?? Object.values(pattern.gaps?.kinds ?? {}).reduce((sum, value) => sum + value, 0);
+function gapTotal(gaps: GapSummary): number {
+  return gaps.total ?? Object.values(gaps.kinds).reduce((sum, value) => sum + value, 0);
 }
 
 function analysedCount(pattern: PatternStatus): number | null {
@@ -533,8 +597,7 @@ function matchRate(pattern: PatternStatus): number | null {
 }
 
 function fullyChecked(pattern: PatternStatus): boolean {
-  const layers = ["mirror", "db", "files", "index", "read", "clangd"];
-  return layers.every((layer) => pattern.gaps?.checked.includes(layer));
+  return CHECK_LAYERS.every((layer) => pattern.gaps?.checked.includes(layer));
 }
 
 function matchRateText(pattern: PatternStatus): string | null {
@@ -543,25 +606,45 @@ function matchRateText(pattern: PatternStatus): string | null {
   return `${pattern.index?.digest_mode === "mtime" ? "≈" : ""}${(rate * 100).toFixed(1)}%`;
 }
 
-function uncheckedLayerText(pattern: PatternStatus): string {
-  const names: Record<string, string> = {
-    mirror: "写し",
-    db: "DB",
-    files: "ファイル",
-    index: "索引",
-    read: "読み",
-    clangd: "clangd の DB"
+export function uncheckedText(gaps: GapSummary): string {
+  return [
+    ...CHECK_LAYERS.filter((layer) => !gaps.checked.includes(layer)).map((layer) => LAYER_NAMES[layer]),
+    ...(gaps.unchecked_kinds ?? []).map(gapKindName)
+  ].join("・");
+}
+
+export function patternCompleteness(pattern: PatternStatus): Cell {
+  const gaps = pattern.gaps;
+  if (gaps === null || pattern.policy !== "target") return { text: "", mark: "none" };
+  const total = gapTotal(gaps);
+  if ((gaps.kinds.db_missing ?? 0) > 0) {
+    return { text: "✕ 漏れ 1", mark: "bad", title: "DB が無い" };
+  }
+  if (!gaps.checked.includes("index")) {
+    const short = total > 0 ? `\n短い確かめで見つけたもの: ${gapKindText(gaps)}` : "";
+    return { text: "-", mark: "none", title: `索引が無い（使う時に作る）${short}` };
+  }
+  const unchecked = uncheckedText(gaps);
+  if (total > 0) {
+    return {
+      text: `✕ 漏れ ${formatNumber(total)}`,
+      mark: "bad",
+      title: `${gapKindText(gaps)}${unchecked ? `\n確かめていない: ${unchecked}` : ""}`
+    };
+  }
+  if (fullyChecked(pattern) && (gaps.unchecked_kinds?.length ?? 0) === 0) {
+    return { text: "✓ 万全", mark: "good" };
+  }
+  return {
+    text: "- 一部だけ",
+    mark: "none",
+    title: `確かめた層は漏れ 0。確かめていない: ${unchecked}`
   };
-  return ["mirror", "db", "files", "index", "read", "clangd"]
-    .filter((layer) => !pattern.gaps?.checked.includes(layer))
-    .map((layer) => names[layer])
-    .join("・");
 }
 
 function completenessDescription(pattern: PatternStatus): string {
-  if (pattern.policy !== "target") return "";
-  const gaps = gapCount(pattern);
-  return gaps > 0 ? ` ✕ 漏れ ${formatNumber(gaps)}` : "";
+  const complete = patternCompleteness(pattern);
+  return complete.mark === "bad" ? ` ${complete.text}` : "";
 }
 
 function indexDescription(pattern: PatternStatus, complete = false): string {
@@ -689,7 +772,6 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
           ? "索引の版が古く、中身でなく更新時刻で比べた"
           : undefined
       };
-  const missing = gapCount(pattern);
   const staleCount = pattern.index?.stale ?? 0;
   const unindexedCount = pattern.index?.unindexed ?? 0;
   const driftCount = staleCount + unindexedCount;
@@ -700,28 +782,7 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
         mark: driftCount === 0 ? "good" : "warning",
         title: `古い ${formatNumber(staleCount)}・未索引 ${formatNumber(unindexedCount)}`
       };
-  let complete: Cell;
-  if (pattern.gaps === null || pattern.policy !== "target") {
-    complete = { text: "", mark: "none" };
-  } else if ((pattern.gaps.kinds.db_missing ?? 0) > 0) {
-    complete = { text: "✕ 漏れ 1", mark: "bad", title: "DB が無い" };
-  } else if (!pattern.gaps.checked.includes("index")) {
-    complete = { text: "-", mark: "none" };
-  } else if (missing > 0) {
-    complete = {
-      text: `✕ 漏れ ${formatNumber(missing)}`,
-      mark: "bad",
-      title: `${gapKindText(pattern.gaps)}\n確かめていない層: ${uncheckedLayerText(pattern)}`
-    };
-  } else if (fullyChecked(pattern)) {
-    complete = { text: "✓ 万全", mark: "good" };
-  } else {
-    complete = {
-      text: "- 一部だけ",
-      mark: "none",
-      title: `索引の層は漏れ 0。確かめていない層: ${uncheckedLayerText(pattern)}`
-    };
-  }
+  const complete = patternCompleteness(pattern);
   return [
     { text: "repo", mark: "none" },
     { text: sameUnit ? "" : unit.path, mark: "none" },
@@ -763,11 +824,14 @@ function heading(folder: WorkspaceFolder, repo: RepoStatus | undefined): RepoHea
     `${japaneseOutsideKind(kind)} ${formatNumber(outside.get(kind)?.size ?? 0)}`
   ).join("・");
   const isDocuments = repo.units.length === 0 && repo.skipped_units.length === 0 && repo.error === null;
-  const text = repo.error !== null
+  let text = repo.error !== null
     ? `${name}: ${repo.error}`
     : isDocuments
       ? `${name}  ファイル ${formatNumber(repo.files.all)}（テキスト ${formatNumber(repo.files.cpp + repo.files.other_text)}・バイナリ ${formatNumber(repo.files.binary)}）`
       : `${name}  ファイル ${formatNumber(repo.files.all)}（C/C++ ${formatNumber(repo.files.cpp)}・ほかのテキスト ${formatNumber(repo.files.other_text)}・バイナリ ${formatNumber(repo.files.binary)}）・解析する翻訳単位 ${formatNumber(repo.analysed_translation_units)}・DB に無い C/C++ のソース ${formatNumber(repo.cpp_sources_not_in_any_target_database)}・リポの外のフォルダ ${outsideTextPart}`;
+  if (repo.unassigned && repo.error === null && !isDocuments) {
+    text += `・どこにも無い ${formatNumber(repo.unassigned.total)}${repo.unassigned.complete ? "" : "（一部）"}`;
+  }
   return {
     repoId: repo.id,
     name,
@@ -824,6 +888,7 @@ export function managementModel(
         rows.push({
           key: `${repo.id}\0${unit.path}\0${pattern.profile}`,
           repoId: repo.id,
+          isPattern: true,
           unitPath: unit.path,
           patternProfile: pattern.profile,
           active: pattern.active,
@@ -867,10 +932,73 @@ export function managementModel(
           }
         });
         if (effectiveTarget) filteredTargetCount += 1;
-        if (effectiveTarget && gapCount(pattern) > 0) gapCountTotal += 1;
+        if (effectiveTarget && patternCompleteness(pattern).mark === "bad") gapCountTotal += 1;
         previous = { unit, pattern };
       }
     }
+    if (repo.unassigned && (repo.unassigned.total > 0 || !repo.unassigned.complete)) {
+      const complete = unassignedCompleteness(repo.unassigned);
+      const cells = Array.from({ length: 15 }, (): Cell => ({ text: "", mark: "none" }));
+      cells[0] = { text: previous === undefined ? folder.name || basename(folder.path) : "", mark: "none" };
+      cells[1] = { text: "（どこにも無い）", mark: "none" };
+      cells[14] = complete;
+      rows.push({
+        key: `${repo.id}\0unassigned`,
+        repoId: repo.id,
+        isPattern: false,
+        unitPath: "",
+        patternProfile: "",
+        active: false,
+        policy: "target",
+        new: false,
+        cells,
+        detail: {
+          unit: "（どこにも無い）",
+          profile: "",
+          unassigned: repo.unassigned,
+          databasePath: null,
+          entries: null,
+          coverage: null,
+          staleProjects: null,
+          outsideFolders: [],
+          index: null,
+          build: null,
+          checkRef: { repoId: repo.id }
+        }
+      });
+      if (complete.mark === "bad") gapCountTotal += 1;
+    }
   }
   return { workspace, headings, rows, targetCount, patternCount, hiddenCount, filteredTargetCount, gapCount: gapCountTotal };
+}
+
+export function unassignedCompleteness(unassigned: UnassignedSummary): Cell {
+  if (unassigned.total > 0) {
+    const suffix = unassigned.complete ? "" : "・一部";
+    const partial = unassigned.complete ? "" : "\n読めなかったビルドの単位がある";
+    return {
+      text: `✕ 漏れ ${formatNumber(unassigned.total)}${suffix}`,
+      mark: "bad",
+      title: `どのプロジェクトにも無い ${formatNumber(unassigned.not_in_any_project)}・全部の構成でビルドから外した ${formatNumber(unassigned.excluded_everywhere)}${partial}`
+    };
+  }
+  return { text: "! 一部", mark: "warning", title: "読めなかったビルドの単位がある" };
+}
+
+export function displayCheckName(name: string, reason?: string): string {
+  if (reason !== "not_utf8") return name;
+  const bytes: number[] = [];
+  let cursor = 0;
+  const expression = /\\x([0-9a-fA-F]{2})/g;
+  for (const match of name.matchAll(expression)) {
+    if (match.index !== cursor) return name;
+    bytes.push(Number.parseInt(match[1]!, 16));
+    cursor += match[0].length;
+  }
+  if (bytes.length === 0 || cursor !== name.length) return name;
+  try {
+    return `${new TextDecoder("shift_jis", { fatal: true }).decode(Uint8Array.from(bytes))}（パスが UTF-8 でない・CP932 として読んだ・写しで直る）`;
+  } catch {
+    return name;
+  }
 }

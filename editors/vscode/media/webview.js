@@ -273,7 +273,7 @@
       row.append(td);
     });
     row.addEventListener("click", (event) => selectRow(event, rowModel.key, index, rows));
-    row.addEventListener("contextmenu", (event) => openContextMenu(event, rowModel, index, rows));
+    if (rowModel.isPattern) row.addEventListener("contextmenu", (event) => openContextMenu(event, rowModel, index, rows));
     row.addEventListener("keydown", (event) => rowKeydown(event, rowModel, index, rows));
     body.append(row);
     if (detailKey === rowModel.key) body.append(detailRow(rowModel));
@@ -338,9 +338,9 @@
   }
 
   function operationRows(rows) {
-    if (selected.size > 0) return rows.filter((row) => selected.has(row.key));
+    if (selected.size > 0) return rows.filter((row) => row.isPattern && selected.has(row.key));
     const focusedRow = rows[focused];
-    return focusedRow ? [focusedRow] : [];
+    return focusedRow?.isPattern ? [focusedRow] : [];
   }
 
   function operate(operation, rows) {
@@ -411,7 +411,12 @@
     const cell = node("td");
     cell.colSpan = rowModel.cells.length;
     const detail = rowModel.detail;
-    cell.append(node("h3", "", `${detail.unit} ${detail.profile}`));
+    cell.append(node("h3", "", `${detail.unit}${detail.profile ? ` ${detail.profile}` : ""}`));
+    if (detail.unassigned) {
+      appendCheckSummary(cell, rowModel, detail);
+      outer.append(cell);
+      return outer;
+    }
     const grid = node("dl", "detail-grid");
     [["databasePath", detail.databasePath], ["entries", detail.entries === null ? null : number(detail.entries)], ["coverage", detail.coverage ? `${number(detail.coverage[0])}/${number(detail.coverage[1])}` : null], ["staleProjects", detail.staleProjects === null ? null : number(detail.staleProjects)]]
       .forEach(([term, value]) => grid.append(node("dt", "", label(term)), node("dd", "", value ?? "-")));
@@ -453,39 +458,65 @@
       )
     );
     cell.append(index);
+    appendCheckSummary(cell, rowModel, detail);
+    outer.append(cell);
+    return outer;
+  }
+
+  function appendCheckSummary(cell, rowModel, detail) {
     const check = node("section", "check-summary");
     const result = checkResults.get(rowModel.key);
     check.append(button(label("check"), () => {
       check.replaceChildren(node("span", "muted", label("checking")));
       post("check", detail.checkRef);
     }, "secondary"));
-    if (result) {
-      const list = node("ul", "check-paths");
-      const groups = [
-        ["古い", result.indexStale],
-        ["未索引", result.unindexed],
-        ["保存できない", result.indexUnsavable]
-      ];
-      if ((result.gapsTotal ?? 0) > 0 && groups.every(([, group]) => group.count === 0)) {
-        list.append(node("li", "mark-bad", `✕ 漏れ ${number(result.gapsTotal)}`));
-      } else if (groups.every(([, group]) => group.count === 0)) {
-        list.append(node("li", "mark-good", "漏れ 0（索引の層）"));
-      }
-      for (const [name, group] of groups) {
-        if (group.count === 0) continue;
-        list.append(node("li", "", `${name} ${number(group.count)}`));
-        for (const item of group.paths) {
-          const pathItem = node("li");
-          pathItem.append(button(item.label, () => post("openPath", { path: item.path }), "link-button"));
-          list.append(pathItem);
-        }
-        if (group.count > group.paths.length) list.append(node("li", "muted", `先頭 ${number(group.paths.length)} 件`));
-      }
-      check.append(list);
+    if (!result) {
+      cell.append(check);
+      return;
     }
+    const list = node("ul", "check-paths");
+    if (detail.unassigned) {
+      for (const group of result.unassignedGroups ?? []) {
+        const heading = node("li", "check-kind", `${group.name} ${number(group.count)}`);
+        list.append(heading);
+        let shown = 0;
+        for (const folder of group.folders ?? []) {
+          if ((folder.items ?? []).length === 0) continue;
+          list.append(node("li", "check-folder", `${folder.name} ${number(folder.count)}`));
+          for (const item of folder.items) {
+            shown += 1;
+            const pathItem = node("li", "check-item check-deep");
+            pathItem.append(button(item.label, () => post("openPath", { path: item.path }), "link-button"));
+            list.append(pathItem);
+          }
+        }
+        if (group.count > shown) list.append(node("li", "muted check-item", `ほか ${number(group.count - shown)}`));
+      }
+    } else {
+      if ((result.gapsTotal ?? 0) === 0) {
+        list.append(node("li", "mark-good", `漏れ 0${result.checked ? `（確かめた層: ${result.checked}）` : ""}`));
+      }
+      for (const group of result.groups ?? []) {
+        list.append(node("li", "check-kind", `${group.name} ${number(group.count)}${group.action ? ` — ${group.action}` : ""}`));
+        for (const item of group.items ?? []) {
+          const pathItem = node("li", "check-item");
+          if (item.path) pathItem.append(button(item.label, () => post("openPath", { path: item.path }), "link-button"));
+          else pathItem.append(node("span", "", item.label));
+          list.append(pathItem);
+          for (const source of item.from ?? []) {
+            const sourceItem = node("li", "check-item check-deep");
+            sourceItem.append(button(`← ${source.label}`, () => post("openPath", { path: source.path }), "link-button"));
+            list.append(sourceItem);
+          }
+        }
+        if (group.count > (group.items ?? []).length) {
+          list.append(node("li", "muted check-item", `ほか ${number(group.count - group.items.length)}`));
+        }
+      }
+      if (result.unchecked) list.append(node("li", "muted check-kind", `確かめていない: ${result.unchecked}`));
+    }
+    check.append(list);
     cell.append(check);
-    outer.append(cell);
-    return outer;
   }
 
   window.addEventListener("message", (event) => {
@@ -511,13 +542,15 @@
   });
   window.addEventListener("message", (event) => {
     if (event.data?.type !== "checkResult") return;
-    const key = `${event.data.repoId}\0${event.data.unitPath}\0${event.data.patternProfile}`;
-    const empty = { count: 0, paths: [] };
+    const key = event.data.unitPath && event.data.patternProfile
+      ? `${event.data.repoId}\0${event.data.unitPath}\0${event.data.patternProfile}`
+      : `${event.data.repoId}\0unassigned`;
     checkResults.set(key, {
-      indexStale: event.data.indexStale ?? empty,
-      unindexed: event.data.unindexed ?? empty,
-      indexUnsavable: event.data.indexUnsavable ?? empty,
-      gapsTotal: event.data.gapsTotal ?? 0
+      groups: event.data.groups ?? [],
+      gapsTotal: event.data.gapsTotal ?? 0,
+      checked: event.data.checked ?? "",
+      unchecked: event.data.unchecked ?? "",
+      unassignedGroups: event.data.unassignedGroups ?? []
     });
     if (state?.screen === "management") renderManagement();
   });
