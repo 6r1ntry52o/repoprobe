@@ -169,8 +169,9 @@ Each pattern has:
   mirror is not needed. A database without an index otherwise uses
   `checked:["db","files","read"]`; with an index, `index` is added. `total` is the
   sum of `kinds`.
-  `unchecked_kinds` contains `db_build_drift` until binlog comparison is implemented,
-  plus `parse_errors` when no index exists.
+  `unchecked_kinds` contains `db_build_drift` until a repoprobe build has retained
+  lazymsbuild's logger events and profile metadata for comparison, plus `parse_errors`
+  when no index exists.
   Every count is a number of items in that kind, not a percentage or byte count.
   When shards exist but cannot be analysed, `kinds` is `{"index_unreadable":1}`.
   The layers are `mirror`, `db`, `files`, `index`, `read`, and `clangd`; a pattern is
@@ -185,6 +186,7 @@ The short-check gap kinds are:
 | `mirror_stale` | mirror / file | the file was added since sync (`not_in_sync`), or its mirror is missing/older than the source |
 | `reading_estimated` | mirror / file | mixenc has a mirrored `ambiguous-*` judgement and `read_as` is null or unchanged from `judged` |
 | `build_reading_mismatch` | mirror / file | MSVC and clangd would read the source as different encodings |
+| `db_build_drift` | DB / file | a C/C++ source seen in lazymsbuild's latest retained build event was not recorded in the profile DB as a build entry; repeat the build with its logger |
 | `db_stale` | DB / project | lazymsbuild reports a stale project; refresh the database or project |
 | `coverage_short` | DB / file | lazymsbuild lists a file missing from DB coverage; include it in a build |
 | `unbuildable_project` | DB / project | a `builds:true` project has `Makefile` configuration type; provide compilable commands |

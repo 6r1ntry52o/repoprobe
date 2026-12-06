@@ -496,6 +496,14 @@ pub fn check_pattern(
         );
         gaps.kinds
             .insert("parse_errors".to_string(), files.parse_errors.len());
+        if let Some(drift) = pattern.db.as_ref().and_then(|database| {
+            database_build_drift(Path::new(&database.path), pattern.build.as_ref())
+        }) {
+            files.db_build_drift = drift;
+            gaps.kinds
+                .insert("db_build_drift".to_string(), files.db_build_drift.len());
+            gaps.unchecked_kinds.retain(|kind| kind != "db_build_drift");
+        }
         if pattern.db.is_some() {
             gaps.checked = if pattern.index.is_some() {
                 vec![
@@ -1196,6 +1204,10 @@ fn status_repo(
                     (None, None)
                 };
                 let split = profile.profile.split_once('|');
+                let build = builds_file
+                    .builds
+                    .get(&format!("{relative}|{}", profile.profile))
+                    .cloned();
                 let mut index = summarize_index(&database_path, &cache_dir)?;
                 let mut index_analysis = None;
                 if let Some(summary) = index.as_mut()
@@ -1316,6 +1328,14 @@ fn status_repo(
                         ] {
                             gaps.kinds.insert(kind.to_string(), count);
                         }
+                        if let Some(drift) = database_build_drift(&database_path, build.as_ref()) {
+                            layer_files.db_build_drift = drift;
+                            gaps.kinds.insert(
+                                "db_build_drift".to_string(),
+                                layer_files.db_build_drift.len(),
+                            );
+                            gaps.unchecked_kinds.retain(|kind| kind != "db_build_drift");
+                        }
                         gaps.checked = if index.is_some() {
                             ["db", "files", "index", "read"]
                                 .map(str::to_string)
@@ -1348,10 +1368,7 @@ fn status_repo(
                     new: pattern_is_new(settings, &relative, &profile.profile),
                     active: profile.active,
                     db,
-                    build: builds_file
-                        .builds
-                        .get(&format!("{relative}|{}", profile.profile))
-                        .cloned(),
+                    build,
                     files: pattern_files,
                     index,
                     mirror: None,
@@ -2506,6 +2523,23 @@ struct CompileEntry {
     command: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct LazyBuildMeta {
+    entries: BTreeMap<String, LazyBuildMetaEntry>,
+    last_build: Option<LazyBuildMetaLastBuild>,
+}
+
+#[derive(Deserialize)]
+struct LazyBuildMetaEntry {
+    method: String,
+    updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct LazyBuildMetaLastBuild {
+    started_at: String,
+}
+
 fn analyse_compile_entries(
     entries: &[CompileEntry],
     repo: &Path,
@@ -2691,6 +2725,79 @@ fn split_command(command: &str) -> Vec<String> {
         result.push(current);
     }
     result
+}
+
+fn database_build_drift(database: &Path, build: Option<&BuildSummary>) -> Option<Vec<String>> {
+    let build = build?;
+    let folder = database.parent()?;
+    let state = folder.ancestors().nth(3)?;
+    let log = Path::new(&build.log);
+    let events_name = format!("events-{}.jsonl", log.file_stem()?.to_string_lossy());
+    let events_path = state.join("tmp").join(events_name);
+    let meta: LazyBuildMeta = read_json(&folder.join("meta.json")).ok()?;
+    let last_build = meta.last_build?;
+    let events = fs::read_to_string(&events_path).ok()?;
+    let mut sources = BTreeSet::new();
+    let mut malformed = 0;
+    for line in events.lines().filter(|line| !line.trim().is_empty()) {
+        let value: serde_json::Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(_) => {
+                malformed += 1;
+                continue;
+            }
+        };
+        if value.get("t").and_then(serde_json::Value::as_str) != Some("cmd") {
+            continue;
+        }
+        let Some(command) = value.get("cmd").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let args = split_command(command);
+        let compiler = args
+            .first()
+            .map(|arg| Path::new(arg).file_stem().and_then(|stem| stem.to_str()))
+            .flatten()
+            .is_some_and(|stem| {
+                stem.eq_ignore_ascii_case("cl") || stem.eq_ignore_ascii_case("clang-cl")
+            });
+        if !compiler {
+            continue;
+        }
+        let project = value
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .map(Path::new);
+        let directory = project.and_then(Path::parent).unwrap_or_else(|| folder);
+        for arg in &args[1..] {
+            let extension = Path::new(arg)
+                .extension()
+                .and_then(|extension| extension.to_str());
+            if extension.is_some_and(|extension| {
+                ["c", "cc", "cpp", "cxx", "c++"]
+                    .iter()
+                    .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+            }) {
+                sources.insert(path_key(&resolve_path(directory, arg)));
+            }
+        }
+    }
+    if malformed > 0 {
+        eprintln!(
+            "warning: ignored {malformed} unreadable lazymsbuild event line(s) from {}",
+            events_path.display()
+        );
+    }
+    Some(
+        sources
+            .into_iter()
+            .filter(|source| {
+                meta.entries.get(source).is_none_or(|entry| {
+                    entry.method != "build" || entry.updated_at < last_build.started_at
+                })
+            })
+            .collect(),
+    )
 }
 
 fn resolve_path(directory: &Path, value: &str) -> PathBuf {
@@ -3625,6 +3732,80 @@ mod tests {
         .unwrap();
         assert_eq!(files.parse_errors, [display_path(&other)]);
         assert_eq!(files.include_not_found[0].name, "missing.h");
+    }
+
+    #[test]
+    fn build_database_drift_uses_build_logger_entries() {
+        let temp = tempdir().unwrap();
+        let state = temp.path().join("state");
+        let profile = state.join("profiles/XX/Debug_x64");
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(state.join("logs")).unwrap();
+        fs::create_dir_all(state.join("tmp")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let source = repo.join("main.cpp");
+        fs::write(&source, "int main() { return 0; }\n").unwrap();
+        let project = repo.join("Demo.vcxproj");
+        fs::write(&project, "<Project />").unwrap();
+        let database = profile.join("compile_commands.json");
+        fs::write(&database, "[]").unwrap();
+        let log = state.join("logs/20261206-180703.log");
+        fs::write(&log, "build").unwrap();
+        fs::write(
+            state.join("tmp/events-20261206-180703.jsonl"),
+            serde_json::to_string(&serde_json::json!({
+                "t": "cmd",
+                "project": project,
+                "cmd": "cl.exe /c main.cpp"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let build = BuildSummary {
+            state: "succeeded".to_string(),
+            at: "2026-12-06T18:07:04.000+09:00".to_string(),
+            errors: 0,
+            warnings: 0,
+            error: None,
+            log: display_path(&log),
+            job_log: String::new(),
+            job: "job".to_string(),
+            binlog: None,
+        };
+        let meta = |method: &str, updated_at: &str| {
+            serde_json::json!({
+                "entries": {
+                    path_key(&source): {
+                        "method": method,
+                        "updated_at": updated_at
+                    }
+                },
+                "last_build": {
+                    "started_at": "2026-12-06T18:07:03.000+09:00"
+                }
+            })
+        };
+        fs::write(
+            profile.join("meta.json"),
+            serde_json::to_vec(&meta("build", "2026-12-06T18:07:03.100+09:00")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            database_build_drift(&database, Some(&build))
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::write(
+            profile.join("meta.json"),
+            serde_json::to_vec(&meta("design-time", "2026-12-06T18:06:00.000+09:00")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            database_build_drift(&database, Some(&build)).unwrap(),
+            [path_key(&source)]
+        );
     }
 
     fn lazy_profile(name: &str, active: bool) -> LazyProfile {

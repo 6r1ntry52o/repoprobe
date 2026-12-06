@@ -119,7 +119,8 @@ Some gaps require project changes or human decisions:
 - Builds can fail for environmental or source-code reasons.
 - A correct database does not prove that every diagnostic is resolved; it proves that
   the checked translation unit used the expected database.
-- `db_build_drift` and some unchecked analysis layers are not yet fully implemented.
+- Build/DB drift can only be checked while lazymsbuild retains the matching build
+  logger events; after retention or a missing logger, it remains explicitly unchecked.
 
 The agent should report unresolved gaps and reasons rather than silently changing
 policies, source files, or toolchain settings.

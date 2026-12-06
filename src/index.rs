@@ -121,6 +121,8 @@ pub struct CheckFiles {
     pub unindexed: Vec<String>,
     pub index_unsavable: Vec<String>,
     #[serde(default)]
+    pub db_build_drift: Vec<String>,
+    #[serde(default)]
     pub db_stale: Vec<NamedPath>,
     #[serde(default)]
     pub coverage_short: Vec<String>,
