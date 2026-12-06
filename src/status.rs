@@ -349,6 +349,7 @@ pub fn check_pattern(
         return Ok(result);
     }
     let mut files = crate::index::CheckFiles::default();
+    let database_entries = pattern.db.as_ref().map_or(0, |database| database.entries);
     let (mut gaps, analysis) = if let Some(database) = &pattern.db {
         let database_path = PathBuf::from(&database.path);
         let all_settings = all_repo_settings(root)?;
@@ -374,6 +375,7 @@ pub fn check_pattern(
         )?;
         let gaps = crate::index::gaps(
             true,
+            database.entries,
             pattern.index.is_some(),
             analysis.as_ref(),
             pattern
@@ -383,7 +385,7 @@ pub fn check_pattern(
         );
         (gaps, analysis)
     } else {
-        (crate::index::gaps(false, false, None, false), None)
+        (crate::index::gaps(false, 0, false, None, false), None)
     };
     if let Some(analysis) = &analysis {
         files.index_stale = analysis.stale_files.clone();
@@ -410,7 +412,9 @@ pub fn check_pattern(
                     .cloned()
             })
     });
-    if let Some(database_summary) = &pattern.db {
+    if let Some(database_summary) = &pattern.db
+        && database_entries > 0
+    {
         let all_settings = all_repo_settings(root)?;
         let global = global_settings(root)?;
         let cache_dir = root.join("repos").join(&settings.id).join("cache");
@@ -436,43 +440,45 @@ pub fn check_pattern(
         files.unindexed = unindexed;
         files.index_unsavable = index_unsavable;
     }
-    gaps.kinds
-        .insert("db_stale".to_string(), files.db_stale.len());
-    gaps.kinds
-        .insert("coverage_short".to_string(), files.coverage_short.len());
-    gaps.kinds.insert(
-        "unbuildable_project".to_string(),
-        files.unbuildable_project.len(),
-    );
-    gaps.kinds.insert(
-        "missing_generated".to_string(),
-        files.missing_generated.len(),
-    );
-    gaps.kinds
-        .insert("clang_unreadable".to_string(), files.clang_unreadable.len());
-    gaps.kinds.insert(
-        "include_not_found".to_string(),
-        files.include_not_found.len(),
-    );
-    gaps.kinds.insert(
-        "outside_workspace".to_string(),
-        files.outside_workspace.len(),
-    );
-    gaps.kinds
-        .insert("parse_errors".to_string(), files.parse_errors.len());
-    if pattern.db.is_some() {
-        gaps.checked = if pattern.index.is_some() {
-            vec![
-                "db".to_string(),
-                "files".to_string(),
-                "index".to_string(),
-                "read".to_string(),
-            ]
-        } else {
-            vec!["db".to_string(), "files".to_string(), "read".to_string()]
-        };
+    if database_entries > 0 {
+        gaps.kinds
+            .insert("db_stale".to_string(), files.db_stale.len());
+        gaps.kinds
+            .insert("coverage_short".to_string(), files.coverage_short.len());
+        gaps.kinds.insert(
+            "unbuildable_project".to_string(),
+            files.unbuildable_project.len(),
+        );
+        gaps.kinds.insert(
+            "missing_generated".to_string(),
+            files.missing_generated.len(),
+        );
+        gaps.kinds
+            .insert("clang_unreadable".to_string(), files.clang_unreadable.len());
+        gaps.kinds.insert(
+            "include_not_found".to_string(),
+            files.include_not_found.len(),
+        );
+        gaps.kinds.insert(
+            "outside_workspace".to_string(),
+            files.outside_workspace.len(),
+        );
+        gaps.kinds
+            .insert("parse_errors".to_string(), files.parse_errors.len());
+        if pattern.db.is_some() {
+            gaps.checked = if pattern.index.is_some() {
+                vec![
+                    "db".to_string(),
+                    "files".to_string(),
+                    "index".to_string(),
+                    "read".to_string(),
+                ]
+            } else {
+                vec!["db".to_string(), "files".to_string(), "read".to_string()]
+            };
+        }
+        gaps.total = gaps.kinds.values().sum();
     }
-    gaps.total = gaps.kinds.values().sum();
     Ok(crate::index::CheckResult {
         repo: settings.id,
         unit: unit_name,
@@ -1215,13 +1221,16 @@ fn status_repo(
                 let gaps = if policy == Policy::Target {
                     let mut gaps = crate::index::gaps(
                         db.is_some(),
+                        db.as_ref().map_or(0, |database| database.entries),
                         index.is_some(),
                         index_analysis.as_ref(),
                         index
                             .as_ref()
                             .is_some_and(|summary| summary.state == "stale"),
                     );
-                    if let Some(database) = &db {
+                    if let Some(database) = &db
+                        && database.entries > 0
+                    {
                         let report = check_reports.get(&solution.path).and_then(|reports| {
                             reports
                                 .iter()

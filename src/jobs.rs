@@ -41,6 +41,7 @@ struct ResolvedTarget {
     profile: String,
     database: PathBuf,
     database_exists: bool,
+    database_entries: usize,
 }
 
 fn jobs_dir(root: &Path) -> PathBuf {
@@ -137,13 +138,22 @@ fn resolve_target(root: &Path, repo: &str, unit: &str, profile: &str) -> Result<
     };
     let repo_path = PathBuf::from(&settings.path);
     let database = folder.join("compile_commands.json");
+    let database_exists = database.is_file();
+    // A database that cannot be read counts as empty: the database job must still be queueable
+    // to write it again.
+    let database_entries = if database_exists {
+        read_json::<Vec<serde::de::IgnoredAny>>(&database).map_or(0, |entries| entries.len())
+    } else {
+        0
+    };
     Ok(ResolvedTarget {
         repo: settings.id,
         repo_path: settings.path,
         unit: unit_name,
         unit_abs: display_path(&repo_path.join(unit.replace('/', "\\"))),
         profile: profile.to_string(),
-        database_exists: database.is_file(),
+        database_exists,
+        database_entries,
         database,
     })
 }
@@ -280,7 +290,9 @@ pub fn queue_with_created(
     rebuild: bool,
 ) -> Result<(Job, bool)> {
     let target = resolve_target(root, repo, unit, profile)?;
-    if kind == JobKindArg::Index && !target.database_exists && !database_job_pending(root, &target)?
+    if kind == JobKindArg::Index
+        && target.database_entries == 0
+        && !database_job_pending(root, &target)?
     {
         bail!("the pattern has no compilation database; make the database first");
     }
@@ -369,7 +381,7 @@ pub fn switch(
     let mut jobs = Vec::new();
     if prepare && effective_exit_code == 0 {
         let fresh = resolve_target(root, &target.repo, &target.unit, &target.profile)?;
-        let need_database = !fresh.database_exists;
+        let need_database = fresh.database_entries == 0;
         if need_database {
             let (db, created) = queue_resolved(root, JobKindArg::Db, fresh.clone(), false)?;
             if created {
@@ -1021,7 +1033,7 @@ fn execute_job(root: &Path, job: &Job) -> Result<Value> {
 
 fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
     let target = resolve_target(root, &job.repo, &job.unit, &job.profile)?;
-    if !target.database_exists || !target.database.exists() {
+    if !target.database_exists || target.database_entries == 0 {
         bail!("the pattern has no compilation database (the database job failed or was cancelled)");
     }
     let database_modified_ns = system_time_ns(fs::metadata(&target.database)?.modified()?);
@@ -2010,6 +2022,7 @@ mod tests {
             profile: "Debug|x64".to_string(),
             database: PathBuf::from(format!(r"C:\profiles\{repo}\compile_commands.json")),
             database_exists: false,
+            database_entries: 0,
         }
     }
 

@@ -723,6 +723,8 @@ function patternCells(pattern: PatternStatus, unit: UnitStatus, previous?: { uni
     ? { text: "-", mark: "none" }
     : pattern.db === null
       ? { text: "✕ 無し", mark: "bad" }
+      : pattern.db.entries === 0
+        ? { text: `✕ 空 ${formatTime(pattern.db.at)}`, mark: "bad", title: "項目が 0（DB を作り直す）" }
       : {
           text: `${pattern.db.stale_projects > 0 ? "!" : "✓"} ${formatTime(pattern.db.at)}`,
           mark: pattern.db.stale_projects > 0 ? "warning" : "good",

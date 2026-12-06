@@ -161,7 +161,9 @@ Each pattern has:
   result and worker logs, job ID, and optional `.binlog` path. A cancelled build does not
   replace the previous record.
 - `gaps` is `null` for excluded and hidden patterns. Target patterns with no
-  database use `{"checked":["db"],"total":1,"kinds":{"db_missing":1}}`; a database
+  database or with a database containing zero entries use
+  `{"checked":["db"],"total":1,"kinds":{"db_missing":1}}`; the zero-entry database
+  is still reported in `db` with its timestamp and `entries:0`. A database
   without an index uses `checked:["db","files","read"]`; with an index, `index` is
   added. `total` is the sum of `kinds`.
   `unchecked_kinds` contains `db_build_drift` until binlog comparison is implemented,

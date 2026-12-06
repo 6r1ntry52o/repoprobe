@@ -58,6 +58,17 @@ test("management model preserves order, blanks repeated left values, and marks c
   assert.equal(model.headings[4]?.kind, "error");
 });
 
+test("database cells mark empty databases as bad", () => {
+  const empty = structuredClone(status);
+  const database = empty.repos[0]?.units[0]?.patterns[0]?.db;
+  assert.ok(database);
+  database.entries = 0;
+  const cell = managementModel(empty, "C:\\src\\ws\\一番.code-workspace").rows[0]?.cells[6];
+  assert.equal(cell?.text, "✕ 空 12/04 13:27");
+  assert.equal(cell?.mark, "bad");
+  assert.equal(cell?.title, "項目が 0（DB を作り直す）");
+});
+
 test("build cells show last result, failure, no record, and running override", () => {
   const model = managementModel(status, "C:\\src\\ws\\一番.code-workspace");
   assert.equal(model.rows[0]?.cells[5]?.text, "✓ 12/04 13:25");

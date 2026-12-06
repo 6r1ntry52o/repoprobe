@@ -722,11 +722,12 @@ fn modified_ns(time: &SystemTime) -> u128 {
 
 pub fn gaps(
     database_exists: bool,
+    database_entries: usize,
     index_exists: bool,
     analysis: Option<&Analysis>,
     index_stale: bool,
 ) -> GapSummary {
-    if !database_exists {
+    if !database_exists || database_entries == 0 {
         return GapSummary {
             checked: vec!["db".to_string()],
             total: 1,
@@ -920,16 +921,23 @@ mod tests {
 
     #[test]
     fn gap_shapes_cover_db_and_index_presence() {
-        assert_eq!(gaps(false, false, None, false).kinds["db_missing"], 1);
-        assert_eq!(gaps(true, false, None, false).checked, ["db"]);
-        assert_eq!(gaps(true, true, None, false).kinds["index_unreadable"], 1);
+        assert_eq!(gaps(false, 0, false, None, false).kinds["db_missing"], 1);
+        let empty = gaps(true, 0, false, None, false);
+        assert_eq!(empty.checked, ["db"]);
+        assert_eq!(empty.total, 1);
+        assert_eq!(empty.kinds["db_missing"], 1);
+        assert_eq!(gaps(true, 1, false, None, false).checked, ["db"]);
+        assert_eq!(
+            gaps(true, 1, true, None, false).kinds["index_unreadable"],
+            1
+        );
         let analysis = Analysis {
             stale: 2,
             unindexed: 3,
             too_long: 1,
             ..empty_analysis()
         };
-        let gaps = gaps(true, true, Some(&analysis), true);
+        let gaps = gaps(true, 1, true, Some(&analysis), true);
         assert_eq!(gaps.total, 7);
         assert_eq!(gaps.kinds["index_old_database"], 1);
     }
