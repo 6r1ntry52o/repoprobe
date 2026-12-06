@@ -37,6 +37,17 @@ VSIX には `repoprobe.exe`、`lazymsbuild.exe`、`LazyMsBuild.Logger.dll`、`mi
 `repoprobe` を名前だけで呼べます。また `%LOCALAPPDATA%\repoprobe\bin` が同梱のフォルダを
 指すようになり、拡張機能を更新しても同じパスで呼べます。
 
+続けて 1 回だけ、コマンドパレットで **repoprobe: エージェントと git に入れる（MCP・スキル・フック）**
+を実行します（端末なら `repoprobe install`）。次のものが入ります（何度実行しても同じ・
+`repoprobe install --remove` で外れます）:
+
+- MCP の口 `repoprobe mcp`: Claude Code（ユーザーの階層）・Copilot CLI（`~/.copilot/mcp-config.json`）・
+  VS Code（ユーザーの `mcp.json`）。書き換えるファイルは控えを残します
+- エージェント向けの手順（スキル）: `~/.claude/skills/repoprobe`・`~/.copilot/skills/repoprobe`
+- git のフック: 登録したリポ（`.sln`/`.slnx` のある git の根）で、ブランチの切り替え・merge・
+  rebase の後に、裏で DB・写し・索引を直します（既にあるフックは先に呼びます。
+  `repoprobe hooks uninstall <リポ>` で外せます）
+
 ## 3. まとめて用意する（ボタン 1 つ）
 
 1. 対象のリポジトリを `.code-workspace` として開きます。
@@ -109,7 +120,21 @@ Copilot CLI など端末だけのエージェントも、同じ CLI と `--json`
 あれば、`prepare` が Copilot CLI の clangd（LSP）も設定するので、その後は Copilot CLI が
 clangd で参照や定義を引けます。
 
-用意ができたら、エージェントは clangd で解析します（VS Code では参照・定義・呼び出し階層
+用意ができたら、エージェントは repoprobe の MCP の道具で解析します（2 で入れた場合）。
+`find_symbol`・`definition`・`references`・`call_hierarchy`・`type_hierarchy`・`outline`・
+`search` などが、どのリポのどのパターン（`Debug|x64` など）でも、エディタのパターンを替えずに
+答えます。答えの先頭に「漏れ」の行（`gaps 0 (complete)` など）が付き、`references` は文字列の
+検索で見つかったほかの行も理由つきで出し、仮想関数は基底経由の呼び出しも集めます。
+索引を作っている途中は答えずに `incomplete` と返します。
+
+頼み方の例:
+
+```text
+repoprobe の道具で、リポ ○○ の XX.sln Release|x64 で、Engine::Init を呼んでいる所を全部
+（基底クラス経由も）file:line で挙げて。漏れの行も添えて。
+```
+
+MCP の口が無いエージェントは、clangd で解析します（VS Code では参照・定義・呼び出し階層
 などのエディタの機能、Copilot CLI では LSP）。
 
 ## 5. 結果の読み方
@@ -187,6 +212,13 @@ repoprobe check REPO_ID Demo.sln "Debug|x64" --json
 | `no_mirror` | 写しが無いか、検査するファイルが写しにありません | `repoprobe mirror REPO --wait` |
 
 ## 7. よくある状態
+
+### 手入れ（自動）
+
+`repoprobe fix` が、DB の作り直し・写し・索引をまとめて走らせ、残った漏れを「AI が解ける（ai）」
+「人の手が要る（human）」に分けて返します。git のフック・登録したワークスペースを開いた時
+（設定 `repoprobe.autoFix`）・頼んだ DB とビルドの後・エージェントのセッションの始めに、
+裏で自動で走ります。
 
 ### clangd が見つからない（`tools.clangd` が `null`）
 

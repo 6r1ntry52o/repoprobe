@@ -36,6 +36,11 @@ When a user asks to install repoprobe and make their repositories analysable:
    code --install-extension $vsix --force
    ```
 
+   Then, once, run `repoprobe install` (the CLI below, or the command **repoprobe: Install for
+   Agents and Git**): it registers the MCP server `repoprobe mcp` for Claude Code, Copilot CLI and
+   VS Code, puts the agent skill in `~/.claude/skills` and `~/.copilot/skills`, and the git hooks
+   in the registered repositories. A new agent session then has the repoprobe tools.
+
 2. In VS Code's agent mode, call the tool `repoprobe_prepare` (the extension contributes it,
    with `repoprobe_status` and `repoprobe_check`). Without the tools (the window has not been
    reloaded since the install, or another agent), run the CLI:
@@ -57,8 +62,10 @@ When a user asks to install repoprobe and make their repositories analysable:
    `settings` (each changed file and the copy of its old content) and `next` to the user.
    `restart_clangd: true` means clangd must restart ("clangd: Restart language server", or reload
    the window); the extension's command and tool restart it themselves.
-4. Then analyse with clangd: VS Code's language features (references, definitions, call
-   hierarchy) or Copilot CLI's LSP (`~/.copilot/lsp-config.json`, which `prepare` sets up when
+4. Then analyse through the repoprobe MCP tools (`find_symbol`, `definition`, `references`,
+   `call_hierarchy`, `type_hierarchy`, `outline`, `search`; any repository and pattern, each answer
+   with its gap line; see [`docs/ai-agent.md`](docs/ai-agent.md)), or with clangd: VS Code's
+   language features (references, definitions, call hierarchy) or Copilot CLI's LSP (`~/.copilot/lsp-config.json`, which `prepare` sets up when
    `~/.copilot` exists). Each repository's database is chosen by file path, so every folder of a
    multi-root workspace gets its own.
 5. Do not change build settings, source encodings or repoprobe policies (hidden/excluded,

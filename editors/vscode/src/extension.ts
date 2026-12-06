@@ -1027,6 +1027,50 @@ async function chooseJobToCancel(): Promise<void> {
   }
 }
 
+interface InstallReport {
+  items: { part: string; target: string; state: string; detail?: string }[];
+  next: string[];
+}
+
+/** `repoprobe install`: the MCP server and the skill for the agents, and the git hooks. */
+async function installForAgents(): Promise<void> {
+  if (!vscode.workspace.isTrusted) {
+    await vscode.window.showErrorMessage(vscode.l10n.t("repoprobe will not run in an untrusted workspace."));
+    return;
+  }
+  const configured = vscode.workspace.getConfiguration(ROOT).get<string>("path", "");
+  const cli = resolveCli(configured, extensionContext.extensionPath);
+  const channel = output();
+  channel.appendLine("> repoprobe install --json");
+  let stdout = "";
+  try {
+    stdout = (await execFileAsync(cli.path, ["install", "--json"], {
+      env: cliEnvironment(extensionContext.extensionPath, cli.bundled),
+      timeout: 120_000,
+      windowsHide: true
+    })).stdout;
+  } catch (error) {
+    // Exit code 3 when an item failed: the report is still on stdout.
+    stdout = (error as { stdout?: string }).stdout ?? "";
+    if (!stdout.trim()) {
+      await vscode.window.showErrorMessage(`${vscode.l10n.t("Could not run repoprobe.")} ${(error as Error).message}`);
+      return;
+    }
+  }
+  const report = JSON.parse(stdout) as InstallReport;
+  for (const item of report.items) {
+    channel.appendLine(`${item.part}\t${item.state}\t${item.target}${item.detail ? `\t${item.detail}` : ""}`);
+  }
+  for (const line of report.next) channel.appendLine(`next\t${line}`);
+  const failed = report.items.filter((item) => item.state === "failed").length;
+  const show = vscode.l10n.t("Show Output");
+  const choice = failed > 0
+    ? await vscode.window.showWarningMessage(vscode.l10n.t("repoprobe install: {0} failed. See the output (repoprobe).", failed), show)
+    : await vscode.window.showInformationMessage(
+      vscode.l10n.t("repoprobe is installed for the agents (MCP server, skill) and Git (hooks). A new agent session uses it."), show);
+  if (choice === show) channel.show(true);
+}
+
 /**
  * The automatic upkeep when a registered workspace opens: `repoprobe fix` in the background
  * (database, mirror, index; it returns at once and its jobs show in the jobs bar).
@@ -1101,6 +1145,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand(`${ROOT}.makeIndex`, () => operateCurrentPattern("index")),
     vscode.commands.registerCommand(`${ROOT}.cancelJob`, chooseJobToCancel),
     vscode.commands.registerCommand(`${ROOT}.prepareWorkspace`, prepareWorkspace),
+    vscode.commands.registerCommand(`${ROOT}.installForAgents`, installForAgents),
     vscode.window.onDidChangeActiveTextEditor(() => { void updateStatusBar(); }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => { void refreshAll(); }),
     statusBar

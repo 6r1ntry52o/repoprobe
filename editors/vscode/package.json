@@ -2,7 +2,7 @@
   "name": "repoprobe",
   "displayName": "%extension.displayName%",
   "description": "%extension.description%",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "publisher": "6r1ntry52o",
   "license": "MIT OR Apache-2.0",
   "engines": {
@@ -23,6 +23,11 @@
         "title": "%command.prepareWorkspace%",
         "category": "repoprobe",
         "icon": "$(tools)"
+      },
+      {
+        "command": "repoprobe.installForAgents",
+        "title": "%command.installForAgents%",
+        "category": "repoprobe"
       },
       {
         "command": "repoprobe.openWorkspaces",

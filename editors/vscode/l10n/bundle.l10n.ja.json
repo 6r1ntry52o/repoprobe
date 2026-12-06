@@ -103,5 +103,8 @@
   "repoprobe registers {0}, makes each repository's compile database (building when generated files are missing), mirrors files clangd cannot read as they are, indexes, and puts the clangd settings right (a copy of each changed file is kept).": "repoprobe が {0} を登録し、各リポの DB を作り（生成物が無ければビルド）、clangd がそのままでは読めないファイルを写し、索引を作り、clangd の設定を直します（変えたファイルは控えを残します）。",
   "Puts repoprobe, lazymsbuild and mixenc on PATH": "repoprobe・lazymsbuild・mixenc を PATH に入れる",
   "Install": "入れる",
-  "VS Code's clangd extension is not installed. Install it so that the editor and Copilot use clangd?": "VS Code の clangd 拡張機能が入っていません。エディタと Copilot が clangd を使うように入れますか？"
+  "VS Code's clangd extension is not installed. Install it so that the editor and Copilot use clangd?": "VS Code の clangd 拡張機能が入っていません。エディタと Copilot が clangd を使うように入れますか？",
+  "repoprobe is installed for the agents (MCP server, skill) and Git (hooks). A new agent session uses it.": "repoprobe をエージェント（MCP・スキル）と git（フック）に入れました。新しいエージェントのセッションから使えます。",
+  "repoprobe install: {0} failed. See the output (repoprobe).": "repoprobe install: {0} 件が失敗しました。出力（repoprobe）を見てください。",
+  "Show Output": "出力を表示"
 }
