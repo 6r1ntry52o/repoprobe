@@ -8,11 +8,13 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use twox_hash::XxHash3_64;
 
 const CACHE_VERSION: u32 = 1;
 const XXH3_VERSION: u32 = 20;
+static DIGEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
@@ -518,9 +520,24 @@ pub fn analyse(
             });
         }
     }
+    // A database translation unit the index holds but the disk no longer has (deleted, or a
+    // generated file cleaned away) leaves its symbols in clangd's answers: stale, missing. One
+    // the index never held (generated, not built yet) is the DB layer's.
+    for path in translation_units {
+        if !path.is_file() && by_path.contains_key(&path_key(path)) {
+            stale += 1;
+            stale_files.push(StaleFile {
+                path: display_path(path),
+                reason: "missing".to_string(),
+            });
+        }
+    }
     if digest_dirty {
-        digest_cache.format_version = FORMAT_VERSION;
-        write_json_atomic_if_changed(&cache_dir.join("index-digests.json"), &digest_cache)?;
+        let _cache_lock = DIGEST_CACHE_LOCK.lock().expect("digest cache lock");
+        let mut merged = load_digest_cache(cache_dir);
+        merged.files.extend(digest_cache.files);
+        merged.format_version = FORMAT_VERSION;
+        write_json_atomic_if_changed(&cache_dir.join("index-digests.json"), &merged)?;
     }
     stale_files.sort_by(|a, b| a.path.cmp(&b.path));
     unindexed_files.sort_unstable();
@@ -1081,9 +1098,10 @@ mod tests {
         assert_eq!(scan().matched, 1);
         fs::remove_file(&main).unwrap();
         let missing = scan();
-        // A missing database translation unit belongs to the DB layer, not index S.
+        // Indexed before and gone now: stale (missing), outside the analysed files.
         assert_eq!(missing.analysed, 0);
-        assert!(missing.stale_files.is_empty());
+        assert_eq!(missing.stale, 1);
+        assert_eq!(missing.stale_files[0].reason, "missing");
     }
 
     #[test]

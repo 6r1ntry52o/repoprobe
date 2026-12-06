@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -140,6 +141,30 @@ struct PreparedLayer {
 }
 
 type MirrorTranslationUnits = BTreeMap<String, (String, Vec<String>)>;
+
+struct PatternComputation {
+    status: PatternStatus,
+    analysed_files: BTreeSet<String>,
+    mirror_input: Option<(String, (Vec<PathBuf>, MirrorTranslationUnits))>,
+    short_check: Option<(String, crate::index::CheckResult)>,
+    dependencies: LayerDependencies,
+}
+
+struct PatternContext<'a> {
+    solution_path: &'a str,
+    settings: &'a RepoSettings,
+    all_settings: &'a [RepoSettings],
+    global: &'a GlobalSettings,
+    builds: &'a BuildsFile,
+    check_reports: &'a BTreeMap<String, Vec<CheckReport>>,
+    repo: &'a Path,
+    cache_dir: &'a Path,
+    idl_stems: &'a BTreeSet<String>,
+    prepared_layers: &'a BTreeMap<String, PreparedLayer>,
+    refresh: bool,
+}
+
+static DATABASE_CACHE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 struct DiscoveredFiles {
@@ -965,7 +990,7 @@ fn prepare_layer_scans(
     global: &GlobalSettings,
     cache_dir: &Path,
 ) -> Result<BTreeMap<String, PreparedLayer>> {
-    let mut prepared_input = BTreeMap::new();
+    let mut databases = BTreeSet::new();
     let Some(lazy) = lazy else {
         return Ok(BTreeMap::new());
     };
@@ -987,11 +1012,20 @@ fn prepare_layer_scans(
                 continue;
             }
             let database = Path::new(&profile.folder).join("compile_commands.json");
-            let key = display_path(&database);
-            if prepared_input.contains_key(&key) || !database.is_file() {
+            if !database.is_file() {
                 continue;
             }
-            let entries: Vec<CompileEntry> = serde_json::from_slice(&fs::read(&database)?)?;
+            databases.insert(display_path(&database));
+        }
+    }
+    if databases.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let prepared_input = databases
+        .into_par_iter()
+        .map(|key| {
+            let database = Path::new(&key);
+            let entries: Vec<CompileEntry> = serde_json::from_slice(&fs::read(database)?)?;
             let translation_units = entries
                 .iter()
                 .filter_map(|entry| {
@@ -1013,12 +1047,13 @@ fn prepare_layer_scans(
                     )
                 })
                 .collect::<Vec<_>>();
-            prepared_input.insert(key, (entries, translation_units));
-        }
-    }
-    if prepared_input.is_empty() {
-        return Ok(BTreeMap::new());
-    }
+            Ok::<_, anyhow::Error>((key, entries, translation_units))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let prepared_input = prepared_input
+        .into_iter()
+        .map(|(key, entries, units)| (key, (entries, units)))
+        .collect::<BTreeMap<String, (Vec<CompileEntry>, Vec<_>)>>();
     let groups = prepared_input
         .values()
         .map(|(_, units)| units.clone())
@@ -1033,6 +1068,245 @@ fn prepare_layer_scans(
         .zip(scans)
         .map(|((key, (entries, _)), scan)| (key, PreparedLayer { entries, scan }))
         .collect())
+}
+
+fn compute_pattern(
+    profile: LazyProfile,
+    relative: &str,
+    context: PatternContext<'_>,
+) -> Result<PatternComputation> {
+    let PatternContext {
+        solution_path,
+        settings,
+        all_settings,
+        global,
+        builds,
+        check_reports,
+        repo,
+        cache_dir,
+        idl_stems,
+        prepared_layers,
+        refresh,
+    } = context;
+    let (policy, reason) = effective_policy(settings, relative, Some(&profile.profile));
+    let database_path = Path::new(&profile.folder).join("compile_commands.json");
+    let prepared = prepared_layers.get(&display_path(&database_path));
+    let (db, mut pattern_files) = if profile.database_exists && database_path.exists() {
+        let summary = if let Some(prepared) = prepared {
+            summarize_database_entries(
+                &database_path,
+                &prepared.entries,
+                repo,
+                all_settings,
+                global,
+                cache_dir,
+                refresh,
+            )?
+        } else {
+            summarize_database(
+                &database_path,
+                repo,
+                all_settings,
+                global,
+                cache_dir,
+                refresh,
+            )?
+        };
+        (
+            Some(DatabaseSummary {
+                at: profile
+                    .updated_at
+                    .clone()
+                    .unwrap_or_else(|| metadata_time(&database_path).unwrap_or_default()),
+                entries: profile.entries,
+                coverage: [profile.coverage.covered, profile.coverage.total],
+                stale_projects: profile.stale,
+                path: display_path(&database_path),
+            }),
+            Some(summary),
+        )
+    } else {
+        (None, None)
+    };
+    let build = builds
+        .builds
+        .get(&format!("{relative}|{}", profile.profile))
+        .cloned();
+    let mut index = summarize_index(&database_path, cache_dir)?;
+    let mut index_analysis = None;
+    if let Some(summary) = index.as_mut()
+        && pattern_files.is_some()
+    {
+        let sdk_env = program_files_roots();
+        let translation_units = prepared.map_or_else(
+            || database_translation_units(&database_path, repo),
+            |prepared| {
+                Ok(database_translation_units_from_entries(
+                    &prepared.entries,
+                    repo,
+                ))
+            },
+        );
+        let analysis = translation_units.and_then(|translation_units| {
+            crate::index::analyse(
+                &database_path,
+                cache_dir,
+                repo,
+                &translation_units,
+                |file| classify_outside_with_sdk(file, repo, all_settings, global, &sdk_env),
+            )
+        });
+        let analysis = match analysis {
+            Ok(Some(analysis)) => Some(analysis),
+            Ok(None) => {
+                summary.error = Some("no shard could be read".to_string());
+                None
+            }
+            Err(error) => {
+                summary.error = Some(format!("{error:#}"));
+                None
+            }
+        };
+        if let Some(analysis) = analysis {
+            summary.analysed = analysis.analysed;
+            summary.inside = analysis.inside;
+            summary.registered = analysis.registered;
+            summary.other = analysis.other;
+            summary.translation_units = analysis.translation_units;
+            summary.headers = analysis.headers;
+            summary.matched = analysis.matched;
+            summary.stale = analysis.stale;
+            summary.unindexed = analysis.unindexed;
+            summary.too_long = analysis.too_long;
+            summary.had_errors = analysis.had_errors;
+            summary.digest_mode = analysis.digest_mode.to_string();
+            summary.version = analysis.version;
+            summary.unreadable_shards = analysis.unreadable_shards;
+            index_analysis = Some(analysis);
+            if let Some(files) = pattern_files.as_mut() {
+                files.read = Some(summary.headers);
+            }
+        }
+    }
+    let key = check_cache_key(relative, &profile.profile);
+    let mut analysed_files = BTreeSet::new();
+    let mut mirror_input = None;
+    let mut short_check = None;
+    let mut dependencies = LayerDependencies::default();
+    let gaps = if policy == Policy::Target {
+        let mut gaps = crate::index::gaps(
+            db.is_some(),
+            db.as_ref().map_or(0, |database| database.entries),
+            index.is_some(),
+            index_analysis.as_ref(),
+            index
+                .as_ref()
+                .is_some_and(|summary| summary.state == "stale"),
+        );
+        if let Some(database) = &db
+            && database.entries > 0
+        {
+            let report = check_reports.get(solution_path).and_then(|reports| {
+                reports
+                    .iter()
+                    .find(|report| report.profile == profile.profile)
+            });
+            let (mut layer_files, layer_analysed, layer_dependencies) = layered_files(
+                Path::new(&database.path),
+                LayerCheckContext {
+                    repo,
+                    idl_stems,
+                    cache_dir,
+                    all_settings,
+                    global,
+                    analysis: index_analysis.as_ref(),
+                    report,
+                    prepared,
+                },
+            )?;
+            if let Some(analysis) = &index_analysis {
+                layer_files.index_stale = analysis.stale_files.clone();
+                layer_files.unindexed = analysis.unindexed_files.clone();
+                layer_files.index_unsavable = analysis.unsavable_files.clone();
+            }
+            analysed_files = layer_analysed;
+            mirror_input = Some((
+                key.clone(),
+                mirror_pattern_inputs(
+                    Path::new(&database.path),
+                    prepared,
+                    repo,
+                    all_settings,
+                    global,
+                    cache_dir,
+                )?,
+            ));
+            dependencies = layer_dependencies;
+            for (kind, count) in [
+                ("db_stale", layer_files.db_stale.len()),
+                ("coverage_short", layer_files.coverage_short.len()),
+                ("unbuildable_project", layer_files.unbuildable_project.len()),
+                ("missing_generated", layer_files.missing_generated.len()),
+                ("include_not_found", layer_files.include_not_found.len()),
+                ("outside_workspace", layer_files.outside_workspace.len()),
+                ("clang_unreadable", layer_files.clang_unreadable.len()),
+                ("parse_errors", layer_files.parse_errors.len()),
+            ] {
+                gaps.kinds.insert(kind.to_string(), count);
+            }
+            if let Some(drift) = database_build_drift(&database_path, build.as_ref()) {
+                layer_files.db_build_drift = drift;
+                gaps.kinds.insert(
+                    "db_build_drift".to_string(),
+                    layer_files.db_build_drift.len(),
+                );
+                gaps.unchecked_kinds.retain(|kind| kind != "db_build_drift");
+            }
+            gaps.checked = if index.is_some() {
+                ["db", "files", "index", "read"]
+                    .map(str::to_string)
+                    .to_vec()
+            } else {
+                ["db", "files", "read"].map(str::to_string).to_vec()
+            };
+            gaps.total = gaps.kinds.values().sum();
+            short_check = Some((
+                key,
+                crate::index::CheckResult {
+                    repo: settings.id.clone(),
+                    unit: relative.to_string(),
+                    profile: profile.profile.clone(),
+                    gaps: gaps.clone(),
+                    files: layer_files,
+                },
+            ));
+        }
+        Some(serde_json::to_value(gaps)?)
+    } else {
+        None
+    };
+    let split = profile.profile.split_once('|');
+    Ok(PatternComputation {
+        status: PatternStatus {
+            configuration: split.map(|x| x.0).unwrap_or(&profile.profile).to_string(),
+            platform: split.map(|x| x.1).unwrap_or_default().to_string(),
+            profile: profile.profile.clone(),
+            policy,
+            reason,
+            new: pattern_is_new(settings, relative, &profile.profile),
+            active: profile.active,
+            db,
+            build,
+            files: pattern_files,
+            index,
+            mirror: None,
+            gaps,
+        },
+        analysed_files,
+        mirror_input,
+        short_check,
+        dependencies,
+    })
 }
 
 fn status_repo(
@@ -1180,206 +1454,40 @@ fn status_repo(
                 .map(|profile| format!("{relative}|{}", profile.profile))
                 .collect::<Vec<_>>();
             let (unit_policy, unit_reason) = effective_policy(settings, &relative, None);
-            let mut patterns = Vec::new();
-            for profile in solution.profiles {
-                let (policy, reason) =
-                    effective_policy(settings, &relative, Some(&profile.profile));
-                let database_path = Path::new(&profile.folder).join("compile_commands.json");
-                let (db, mut pattern_files) = if profile.database_exists && database_path.exists() {
-                    let summary = summarize_database(
-                        &database_path,
-                        &path,
-                        all_settings,
-                        &global,
-                        &cache_dir,
-                        refresh,
-                    )?;
-                    (
-                        Some(DatabaseSummary {
-                            at: profile.updated_at.clone().unwrap_or_else(|| {
-                                metadata_time(&database_path).unwrap_or_default()
-                            }),
-                            entries: profile.entries,
-                            coverage: [profile.coverage.covered, profile.coverage.total],
-                            stale_projects: profile.stale,
-                            path: display_path(&database_path),
-                        }),
-                        Some(summary),
-                    )
-                } else {
-                    (None, None)
-                };
-                let split = profile.profile.split_once('|');
-                let build = builds_file
-                    .builds
-                    .get(&format!("{relative}|{}", profile.profile))
-                    .cloned();
-                let mut index = summarize_index(&database_path, &cache_dir)?;
-                let mut index_analysis = None;
-                if let Some(summary) = index.as_mut()
-                    && pattern_files.is_some()
-                {
-                    let sdk_env = program_files_roots();
-                    // A broken index is a gap of this pattern (index_unreadable), not a failure
-                    // of the whole status.
-                    let analysis = database_translation_units(&database_path, &path).and_then(
-                        |translation_units| {
-                            crate::index::analyse(
-                                &database_path,
-                                &cache_dir,
-                                &path,
-                                &translation_units,
-                                |file| {
-                                    classify_outside_with_sdk(
-                                        file,
-                                        &path,
-                                        all_settings,
-                                        &global,
-                                        &sdk_env,
-                                    )
-                                },
-                            )
+            let pattern_work = solution
+                .profiles
+                .into_par_iter()
+                .map(|profile| {
+                    compute_pattern(
+                        profile,
+                        &relative,
+                        PatternContext {
+                            solution_path: &solution.path,
+                            settings,
+                            all_settings,
+                            global: &global,
+                            builds: &builds_file,
+                            check_reports: &check_reports,
+                            repo: &path,
+                            cache_dir: &cache_dir,
+                            idl_stems: &idl_stems,
+                            prepared_layers: &prepared_layers,
+                            refresh,
                         },
-                    );
-                    let analysis = match analysis {
-                        Ok(Some(analysis)) => Some(analysis),
-                        Ok(None) => {
-                            summary.error = Some("no shard could be read".to_string());
-                            None
-                        }
-                        Err(error) => {
-                            summary.error = Some(format!("{error:#}"));
-                            None
-                        }
-                    };
-                    if let Some(analysis) = analysis {
-                        summary.analysed = analysis.analysed;
-                        summary.inside = analysis.inside;
-                        summary.registered = analysis.registered;
-                        summary.other = analysis.other;
-                        summary.translation_units = analysis.translation_units;
-                        summary.headers = analysis.headers;
-                        summary.matched = analysis.matched;
-                        summary.stale = analysis.stale;
-                        summary.unindexed = analysis.unindexed;
-                        summary.too_long = analysis.too_long;
-                        summary.had_errors = analysis.had_errors;
-                        summary.digest_mode = analysis.digest_mode.to_string();
-                        summary.version = analysis.version;
-                        summary.unreadable_shards = analysis.unreadable_shards;
-                        index_analysis = Some(analysis);
-                        if let Some(files) = pattern_files.as_mut() {
-                            files.read = Some(summary.headers);
-                        }
-                    }
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut patterns = Vec::with_capacity(pattern_work.len());
+            for work in pattern_work {
+                patterns.push(work.status);
+                repository_analysed_files.extend(work.analysed_files);
+                if let Some((key, input)) = work.mirror_input {
+                    mirror_inputs.insert(key, input);
                 }
-                let gaps = if policy == Policy::Target {
-                    let mut gaps = crate::index::gaps(
-                        db.is_some(),
-                        db.as_ref().map_or(0, |database| database.entries),
-                        index.is_some(),
-                        index_analysis.as_ref(),
-                        index
-                            .as_ref()
-                            .is_some_and(|summary| summary.state == "stale"),
-                    );
-                    if let Some(database) = &db
-                        && database.entries > 0
-                    {
-                        let report = check_reports.get(&solution.path).and_then(|reports| {
-                            reports
-                                .iter()
-                                .find(|report| report.profile == profile.profile)
-                        });
-                        let (mut layer_files, analysed_files, dependencies) = layered_files(
-                            Path::new(&database.path),
-                            LayerCheckContext {
-                                repo: &path,
-                                idl_stems: &idl_stems,
-                                cache_dir: &cache_dir,
-                                all_settings,
-                                global: &global,
-                                analysis: index_analysis.as_ref(),
-                                report,
-                                prepared: prepared_layers.get(&database.path),
-                            },
-                        )?;
-                        if let Some(analysis) = &index_analysis {
-                            layer_files.index_stale = analysis.stale_files.clone();
-                            layer_files.unindexed = analysis.unindexed_files.clone();
-                            layer_files.index_unsavable = analysis.unsavable_files.clone();
-                        }
-                        repository_analysed_files.extend(analysed_files);
-                        mirror_inputs.insert(
-                            check_cache_key(&relative, &profile.profile),
-                            mirror_pattern_inputs(
-                                Path::new(&database.path),
-                                prepared_layers.get(&database.path),
-                                &path,
-                                all_settings,
-                                &global,
-                                &cache_dir,
-                            )?,
-                        );
-                        merge_layer_dependencies(&mut short_dependencies, dependencies);
-                        for (kind, count) in [
-                            ("db_stale", layer_files.db_stale.len()),
-                            ("coverage_short", layer_files.coverage_short.len()),
-                            ("unbuildable_project", layer_files.unbuildable_project.len()),
-                            ("missing_generated", layer_files.missing_generated.len()),
-                            ("include_not_found", layer_files.include_not_found.len()),
-                            ("outside_workspace", layer_files.outside_workspace.len()),
-                            ("clang_unreadable", layer_files.clang_unreadable.len()),
-                            ("parse_errors", layer_files.parse_errors.len()),
-                        ] {
-                            gaps.kinds.insert(kind.to_string(), count);
-                        }
-                        if let Some(drift) = database_build_drift(&database_path, build.as_ref()) {
-                            layer_files.db_build_drift = drift;
-                            gaps.kinds.insert(
-                                "db_build_drift".to_string(),
-                                layer_files.db_build_drift.len(),
-                            );
-                            gaps.unchecked_kinds.retain(|kind| kind != "db_build_drift");
-                        }
-                        gaps.checked = if index.is_some() {
-                            ["db", "files", "index", "read"]
-                                .map(str::to_string)
-                                .to_vec()
-                        } else {
-                            ["db", "files", "read"].map(str::to_string).to_vec()
-                        };
-                        gaps.total = gaps.kinds.values().sum();
-                        short_checks.insert(
-                            check_cache_key(&relative, &profile.profile),
-                            crate::index::CheckResult {
-                                repo: settings.id.clone(),
-                                unit: relative.clone(),
-                                profile: profile.profile.clone(),
-                                gaps: gaps.clone(),
-                                files: layer_files,
-                            },
-                        );
-                    }
-                    Some(serde_json::to_value(gaps)?)
-                } else {
-                    None
-                };
-                patterns.push(PatternStatus {
-                    configuration: split.map(|x| x.0).unwrap_or(&profile.profile).to_string(),
-                    platform: split.map(|x| x.1).unwrap_or_default().to_string(),
-                    profile: profile.profile.clone(),
-                    policy,
-                    reason,
-                    new: pattern_is_new(settings, &relative, &profile.profile),
-                    active: profile.active,
-                    db,
-                    build,
-                    files: pattern_files,
-                    index,
-                    mirror: None,
-                    gaps,
-                });
+                if let Some((key, check)) = work.short_check {
+                    short_checks.insert(key, check);
+                }
+                merge_layer_dependencies(&mut short_dependencies, work.dependencies);
             }
             let unit_new = !settings.seen.contains(&relative)
                 && !key.iter().any(|pattern| settings.seen.contains(pattern));
@@ -1408,15 +1516,21 @@ fn status_repo(
     mirror_candidates.dedup_by(|left, right| path_key(left) == path_key(right));
     let mirror_state =
         crate::mirror::repo_mirror(root, &settings.id, &path, &mirror_candidates, &cache_dir)?;
-    for (key, (files, translation_units)) in &mirror_inputs {
-        let gaps = crate::mirror::gap_for_pattern(
-            &mirror_state,
-            &path,
-            files,
-            translation_units,
-            &cache_dir,
-        )?;
-        if let Some(check) = short_checks.get_mut(key) {
+    let mirror_gaps = mirror_inputs
+        .par_iter()
+        .map(|(key, (files, translation_units))| {
+            crate::mirror::gap_for_pattern(
+                &mirror_state,
+                &path,
+                files,
+                translation_units,
+                &cache_dir,
+            )
+            .map(|gaps| (key.clone(), gaps))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (key, gaps) in mirror_gaps {
+        if let Some(check) = short_checks.get_mut(&key) {
             check.files.mirror_missing = gaps.mirror_missing;
             check.files.mirror_stale = gaps.mirror_stale;
             check.files.reading_estimated = gaps.reading_estimated;
@@ -1930,17 +2044,21 @@ fn hash_optional_file_fingerprint(hasher: &mut Sha256, path: &Path) -> Result<()
 
 fn database_translation_units(database: &Path, repo: &Path) -> Result<Vec<PathBuf>> {
     let entries: Vec<CompileEntry> = serde_json::from_slice(&fs::read(database)?)?;
+    Ok(database_translation_units_from_entries(&entries, repo))
+}
+
+fn database_translation_units_from_entries(entries: &[CompileEntry], repo: &Path) -> Vec<PathBuf> {
     let mut files = BTreeMap::new();
     for entry in entries {
         let directory = if Path::new(&entry.directory).is_absolute() {
-            PathBuf::from(entry.directory)
+            PathBuf::from(&entry.directory)
         } else {
-            repo.join(entry.directory)
+            repo.join(&entry.directory)
         };
         let file = resolve_path(&directory, &entry.file);
         files.insert(path_key(&file), file);
     }
-    Ok(files.into_values().collect())
+    files.into_values().collect()
 }
 
 fn discover_files(path: &Path) -> Result<DiscoveredFiles> {
@@ -2248,7 +2366,7 @@ fn lazy_checks(
                     .any(|candidate| extension.eq_ignore_ascii_case(candidate))
                 })
         }) {
-            hash_file_fingerprint(&mut hasher, file)?;
+            hasher.update(display_path(file));
         }
         for profile in solutions
             .iter()
@@ -2486,6 +2604,28 @@ fn summarize_database(
     cache_dir: &Path,
     refresh: bool,
 ) -> Result<PatternFiles> {
+    let entries: Vec<CompileEntry> = serde_json::from_slice(&fs::read(database)?)?;
+    summarize_database_entries(
+        database,
+        &entries,
+        repo,
+        all_settings,
+        global,
+        cache_dir,
+        refresh,
+    )
+}
+
+fn summarize_database_entries(
+    database: &Path,
+    entries: &[CompileEntry],
+    repo: &Path,
+    all_settings: &[RepoSettings],
+    global: &GlobalSettings,
+    cache_dir: &Path,
+    refresh: bool,
+) -> Result<PatternFiles> {
+    let _cache_lock = DATABASE_CACHE_LOCK.lock().expect("database cache lock");
     let metadata = fs::metadata(database)?;
     let modified = modified_ns(&metadata.modified()?);
     let key = display_path(database);
@@ -2504,8 +2644,7 @@ fn summarize_database(
     {
         return Ok(old.files.clone());
     }
-    let entries: Vec<CompileEntry> = serde_json::from_slice(&fs::read(database)?)?;
-    let (files, repository_files) = analyse_compile_entries(&entries, repo, all_settings, global);
+    let (files, repository_files) = analyse_compile_entries(entries, repo, all_settings, global);
     let mut cache = cache;
     cache.format_version = FORMAT_VERSION;
     cache.files.insert(

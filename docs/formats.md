@@ -191,7 +191,7 @@ The short-check gap kinds are:
 | `coverage_short` | DB / file | lazymsbuild lists a file missing from DB coverage; include it in a build |
 | `unbuildable_project` | DB / project | a `builds:true` project has `Makefile` configuration type; provide compilable commands |
 | `missing_generated` | DB / unique name | a missing DB translation unit or generated include/import; run its generation step |
-| `index_stale` | index / file | an indexed source differs from disk; reindex it |
+| `index_stale` | index / file | an indexed file differs from disk (`changed`), cannot be read (`unreadable`), or is gone (`missing`, also a database translation unit the index held); reindex it, or remake the database when a translation unit is gone |
 | `unindexed` | index / file | a reachable existing file has no shard; index it |
 | `index_unsavable` | index / file | clangd cannot save the long shard filename; shorten or rename it |
 | `index_old_database` | index / pattern | the index predates the current database; reindex |

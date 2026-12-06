@@ -643,7 +643,10 @@ fn cache_key(inputs: CacheInputs<'_>) -> Result<String> {
         hash_path(&mut hasher, path, false)?;
     }
     hash_path(&mut hasher, expected, true)?;
-    hash_path(&mut hasher, file, true)?;
+    // Which database clangd loads does not depend on the file's contents: only its path and
+    // whether it is there (editing the first translation unit must not run clangd again).
+    hasher.update(display_path(file).as_bytes());
+    hasher.update([u8::from(file.is_file())]);
     hash_path(&mut hasher, &repo.join(".clangd"), true)?;
     if let Some(mirror) = mirror {
         hash_path(&mut hasher, &mirror.join(".clangd"), true)?;
