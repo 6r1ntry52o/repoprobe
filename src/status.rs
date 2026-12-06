@@ -137,6 +137,8 @@ struct PreparedLayer {
     scan: crate::include_scan::IncludeScan,
 }
 
+type MirrorTranslationUnits = BTreeMap<String, (String, Vec<String>)>;
+
 #[derive(Clone)]
 struct DiscoveredFiles {
     files: Vec<PathBuf>,
@@ -1070,6 +1072,7 @@ fn status_repo(
         lazy.as_ref(),
         &old_short_cache.dependencies,
         &cache_dir,
+        &crate::mirror::config_path(root, &settings.id),
     );
     if !refresh
         && !short_key.is_empty()
@@ -1104,6 +1107,7 @@ fn status_repo(
     let prepared_layers = prepare_layer_scans(lazy.as_ref(), &path, settings, &global, &cache_dir)?;
     let mut units = Vec::new();
     let mut repository_analysed_files = BTreeSet::new();
+    let mut mirror_inputs = BTreeMap::new();
     let mut short_checks = BTreeMap::new();
     let mut short_dependencies = LayerDependencies::default();
     if let Some(lazy_status) = lazy {
@@ -1255,6 +1259,17 @@ fn status_repo(
                             layer_files.index_unsavable = analysis.unsavable_files.clone();
                         }
                         repository_analysed_files.extend(analysed_files);
+                        mirror_inputs.insert(
+                            check_cache_key(&relative, &profile.profile),
+                            mirror_pattern_inputs(
+                                Path::new(&database.path),
+                                prepared_layers.get(&database.path),
+                                &path,
+                                all_settings,
+                                &global,
+                                &cache_dir,
+                            )?,
+                        );
                         merge_layer_dependencies(&mut short_dependencies, dependencies);
                         for (kind, count) in [
                             ("db_stale", layer_files.db_stale.len()),
@@ -1323,6 +1338,60 @@ fn status_repo(
         }
     }
 
+    let mut mirror_candidates = classes
+        .iter()
+        .filter(|(file, class)| {
+            class == "cpp" && skip_globs.matching(&slash_relative(&path, file)).is_none()
+        })
+        .map(|(file, _)| file.clone())
+        .collect::<Vec<_>>();
+    for (files, _) in mirror_inputs.values() {
+        mirror_candidates.extend(files.clone());
+    }
+    mirror_candidates.sort();
+    mirror_candidates.dedup_by(|left, right| path_key(left) == path_key(right));
+    let mirror_state =
+        crate::mirror::repo_mirror(root, &settings.id, &path, &mirror_candidates, &cache_dir)?;
+    for (key, (files, translation_units)) in &mirror_inputs {
+        let gaps = crate::mirror::gap_for_pattern(
+            &mirror_state,
+            &path,
+            files,
+            translation_units,
+            &cache_dir,
+        )?;
+        if let Some(check) = short_checks.get_mut(key) {
+            check.files.mirror_missing = gaps.mirror_missing;
+            check.files.mirror_stale = gaps.mirror_stale;
+            check.files.reading_estimated = gaps.reading_estimated;
+            check.files.build_reading_mismatch = gaps.build_reading_mismatch;
+            for (kind, count) in [
+                ("mirror_missing", check.files.mirror_missing.len()),
+                ("mirror_stale", check.files.mirror_stale.len()),
+                ("reading_estimated", check.files.reading_estimated.len()),
+                (
+                    "build_reading_mismatch",
+                    check.files.build_reading_mismatch.len(),
+                ),
+            ] {
+                check.gaps.kinds.insert(kind.to_string(), count);
+            }
+            if !check.gaps.checked.iter().any(|layer| layer == "mirror") {
+                check.gaps.checked.insert(0, "mirror".to_string());
+            }
+            check.gaps.total = check.gaps.kinds.values().sum();
+            if let Some(unit) = units.iter_mut().find(|unit| unit.path == check.unit)
+                && let Some(pattern) = unit
+                    .patterns
+                    .iter_mut()
+                    .find(|pattern| pattern.profile == check.profile)
+                && let Some(gap) = pattern.gaps.as_mut()
+            {
+                *gap = serde_json::to_value(&check.gaps)?;
+            }
+        }
+    }
+
     let assignment = calculate_assignments(
         &path,
         &classes,
@@ -1352,6 +1421,7 @@ fn status_repo(
         unassigned: assignment.unassigned.clone(),
         skipped_units,
         units,
+        mirror: Some(mirror_state.summary),
     };
     let repository = assignment_to_repository_check(&status, &assignment, &settings.id);
     let dependencies: ShortCheckDependencies = short_dependencies.into();
@@ -1362,6 +1432,7 @@ fn status_repo(
         lazy_for_cache.as_ref(),
         &dependencies,
         &cache_dir,
+        &crate::mirror::config_path(root, &settings.id),
     );
     write_short_check(
         &short_cache_file,
@@ -1374,6 +1445,96 @@ fn status_repo(
         },
     );
     Ok(status)
+}
+
+fn mirror_pattern_inputs(
+    database: &Path,
+    prepared: Option<&PreparedLayer>,
+    repo: &Path,
+    all_settings: &[RepoSettings],
+    global: &GlobalSettings,
+    cache_dir: &Path,
+) -> Result<(Vec<PathBuf>, MirrorTranslationUnits)> {
+    let owned_entries: Vec<CompileEntry>;
+    let entries = if let Some(prepared) = prepared {
+        &prepared.entries
+    } else {
+        owned_entries = serde_json::from_slice(&fs::read(database)?)?;
+        &owned_entries
+    };
+    let units = entries
+        .iter()
+        .filter_map(|entry| {
+            let directory = if Path::new(&entry.directory).is_absolute() {
+                PathBuf::from(&entry.directory)
+            } else {
+                repo.join(&entry.directory)
+            };
+            let file = resolve_path(&directory, &entry.file);
+            file.is_file().then(|| {
+                crate::include_scan::TranslationUnit::new(
+                    file,
+                    directory,
+                    entry
+                        .arguments
+                        .clone()
+                        .unwrap_or_else(|| split_command(entry.command.as_deref().unwrap_or_default())),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    let scan = if let Some(prepared) = prepared {
+        prepared.scan.clone()
+    } else {
+        crate::include_scan::scan_include_closure(&[repo.to_path_buf()], &units, cache_dir)?
+    };
+    let sdk_env = program_files_roots();
+    let mut files = scan
+        .analysed_files
+        .iter()
+        .filter(|file| {
+            !matches!(
+                classify_outside_with_sdk(file, repo, all_settings, global, &sdk_env).as_str(),
+                "toolchain" | "sdk"
+            )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    files.extend(
+        units
+            .iter()
+            .map(|unit| unit.file.clone())
+            .filter(|file| {
+                !matches!(
+                    classify_outside_with_sdk(file, repo, all_settings, global, &sdk_env).as_str(),
+                    "toolchain" | "sdk"
+                )
+            }),
+    );
+    files.sort();
+    files.dedup_by(|left, right| path_key(left) == path_key(right));
+    let mut translation_units = BTreeMap::new();
+    for unit in &units {
+        translation_units.insert(
+            path_key(&unit.file),
+            (
+                display_path(&unit.file),
+                unit.arguments.clone(),
+            ),
+        );
+    }
+    for unit in &scan.translation_units {
+        let reading = translation_units
+            .get(&path_key(&unit.translation_unit))
+            .cloned()
+            .unwrap_or_else(|| (display_path(&unit.translation_unit), Vec::new()));
+        for file in &unit.files {
+            translation_units
+                .entry(path_key(file))
+                .or_insert_with(|| reading.clone());
+        }
+    }
+    Ok((files, translation_units))
 }
 
 struct AssignmentContext<'a> {
@@ -1616,6 +1777,7 @@ fn short_check_key(
     lazy: Option<&LazyStatus>,
     dependencies: &ShortCheckDependencies,
     cache_dir: &Path,
+    mixenc_config: &Path,
 ) -> String {
     let calculate = || -> Result<String> {
         let mut hasher = Sha256::new();
@@ -1630,6 +1792,15 @@ fn short_check_key(
                 hasher.update(file.class);
             }
         }
+        hash_optional_file_fingerprint(
+            &mut hasher,
+            &cache_dir.join("encodings.json"),
+        )?;
+        hasher.update(crate::mirror::mixenc_state_key(mixenc_config)?);
+        hash_optional_file_fingerprint(
+            &mut hasher,
+            &cache_dir.join("mixenc-files.json"),
+        )?;
         if let Ok(cache) = read_json::<LazyCache>(&cache_dir.join("lazymsbuild.json")) {
             hasher.update(cache.key);
             hasher.update(cache.database_key);
@@ -3453,6 +3624,7 @@ mod tests {
                 new: false,
                 patterns: vec![pattern("Debug|x64", true), pattern("Release|x64", false)],
             }],
+            mirror: None,
         };
         // The person switched to Release|x64 since the cache was written.
         let lazy = LazyStatus {

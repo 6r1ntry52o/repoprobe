@@ -269,6 +269,8 @@ pub struct RepoStatus {
     pub unassigned: UnassignedSummary,
     pub skipped_units: Vec<SkippedUnit>,
     pub units: Vec<UnitStatus>,
+    #[serde(default)]
+    pub mirror: Option<crate::mirror::MirrorSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -317,6 +319,7 @@ pub enum JobKind {
     Db,
     Build,
     Index,
+    Mirror,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

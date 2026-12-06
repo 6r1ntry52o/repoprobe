@@ -337,20 +337,33 @@ fn replace_file(source: &Path, destination: &Path) -> Result<()> {
         .collect();
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    // SAFETY: both buffers are NUL-terminated and remain alive for the call.
-    let result = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if result == 0 {
-        return Err(anyhow!(
-            "cannot atomically replace {}: {}",
-            String::from_utf16_lossy(&destination[..destination.len() - 1]),
-            std::io::Error::last_os_error()
-        ));
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    for attempt in 0..=20 {
+        // SAFETY: both buffers are NUL-terminated and remain alive for the call.
+        let result = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result != 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        let retry = matches!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        );
+        if !retry || attempt == 20 {
+            return Err(anyhow!(
+                "cannot atomically replace {}: {}",
+                String::from_utf16_lossy(&destination[..destination.len() - 1]),
+                error
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     Ok(())
 }

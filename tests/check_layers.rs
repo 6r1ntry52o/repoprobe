@@ -203,8 +203,13 @@ throw "unexpected arguments: $joined"
         let pattern = &first["repos"][0]["units"][0]["patterns"][0];
         assert_eq!(
             pattern["gaps"]["checked"],
-            serde_json::json!(["db", "files", "read"])
+            serde_json::json!(["mirror", "db", "files", "read"])
         );
+        assert_eq!(pattern["gaps"]["kinds"]["mirror_missing"], 0);
+        assert_eq!(pattern["gaps"]["kinds"]["mirror_stale"], 0);
+        assert_eq!(pattern["gaps"]["kinds"]["reading_estimated"], 0);
+        assert_eq!(pattern["gaps"]["kinds"]["build_reading_mismatch"], 0);
+        assert_eq!(first["repos"][0]["mirror"]["needed"], false);
         assert_eq!(pattern["gaps"]["kinds"]["db_stale"], 1);
         assert_eq!(pattern["gaps"]["kinds"]["coverage_short"], 1);
         assert_eq!(pattern["gaps"]["kinds"]["unbuildable_project"], 1);
@@ -269,6 +274,183 @@ throw "unexpected arguments: $joined"
         assert_eq!(
             resolved["repos"][0]["units"][0]["patterns"][0]["gaps"]["kinds"]["include_not_found"],
             0
+        );
+    }
+
+    #[test]
+    fn status_and_check_report_all_mirror_gap_kinds() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let profile = temp.path().join("profile");
+        let outside = temp.path().join("outside");
+        let mirror_root = temp.path().join("mirror/repo");
+        for path in [&repo, &profile, &outside, &mirror_root] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let solution = repo.join("Demo.sln");
+        let main = repo.join("main.cpp");
+        let estimated = repo.join("estimated.h");
+        let unicode = repo.join("unicode.h");
+        let new_header = repo.join("new.h");
+        let outside_header = outside.join("outside.h");
+        fs::write(&solution, b"").unwrap();
+        fs::write(
+            &main,
+            b"#include \"estimated.h\"\n#include \"unicode.h\"\n#include \"new.h\"\n#include <outside.h>\n// \x82\xa0\n",
+        )
+        .unwrap();
+        fs::write(&estimated, b"// \x82\xa0\n").unwrap();
+        fs::write(&unicode, "// 日本語\n").unwrap();
+        fs::write(&outside_header, b"// ascii\n").unwrap();
+        fs::write(
+            mirror_root.join("estimated.h"),
+            fs::read(&estimated).unwrap(),
+        )
+        .unwrap();
+        fs::write(mirror_root.join("unicode.h"), fs::read(&unicode).unwrap()).unwrap();
+        fs::create_dir_all(mirror_root.join(".mixenc")).unwrap();
+        fs::write(mirror_root.join(".mixenc/index.json"), b"index").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        fs::write(&new_header, b"// new\n").unwrap();
+        let database = profile.join("compile_commands.json");
+        fs::write(
+            &database,
+            serde_json::to_vec(&serde_json::json!([{
+                "directory": repo.to_string_lossy(),
+                "file": main.to_string_lossy(),
+                "arguments": [format!("/I{}", outside.to_string_lossy())]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let status_file = temp.path().join("status.json");
+        fs::write(
+            &status_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "solutions": [{
+                    "path": solution,
+                    "profiles": [{
+                        "profile": "Debug|x64",
+                        "active": false,
+                        "database_exists": true,
+                        "entries": 1,
+                        "coverage": {"covered": 1, "total": 1},
+                        "folder": profile
+                    }]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let report_file = temp.path().join("report.json");
+        fs::write(
+            &report_file,
+            br#"[{"profile":"Debug|x64","database_exists":true,"coverage":{"covered":1,"total":1,"missing":[]},"stale":[],"unreadable":{},"projects":[]}]"#,
+        )
+        .unwrap();
+        let script = temp.path().join("fake-tools.ps1");
+        fs::write(
+            &script,
+            r#"
+if ($args -contains '--version') { 'fake'; exit 0 }
+if ($args -contains 'status') { Get-Content -Raw $env:REPOPROBE_FAKE_STATUS; exit 0 }
+if ($args -contains 'check') { Get-Content -Raw $env:REPOPROBE_FAKE_REPORT; exit 0 }
+if ($args -contains 'path') { 'null'; exit 0 }
+if ($args -contains 'files') { Get-Content -Raw $env:REPOPROBE_FAKE_FILES; exit 0 }
+if ($args -contains 'where') { ConvertTo-Json -Compress @{mirror=$env:REPOPROBE_FAKE_MIRROR}; exit 0 }
+throw "unexpected: $args"
+"#,
+        )
+        .unwrap();
+        let tool = temp.path().join("fake-tool.cmd");
+        fs::write(
+            &tool,
+            format!(
+                "@powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                script.display()
+            ),
+        )
+        .unwrap();
+        let workspace = temp.path().join("workspace.code-workspace");
+        fs::write(&workspace, br#"{"folders":[{"path":"repo"}]}"#).unwrap();
+        let home = temp.path().join("home");
+        let files_json = temp.path().join("files.json");
+        let invoke = |args: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_repoprobe"));
+            command
+                .env("REPOPROBE_HOME", &home)
+                .env("REPOPROBE_LAZYMSBUILD", &tool)
+                .env("REPOPROBE_MIXENC", &tool)
+                .env("REPOPROBE_FAKE_STATUS", &status_file)
+                .env("REPOPROBE_FAKE_REPORT", &report_file)
+                .env("REPOPROBE_FAKE_FILES", &files_json)
+                .env("REPOPROBE_FAKE_MIRROR", &mirror_root)
+                .args(args);
+            command.output().unwrap()
+        };
+        assert!(
+            invoke(&["workspace", "add", workspace.to_str().unwrap()])
+                .status
+                .success()
+        );
+        let initial = json(invoke(&["status", "--json"]));
+        let id = initial["repos"][0]["id"].as_str().unwrap();
+        fs::create_dir_all(home.join("settings")).unwrap();
+        fs::write(
+            home.join("settings").join(format!("{id}.mixenc.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "format_version": 1,
+                "mirror": temp.path().join("mirror"),
+                "repos": [{"path": repo}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &files_json,
+            serde_json::to_vec(&serde_json::json!({
+                "files": [
+                    {"path": main, "repo": "repo", "external": false, "judged": "broken", "read_as": null, "mirrored": false, "problem": {"kind":"skipped"}, "readonly": false, "major": null},
+                    {"path": estimated, "repo": "repo", "external": false, "judged": "ambiguous-utf8-cp932", "read_as": null, "mirrored": true, "problem": null, "readonly": false, "major": "cp932"},
+                    {"path": unicode, "repo": "repo", "external": false, "judged": "utf8", "read_as": null, "mirrored": true, "problem": null, "readonly": false, "major": "utf8"}
+                ],
+                "roots": [repo]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let status = json(invoke(&["status", "--json", "--refresh"]));
+        let pattern = &status["repos"][0]["units"][0]["patterns"][0];
+        for kind in [
+            "mirror_missing",
+            "mirror_stale",
+            "reading_estimated",
+            "build_reading_mismatch",
+        ] {
+            assert_eq!(pattern["gaps"]["kinds"][kind], 1, "{kind}");
+        }
+        assert_eq!(status["repos"][0]["mirror"]["needed"], true);
+        assert_eq!(status["repos"][0]["mirror"]["non_utf8"], 2);
+        let detail = json(invoke(&["check", id, "Demo.sln", "Debug|x64", "--json"]));
+        assert_eq!(detail["files"]["mirror_missing"][0]["reason"], "skipped");
+        assert_eq!(
+            detail["files"]["mirror_stale"][0]["path"].as_str(),
+            Some(new_header.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            detail["files"]["reading_estimated"][0]["path"].as_str(),
+            Some(estimated.to_string_lossy().as_ref())
+        );
+        let mismatch = &detail["files"]["build_reading_mismatch"][0];
+        assert_eq!(
+            mismatch["path"].as_str(),
+            Some(unicode.to_string_lossy().as_ref())
+        );
+        assert_eq!(mismatch["msvc"], "cp932");
+        assert_eq!(mismatch["clangd"], "utf8");
+        assert_eq!(
+            mismatch["translation_unit"].as_str(),
+            Some(main.to_string_lossy().as_ref())
         );
     }
 }

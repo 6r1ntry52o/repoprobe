@@ -528,3 +528,69 @@ fn failed_json_state_overrides_zero_job_exit() {
     assert_eq!(job["result"]["state"], "failed");
     assert_eq!(job["result"]["exit_code"], 0);
 }
+
+#[test]
+fn mirror_job_registers_and_accepts_sync_exit_one() {
+    let fixture = Fixture::new();
+    let calls = fixture._temp.path().join("mixenc-calls.log");
+    let script = fixture._temp.path().join("fake-mixenc.ps1");
+    fs::write(
+        &script,
+        r#"
+($args -join ' ') | Add-Content -Encoding utf8 $env:REPOPROBE_FAKE_MIXENC_CALLS
+("lazy=" + $env:MIXENC_LAZYMSBUILD) | Add-Content -Encoding utf8 $env:REPOPROBE_FAKE_MIXENC_CALLS
+if ($args -contains 'register') { exit 0 }
+if ($args -contains 'sync') {
+  Write-Output '{"repos":[{"name":"repo","roots":[{"files":2,"written":1,"removed":0,"repaired":0,"not_mirrored":[{"path":"x.cpp","problem":{"kind":"undecided"}}]}]}]}'
+  exit 1
+}
+throw "unexpected mixenc command"
+"#,
+    )
+    .unwrap();
+    let mixenc = fixture._temp.path().join("fake-mixenc.cmd");
+    fs::write(
+        &mixenc,
+        format!(
+            "@powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+    let output = fixture
+        .command()
+        .env("REPOPROBE_MIXENC", &mixenc)
+        .env("REPOPROBE_FAKE_MIXENC_CALLS", &calls)
+        .args(["mirror", "repo", "--rebuild", "--wait", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let job: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(job["state"], "succeeded");
+    assert_eq!(job["kind"], "mirror");
+    assert_eq!(job["unit"], "");
+    assert_eq!(job["profile"], "");
+    assert_eq!(job["result"]["exit_code"], 1);
+    assert_eq!(job["result"]["written"], 1);
+    assert_eq!(job["result"]["undecided"], 1);
+    let calls = fs::read_to_string(calls).unwrap();
+    assert!(calls.lines().any(|line| line.contains("register")));
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.contains("sync") && line.contains("--rebuild"))
+    );
+    assert!(calls.lines().any(|line| {
+        line.strip_prefix("lazy=")
+            .is_some_and(|path| path == fixture.lazy.to_string_lossy())
+    }));
+    let config = fixture.home.join("settings/repo.mixenc.json");
+    let config: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert_eq!(config["format_version"], 1);
+    assert_eq!(config["repos"][0]["path"].as_str().unwrap(), fixture.repo.to_string_lossy());
+    assert!(config["mirror"].as_str().unwrap().ends_with(r"repos\repo\mirror"));
+}

@@ -2,6 +2,7 @@ pub mod include_scan;
 pub mod index;
 pub mod jobs;
 pub mod lsp;
+pub mod mirror;
 pub mod model;
 mod process;
 pub mod status;

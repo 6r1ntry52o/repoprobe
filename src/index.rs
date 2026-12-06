@@ -136,6 +136,14 @@ pub struct CheckFiles {
     pub clang_unreadable: Vec<UnreadableProblem>,
     #[serde(default)]
     pub parse_errors: Vec<String>,
+    #[serde(default)]
+    pub mirror_missing: Vec<crate::mirror::MirrorGap>,
+    #[serde(default)]
+    pub mirror_stale: Vec<crate::mirror::MirrorGap>,
+    #[serde(default)]
+    pub reading_estimated: Vec<crate::mirror::MirrorGap>,
+    #[serde(default)]
+    pub build_reading_mismatch: Vec<crate::mirror::MirrorGap>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

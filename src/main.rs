@@ -50,6 +50,8 @@ enum Command {
     Build(OperationArgs),
     /// Queue clangd background indexing.
     Index(OperationArgs),
+    /// Queue mirror synchronization.
+    Mirror(MirrorArgs),
     /// List jobs.
     Jobs(JobsArgs),
     /// Cancel jobs.
@@ -160,6 +162,17 @@ struct OperationArgs {
 }
 
 #[derive(Debug, Args)]
+struct MirrorArgs {
+    repo: String,
+    #[arg(long)]
+    rebuild: bool,
+    #[arg(long)]
+    wait: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct JobsArgs {
     #[arg(long)]
     all: bool,
@@ -229,6 +242,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Db(args) => operation_command(&root, jobs::JobKindArg::Db, args),
         Command::Build(args) => operation_command(&root, jobs::JobKindArg::Build, args),
         Command::Index(args) => operation_command(&root, jobs::JobKindArg::Index, args),
+        Command::Mirror(args) => mirror_command(&root, args),
         Command::Jobs(args) => jobs_command(&root, args),
         Command::Cancel(args) => cancel_command(&root, args),
         Command::JobWorker { job_id } => {
@@ -313,6 +327,37 @@ fn check_command(root: &Path, args: CheckArgs) -> Result<()> {
                 .map(|item| item.path.clone())
                 .collect(),
             "parse_errors" => result.files.parse_errors.clone(),
+            "mirror_missing" => result
+                .files
+                .mirror_missing
+                .iter()
+                .map(|item| format!("{} ({})", item.path, item.reason))
+                .collect(),
+            "mirror_stale" => result
+                .files
+                .mirror_stale
+                .iter()
+                .map(|item| format!("{} ({})", item.path, item.reason))
+                .collect(),
+            "reading_estimated" => result
+                .files
+                .reading_estimated
+                .iter()
+                .map(|item| format!("{} ({})", item.path, item.reason))
+                .collect(),
+            "build_reading_mismatch" => result
+                .files
+                .build_reading_mismatch
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{} ({} -> {})",
+                        item.path,
+                        item.msvc.as_deref().unwrap_or_default(),
+                        item.clangd.as_deref().unwrap_or_default()
+                    )
+                })
+                .collect(),
             _ => Vec::new(),
         };
         for path in paths.into_iter().take(20) {
@@ -347,6 +392,34 @@ fn operation_command(root: &Path, kind: jobs::JobKindArg, args: OperationArgs) -
         &args.profile,
         args.rebuild,
     )?;
+    if args.wait {
+        let outcome = jobs::wait_job(root, &job.id, created)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&outcome.job)?);
+        } else {
+            println!("{}", jobs::job_line(&outcome.job));
+        }
+        if outcome.cancelled {
+            std::process::exit(130);
+        }
+        if outcome.job.state == repoprobe::model::JobState::Failed {
+            bail!("{}", outcome.job.error.unwrap_or_default());
+        }
+    } else {
+        if created {
+            jobs::spawn_worker(root, &job.id)?;
+        }
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&job)?);
+        } else {
+            println!("{}", job.id);
+        }
+    }
+    Ok(())
+}
+
+fn mirror_command(root: &Path, args: MirrorArgs) -> Result<()> {
+    let (job, created) = jobs::queue_mirror_with_created(root, &args.repo, args.rebuild)?;
     if args.wait {
         let outcome = jobs::wait_job(root, &job.id, created)?;
         if args.json {

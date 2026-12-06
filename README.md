@@ -5,13 +5,13 @@ repository in a VS Code workspace, and to know whether clangd can analyse them w
 
 Stage 1a implements the local ledger and `status --json`: it discovers registered
 repositories and solution profiles, records policies, and reports lazymsbuild databases,
-outside-repository inputs, clangd indexes, skipped units, and file counts. It does not yet
-build, mirror, or repair missing inputs.
+outside-repository inputs, mirror/read gaps, clangd indexes, skipped units, and file counts.
 
 Windows is the primary platform; the CLI also compiles and runs on Linux. Configuration and
 caches are local. `REPOPROBE_HOME` selects the local state home, and
 `REPOPROBE_LAZYMSBUILD` selects the `lazymsbuild` executable; without it, a `lazymsbuild.exe` next to
 `repoprobe.exe` is used before the one on `PATH` (a folder holding repoprobe with the parts it was tested with).
+`REPOPROBE_MIXENC` similarly selects `mixenc`.
 
 ## Commands
 
@@ -25,6 +25,7 @@ repoprobe skip REPO GLOB [--remove]
 repoprobe ack REPO
 repoprobe repo move ID NEW_PATH
 repoprobe status [--workspace FILE.code-workspace] [--json] [--refresh]
+repoprobe mirror REPO [--rebuild] [--wait] [--json]
 repoprobe orphans [--delete ID]
 ```
 

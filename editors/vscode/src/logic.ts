@@ -56,7 +56,7 @@ export interface BuildSummary {
 }
 
 export type JobState = "queued" | "running" | "succeeded" | "failed" | "cancelled";
-export type JobKind = "db" | "build" | "index";
+export type JobKind = "db" | "build" | "index" | "mirror";
 
 export interface Job {
   format_version: number;
@@ -138,6 +138,7 @@ export interface RepoStatus {
   unassigned?: UnassignedSummary | null;
   skipped_units: Array<{ path: string; reason: string }>;
   units: UnitStatus[];
+  mirror?: unknown | null;
 }
 
 export interface WorkspaceFolder {

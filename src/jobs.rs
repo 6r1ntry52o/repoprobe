@@ -25,6 +25,7 @@ pub enum JobKindArg {
     Db,
     Build,
     Index,
+    Mirror,
 }
 
 pub struct WaitOutcome {
@@ -182,6 +183,7 @@ fn kind_value(kind: JobKindArg) -> JobKind {
         JobKindArg::Db => JobKind::Db,
         JobKindArg::Build => JobKind::Build,
         JobKindArg::Index => JobKind::Index,
+        JobKindArg::Mirror => JobKind::Mirror,
     }
 }
 
@@ -297,6 +299,29 @@ pub fn queue_with_created(
         bail!("the pattern has no compilation database; make the database first");
     }
     queue_resolved(root, kind, target, rebuild)
+}
+
+pub fn queue_mirror_with_created(
+    root: &Path,
+    repo: &str,
+    rebuild: bool,
+) -> Result<(Job, bool)> {
+    let settings = resolve_setting(root, repo)?;
+    queue_resolved(
+        root,
+        JobKindArg::Mirror,
+        ResolvedTarget {
+            repo: settings.id.clone(),
+            repo_path: settings.path.clone(),
+            unit: String::new(),
+            unit_abs: String::new(),
+            profile: String::new(),
+            database: PathBuf::new(),
+            database_exists: false,
+            database_entries: 0,
+        },
+        rebuild,
+    )
 }
 
 fn database_job_pending(root: &Path, target: &ResolvedTarget) -> Result<bool> {
@@ -1028,6 +1053,7 @@ fn execute_job(root: &Path, job: &Job) -> Result<Value> {
     match job.kind {
         JobKind::Db | JobKind::Build => execute_lazy_job(root, job),
         JobKind::Index => execute_index_job(root, job),
+        JobKind::Mirror => execute_mirror_job(root, job),
     }
 }
 
@@ -1573,18 +1599,144 @@ fn system_time_ns(time: SystemTime) -> u128 {
         .as_nanos()
 }
 
+fn execute_mirror_job(root: &Path, job: &Job) -> Result<Value> {
+    let repo = Path::new(&job.repo_path);
+    let (config, _) = crate::mirror::create_mixenc_config(root, &job.repo, repo)?;
+    let executable = crate::mirror::mixenc_executable();
+    let lazymsbuild = lazymsbuild_executable();
+    let mut register = command(&executable);
+    register
+        .arg("register")
+        .arg(&config)
+        .env("MIXENC_LAZYMSBUILD", &lazymsbuild)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let register_output = run_child(root, job, &mut register, false)?;
+    append_log(root, &job.id, &String::from_utf8_lossy(&register_output.1))?;
+    append_log(root, &job.id, &String::from_utf8_lossy(&register_output.2))?;
+    if !register_output.0.success() {
+        bail!(
+            "mixenc register failed: {}",
+            String::from_utf8_lossy(&register_output.2).trim()
+        );
+    }
+    let mut sync = command(&executable);
+    sync.arg("--config")
+        .arg(&config)
+        .arg("--json")
+        .arg("sync")
+        .env("MIXENC_LAZYMSBUILD", &lazymsbuild)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if job.rebuild {
+        sync.arg("--rebuild");
+    }
+    let (status, stdout, stderr) = run_child(root, job, &mut sync, false)?;
+    append_log(root, &job.id, &String::from_utf8_lossy(&stdout))?;
+    append_log(root, &job.id, &String::from_utf8_lossy(&stderr))?;
+    let exit_code = status.code().unwrap_or(2);
+    let json: Value = serde_json::from_slice(&stdout).unwrap_or_else(|_| json!({}));
+    let problem_counts = mixenc_problem_counts(&json);
+    let files = mixenc_sync_number(&json, "files");
+    let mut result = json!({
+        "exit_code": exit_code,
+        "written": mixenc_sync_number(&json, "written"),
+        "removed": mixenc_sync_number(&json, "removed"),
+        "repaired": mixenc_sync_number(&json, "repaired"),
+        "files": files,
+        "mirrored": files.saturating_sub(problem_counts.0),
+        "failed": problem_counts.1,
+        "undecided": problem_counts.2,
+        "skipped": problem_counts.3
+    });
+    if !matches!(exit_code, 0 | 1) {
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        let error = json
+            .get("error")
+            .and_then(Value::as_str)
+            .or_else(|| stderr_text.lines().find(|line| !line.trim().is_empty()))
+            .unwrap_or("mixenc sync failed");
+        result["error"] = Value::String(error.to_string());
+        let mut failed = job.clone();
+        failed.result = Some(result);
+        failed.error = Some(error.to_string());
+        save_job(root, &failed)?;
+        bail!("{error}");
+    }
+    Ok(result)
+}
+
+fn mixenc_sync_number(value: &Value, key: &str) -> u64 {
+    match value {
+        Value::Object(object) => object
+            .get(key)
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            + object
+                .values()
+                .map(|child| mixenc_sync_number(child, key))
+                .sum::<u64>(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| mixenc_sync_number(item, key))
+            .sum(),
+        _ => 0,
+    }
+}
+
+fn mixenc_problem_counts(value: &Value) -> (u64, u64, u64, u64) {
+    fn visit(
+        value: &Value,
+        total: &mut u64,
+        failed: &mut u64,
+        undecided: &mut u64,
+        skipped: &mut u64,
+    ) {
+        if let Some(kind) = value
+            .get("problem")
+            .and_then(|value| value.get("kind"))
+            .and_then(Value::as_str)
+        {
+            *total += 1;
+            match kind {
+                "undecided" => *undecided += 1,
+                "skipped" => *skipped += 1,
+                _ => *failed += 1,
+            }
+        }
+        match value {
+            Value::Array(items) => items
+                .iter()
+                .for_each(|item| visit(item, total, failed, undecided, skipped)),
+            Value::Object(object) => object
+                .values()
+                .for_each(|item| visit(item, total, failed, undecided, skipped)),
+            _ => {}
+        }
+    }
+    let (mut total, mut failed, mut undecided, mut skipped) = (0, 0, 0, 0);
+    visit(
+        value,
+        &mut total,
+        &mut failed,
+        &mut undecided,
+        &mut skipped,
+    );
+    (total, failed, undecided, skipped)
+}
+
 fn execute_lazy_job(root: &Path, job: &Job) -> Result<Value> {
     let mut job = job.clone();
     let executable = lazymsbuild_executable();
     let operation = match job.kind {
         JobKind::Db => "sync",
         JobKind::Build => "build",
-        JobKind::Index => unreachable!(),
+        JobKind::Index | JobKind::Mirror => unreachable!(),
     };
     let operation_name = match job.kind {
         JobKind::Db => "database",
         JobKind::Build => "build",
-        JobKind::Index => unreachable!(),
+        JobKind::Index | JobKind::Mirror => unreachable!(),
     };
     let mut command = command(executable);
     command
@@ -1600,6 +1752,7 @@ fn execute_lazy_job(root: &Path, job: &Job) -> Result<Value> {
     if job.rebuild {
         command.arg("--rebuild");
     }
+
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let (status, stdout, stderr) = run_child(root, &job, &mut command, true)?;
     append_log(root, &job.id, &String::from_utf8_lossy(&stdout))?;

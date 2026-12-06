@@ -163,9 +163,11 @@ Each pattern has:
 - `gaps` is `null` for excluded and hidden patterns. Target patterns with no
   database or with a database containing zero entries use
   `{"checked":["db"],"total":1,"kinds":{"db_missing":1}}`; the zero-entry database
-  is still reported in `db` with its timestamp and `entries:0`. A database
-  without an index uses `checked:["db","files","read"]`; with an index, `index` is
-  added. `total` is the sum of `kinds`.
+  is still reported in `db` with its timestamp and `entries:0`. Patterns with
+  database entries include `mirror` in `checked`, including repositories where a
+  mirror is not needed. A database without an index otherwise uses
+  `checked:["db","files","read"]`; with an index, `index` is added. `total` is the
+  sum of `kinds`.
   `unchecked_kinds` contains `db_build_drift` until binlog comparison is implemented,
   plus `parse_errors` when no index exists.
   Every count is a number of items in that kind, not a percentage or byte count.
@@ -178,6 +180,10 @@ The short-check gap kinds are:
 
 | Kind | Layer / unit | Meaning and action |
 | --- | --- | --- |
+| `mirror_missing` | mirror / file | the mirror is absent/unmirrored or mixenc does not list a file it should mirror (`not_listed`); synchronize it or resolve the listed problem |
+| `mirror_stale` | mirror / file | the file was added since sync (`not_in_sync`), or its mirror is missing/older than the source |
+| `reading_estimated` | mirror / file | mixenc has a mirrored `ambiguous-*` judgement and `read_as` is null or unchanged from `judged` |
+| `build_reading_mismatch` | mirror / file | MSVC and clangd would read the source as different encodings |
 | `db_stale` | DB / project | lazymsbuild reports a stale project; refresh the database or project |
 | `coverage_short` | DB / file | lazymsbuild lists a file missing from DB coverage; include it in a build |
 | `unbuildable_project` | DB / project | a `builds:true` project has `Makefile` configuration type; provide compilable commands |
@@ -196,7 +202,51 @@ that are absent from all project `sources`/`headers`/`excluded`, all database tr
 units, and all scanned/indexed analysed files. `not_in_any_project` is completely absent;
 `excluded_everywhere` appears only in `excluded`. `complete` is false when any build
 unit's `check --all-profiles --json` could not be read.
-- `mirror` remains `null`.
+`repo.mirror` has the following shape:
+
+```json
+{"needed":true,"config":"D:\\state\\settings\\sample.mixenc.json","synced_at":"2026-12-06T10:00:00.000+09:00","files":12,"mirrored":10,"binary":0,"undecided":1,"skipped":0,"failed":1,"estimated":1,"stale":2,"not_listed":1,"non_utf8":3}
+```
+
+`needed` is true when a non-ignored repository C/C++ file or a target pattern's
+analysed file (including outside files, excluding Visual Studio and Windows Kits)
+is UTF-16 or otherwise not readable as UTF-8. File counts describe the complete
+mixenc `files --all` result, not only the current pattern. `non_utf8` is the number
+of source files that made the mirror necessary. `binary` counts files whose
+`judged` is `binary`; these files are excluded from `undecided`, `skipped`, and
+`failed`. A repository with `needed:false` reports zero mirror counts.
+
+`synced_at` is the modification time of the repository mirror's
+`.mixenc/index.json`. An ambiguous mirrored judgement is `estimated` while
+`read_as` is null or equal to `judged`; a different human decision is not
+estimated.
+
+Before any synchronization (no mirror settings, or mixenc lists no file yet), only
+the required files that are UTF-16 or `other` are `mirror_missing`, with
+`no_mirror`; such a file is not also a build/reading mismatch.
+
+After a synchronization, for a required file absent from mixenc's `files` list,
+containment uses the repository path and every mixenc `roots` entry, with
+path-component boundaries:
+
+- Inside the repository or a root: a modification time newer than `index.json`
+  is `mirror_stale` with `not_in_sync`; otherwise it is `mirror_missing` with
+  `not_listed`.
+- Outside all roots: UTF-16 or `other` is `mirror_missing` with `not_listed`.
+  ASCII and UTF-8 do not require a mirror.
+
+Summary `stale` contains stale listed mirrors plus in-repository C/C++ files
+that are not listed and are newer than the index. `not_listed` counts
+in-repository C/C++ files absent from the list that are not newer than the
+index. Build/reading comparison remains active for a file that has no mirror
+gap; in that case clangd reads the original file as UTF-8.
+
+For clangd comparison, the effective mixenc name is `read_as` when present,
+otherwise `judged`. Reading names `ascii`, `utf8`, and `utf8-bom` normalize to
+`utf8`; names beginning with `utf16` (`utf16le`, `utf16le-nobom`, and UTF-16 BE
+variants) normalize to `utf16`. Other names are unchanged. `mixed`, `euc-jp` and
+`iso-2022-jp` always report a reading mismatch (MSVC cannot read them so); files
+judged `broken` and estimated readings are not compared.
 
 An orphan has `id`, optional `path`, `reason`, and recursive `size` in bytes. Orphans are
 `repos/<ID>` directories with no settings, a missing settings source path, or no containing
@@ -219,6 +269,9 @@ direct includes, format version, and shard time. Cached digest reads retain the
 XXH3-64 value; unchanged data is not read again. Stage 3b adds
 `lazymsbuild-check.json`, keyed by project/DB metadata, and
 `include-directives.json`, keyed by each file's path, length, and modification time.
+Stage 3c-1 adds `encodings.json`, keyed by the complete file's path, size, and
+modification time, and `mixenc-files.json`, keyed by the mixenc config and the
+size/modification time of files under the mirror's `.mixenc` state directory.
 The include cache performs only `stat` calls for unchanged files. Recursive include
 scanning is limited to depth 16 and reuses resolution and closure results across
 translation units and patterns. `short-check.json` stores the repository-level
@@ -259,6 +312,10 @@ as build and switch operations. JSON has:
     "outside_workspace":[],
     "clang_unreadable":[{"path":"C:\\src\\main.cpp","reason":"import"}],
     "parse_errors":[]
+    ,"mirror_missing":[{"path":"C:\\src\\legacy.cpp","reason":"no_mirror"}]
+    ,"mirror_stale":[{"path":"C:\\src\\new.cpp","reason":"not_in_sync"}]
+    ,"reading_estimated":[{"path":"C:\\src\\unknown.cpp","reason":"ambiguous-utf8-cp932"}]
+    ,"build_reading_mismatch":[{"path":"C:\\src\\utf8.cpp","reason":"reading_mismatch","msvc":"cp932","clangd":"utf8","translation_unit":"C:\\src\\utf8.cpp"}]
   }
 }
 ```
@@ -275,9 +332,25 @@ cached short checks and does not run clangd.
 
 ## Operations and jobs
 
-`switch`, `db`, `build`, and `index` resolve the repository as `set` does (ID, absolute
-path, or unambiguous source-folder name). Unit paths are repository-relative and accept
-backslashes; profiles are `Configuration|Platform`.
+`switch`, `db`, `build`, `index`, and `mirror` resolve the repository as `set` does
+(ID, absolute path, or unambiguous source-folder name). Unit paths are
+repository-relative and accept backslashes; profiles are `Configuration|Platform`.
+
+`repoprobe mirror <repo> [--rebuild] [--wait] [--json]` creates
+`settings/<ID>.mixenc.json` only when it is absent, then queues one repository-wide
+worker whose `unit` and `profile` are empty strings. The config preserves mixenc's
+native shape and is never overwritten:
+
+```json
+{"format_version":1,"mirror":"D:\\state\\repos\\sample\\mirror","repos":[{"path":"C:\\src\\sample"}]}
+```
+
+The worker runs `mixenc register <config>`, then
+`mixenc --config <config> --json sync` (optionally with `--rebuild`) with
+`MIXENC_LAZYMSBUILD` set to repoprobe's selected lazymsbuild executable. Sync exit
+0 and 1 are successful jobs; 2 or startup errors fail. The result includes
+`exit_code`, `files`, `mirrored`, `failed`, `undecided`, `skipped`, `written`,
+`removed`, and `repaired`; raw output is appended to the job log.
 
 `repoprobe switch <repo> <unit> <profile> [--prepare] [--json]` returns:
 
