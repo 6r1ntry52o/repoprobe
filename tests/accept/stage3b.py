@@ -141,7 +141,8 @@ def main():
         files = (detail or {}).get("files", {})
         print("   kinds: " + json.dumps(g["kinds"], ensure_ascii=False), flush=True)
 
-        check("checked layers: db, files, index, read", sorted(g["checked"]) == ["db", "files", "index", "read"], json.dumps(g["checked"]))
+        # Stage 3c added the mirror and clangd layers; this stage owns db, files, index and read.
+        check("checked layers include db, files, index, read", {"db", "files", "index", "read"} <= set(g["checked"]), json.dumps(g["checked"]))
         check("db_build_drift is listed as unchecked", "db_build_drift" in g.get("unchecked_kinds", []), json.dumps(g.get("unchecked_kinds")))
         check("a fresh database: no stale project, no missing coverage",
               g["kinds"].get("db_stale") == 0 and g["kinds"].get("coverage_short") == 0, json.dumps(g["kinds"]))

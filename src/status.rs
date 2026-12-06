@@ -1448,6 +1448,20 @@ fn status_repo(
         }
     }
 
+    // The key hashes the files git lists (file-classes.json). Files of the repository the layers
+    // read that git does not list (generated headers under .gitignore) go in as dependencies, or
+    // changing one would hand back the cached status.
+    let listed = classes
+        .iter()
+        .map(|(file, _)| path_key(file))
+        .collect::<HashSet<_>>();
+    short_dependencies.files.extend(
+        repository_analysed_files
+            .iter()
+            .filter(|file| !listed.contains(*file))
+            .cloned(),
+    );
+
     let assignment = calculate_assignments(
         &path,
         &classes,
@@ -1830,6 +1844,12 @@ fn short_check_key(
 ) -> String {
     let calculate = || -> Result<String> {
         let mut hasher = Sha256::new();
+        // Another repoprobe (an update, a rebuild) computes the layers anew instead of handing
+        // back what the previous one cached.
+        hasher.update(env!("CARGO_PKG_VERSION"));
+        if let Ok(executable) = std::env::current_exe() {
+            hash_optional_file_fingerprint(&mut hasher, &executable)?;
+        }
         hasher.update(serde_json::to_vec(settings)?);
         hasher.update(serde_json::to_vec(global)?);
         hasher.update(display_path(repo));

@@ -157,6 +157,15 @@ def independent_view(db_path, index_dir, repo, registered):
     }
 
 
+# Stage 3a owns the index layer; stages 3b and 3c added layers and the unchecked kinds since.
+INDEX_KINDS = ("index_stale", "unindexed", "index_unsavable", "index_old_database")
+
+
+def db_missing_only(gaps):
+    """A pattern without a database: one gap, db_missing, and only the db layer checked."""
+    return gaps.get("checked") == ["db"] and gaps.get("total") == 1 and gaps.get("kinds") == {"db_missing": 1}
+
+
 def main():
     ap = argparse.ArgumentParser()
     for name in ("--repoprobe", "--fixture", "--sandbox", "--lazymsbuild", "--clangd"):
@@ -217,13 +226,14 @@ def main():
 
         p = pattern(status)
         check("before: a target pattern without a database is db_missing",
-              p["gaps"] == {"checked": ["db"], "total": 1, "kinds": {"db_missing": 1}}, json.dumps(p["gaps"]))
+              db_missing_only(p["gaps"]), json.dumps(p["gaps"]))
         r, job = run_json("db", repo_b["id"], UNIT, PROFILE, "--wait", "--json", timeout=1800)
         check("database job", r.returncode == 0, r.stderr.strip()[:300])
         _, status = run_json("status", "--json")
         p = pattern(status)
-        check("database without an index: checked db, no gap, Complete stays '-'",
-              p["gaps"] == {"checked": ["db"], "total": 0, "kinds": {}} and p["index"] is None, json.dumps(p["gaps"]))
+        check("database without an index: db checked, index not, no index-layer gap, Complete stays '-'",
+              "db" in p["gaps"]["checked"] and "index" not in p["gaps"]["checked"]
+              and not any(k in p["gaps"]["kinds"] for k in INDEX_KINDS) and p["index"] is None, json.dumps(p["gaps"]))
         started = time.time()
         r, job = run_json("index", repo_b["id"], UNIT, PROFILE, "--wait", "--json", timeout=1800)
         check("index job", r.returncode == 0, r.stderr.strip()[:300])
@@ -249,9 +259,9 @@ def main():
         check("files.read is the header count", p["files"]["read"] == view["headers"], str(p["files"]["read"]))
         check("the 235-character file is the one unsavable file", view["too_long"] == 1 and p["gaps"]["kinds"].get("index_unsavable") == 1,
               json.dumps(p["gaps"]))
-        check("gaps after indexing: db and index checked, only the unsavable file",
-              p["gaps"]["checked"] == ["db", "index"] and p["gaps"]["total"] == 1
-              and p["gaps"]["kinds"] == {"index_stale": 0, "unindexed": 0, "index_unsavable": 1, "index_old_database": 0},
+        check("gaps after indexing: db and index checked, the index layer has only the unsavable file",
+              {"db", "index"} <= set(p["gaps"]["checked"])
+              and {k: p["gaps"]["kinds"].get(k) for k in INDEX_KINDS} == {"index_stale": 0, "unindexed": 0, "index_unsavable": 1, "index_old_database": 0},
               json.dumps(p["gaps"]))
         check("warm status within 2 s", warm <= 2.0, f"first {first:.2f} s, warm {warm:.2f} s")
         print(f"   status: first {first:.2f} s, warm {warm:.2f} s", flush=True)
@@ -311,7 +321,7 @@ def main():
         check("reindexing clears it", g["kinds"].get("index_old_database") == 0 and g["kinds"].get("index_stale") == 0, json.dumps(g))
         other = pattern(status, profile="Release|x64")
         check("another target pattern without a database is db_missing (no index-layer gaps)",
-              other["gaps"] == {"checked": ["db"], "total": 1, "kinds": {"db_missing": 1}}, json.dumps(other["gaps"]))
+              db_missing_only(other["gaps"]), json.dumps(other["gaps"]))
 
         # A second indexed pattern of the same repository: caches must not evict each other.
         first_index = pattern(status)["index"]
