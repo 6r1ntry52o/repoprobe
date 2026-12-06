@@ -58,6 +58,85 @@ struct LazyCache {
     path: Option<serde_json::Value>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CheckReport {
+    profile: String,
+    database_exists: bool,
+    #[serde(default)]
+    coverage: CheckCoverage,
+    #[serde(default)]
+    stale: Vec<CheckStaleProject>,
+    #[serde(default)]
+    unreadable: BTreeMap<String, String>,
+    #[serde(default)]
+    projects: Vec<CheckProject>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CheckCoverage {
+    covered: usize,
+    total: usize,
+    #[serde(default)]
+    missing: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CheckStaleProject {
+    name: String,
+    path: String,
+    reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CheckProject {
+    name: String,
+    path: String,
+    builds: bool,
+    #[serde(default)]
+    configuration_type: Option<String>,
+    #[serde(default)]
+    sources: Vec<String>,
+    #[serde(default)]
+    excluded: Vec<String>,
+    #[serde(default)]
+    headers: Vec<String>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct CheckCache {
+    key: String,
+    #[serde(default)]
+    reports: BTreeMap<String, Vec<CheckReport>>,
+    #[serde(default)]
+    failed: BTreeSet<String>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct ShortCheckCache {
+    key: String,
+    dependencies: ShortCheckDependencies,
+    status: Option<RepoStatus>,
+    repository: Option<crate::index::RepoCheckResult>,
+    checks: BTreeMap<String, crate::index::CheckResult>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct ShortCheckDependencies {
+    files: BTreeSet<String>,
+    directories: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct LayerDependencies {
+    files: BTreeSet<String>,
+    directories: BTreeSet<String>,
+}
+
+struct PreparedLayer {
+    entries: Vec<CompileEntry>,
+    scan: crate::include_scan::IncludeScan,
+}
+
 #[derive(Clone)]
 struct DiscoveredFiles {
     files: Vec<PathBuf>,
@@ -254,8 +333,23 @@ pub fn check_pattern(
                 .find(|candidate| candidate.profile == profile)
         })
         .with_context(|| format!("cannot find pattern {unit_name}|{profile}"))?;
+    let short_cache = read_json::<ShortCheckCache>(
+        &root
+            .join("repos")
+            .join(&settings.id)
+            .join("cache/short-check.json"),
+    )
+    .ok();
+    if let Some(result) = short_cache.and_then(|cache| {
+        cache
+            .checks
+            .get(&check_cache_key(&unit_name, profile))
+            .cloned()
+    }) {
+        return Ok(result);
+    }
     let mut files = crate::index::CheckFiles::default();
-    let (gaps, analysis) = if let Some(database) = &pattern.db {
+    let (mut gaps, analysis) = if let Some(database) = &pattern.db {
         let database_path = PathBuf::from(&database.path);
         let all_settings = all_repo_settings(root)?;
         let global = global_settings(root)?;
@@ -291,11 +385,94 @@ pub fn check_pattern(
     } else {
         (crate::index::gaps(false, false, None, false), None)
     };
-    if let Some(analysis) = analysis {
-        files.index_stale = analysis.stale_files;
-        files.unindexed = analysis.unindexed_files;
-        files.index_unsavable = analysis.unsavable_files;
+    if let Some(analysis) = &analysis {
+        files.index_stale = analysis.stale_files.clone();
+        files.unindexed = analysis.unindexed_files.clone();
+        files.index_unsavable = analysis.unsavable_files.clone();
     }
+    let report = read_json::<CheckCache>(
+        &root
+            .join("repos")
+            .join(&settings.id)
+            .join("cache/lazymsbuild-check.json"),
+    )
+    .ok()
+    .and_then(|cache| {
+        let solution = Path::new(&settings.path).join(unit_name.replace('/', "\\"));
+        cache
+            .reports
+            .iter()
+            .find(|(path, _)| paths_equal(Path::new(path), &solution))
+            .and_then(|(_, reports)| {
+                reports
+                    .iter()
+                    .find(|report| report.profile == profile)
+                    .cloned()
+            })
+    });
+    if let Some(database_summary) = &pattern.db {
+        let all_settings = all_repo_settings(root)?;
+        let global = global_settings(root)?;
+        let cache_dir = root.join("repos").join(&settings.id).join("cache");
+        let idl_stems = repository_idl_stems(Path::new(&settings.path))?;
+        let index_stale = std::mem::take(&mut files.index_stale);
+        let unindexed = std::mem::take(&mut files.unindexed);
+        let index_unsavable = std::mem::take(&mut files.index_unsavable);
+        let (layered, _, _) = layered_files(
+            Path::new(&database_summary.path),
+            LayerCheckContext {
+                repo: Path::new(&settings.path),
+                idl_stems: &idl_stems,
+                cache_dir: &cache_dir,
+                all_settings: &all_settings,
+                global: &global,
+                analysis: analysis.as_ref(),
+                report: report.as_ref(),
+                prepared: None,
+            },
+        )?;
+        files = layered;
+        files.index_stale = index_stale;
+        files.unindexed = unindexed;
+        files.index_unsavable = index_unsavable;
+    }
+    gaps.kinds
+        .insert("db_stale".to_string(), files.db_stale.len());
+    gaps.kinds
+        .insert("coverage_short".to_string(), files.coverage_short.len());
+    gaps.kinds.insert(
+        "unbuildable_project".to_string(),
+        files.unbuildable_project.len(),
+    );
+    gaps.kinds.insert(
+        "missing_generated".to_string(),
+        files.missing_generated.len(),
+    );
+    gaps.kinds
+        .insert("clang_unreadable".to_string(), files.clang_unreadable.len());
+    gaps.kinds.insert(
+        "include_not_found".to_string(),
+        files.include_not_found.len(),
+    );
+    gaps.kinds.insert(
+        "outside_workspace".to_string(),
+        files.outside_workspace.len(),
+    );
+    gaps.kinds
+        .insert("parse_errors".to_string(), files.parse_errors.len());
+    if pattern.db.is_some() {
+        gaps.checked = if pattern.index.is_some() {
+            vec![
+                "db".to_string(),
+                "files".to_string(),
+                "index".to_string(),
+                "read".to_string(),
+            ]
+        } else {
+            vec!["db".to_string(), "files".to_string(), "read".to_string()]
+        };
+    }
+    gaps.total = gaps.kinds.values().sum();
     Ok(crate::index::CheckResult {
         repo: settings.id,
         unit: unit_name,
@@ -303,6 +480,505 @@ pub fn check_pattern(
         gaps,
         files,
     })
+}
+
+pub fn check_repository(root: &Path, repository: &str) -> Result<crate::index::RepoCheckResult> {
+    let settings = resolve_setting(root, repository)?;
+    let all_settings = all_repo_settings(root)?;
+    let status = status_repo(root, &settings, &all_settings, false)?;
+    let cache_dir = root.join("repos").join(&settings.id).join("cache");
+    if let Ok(cache) = read_json::<ShortCheckCache>(&cache_dir.join("short-check.json"))
+        && let Some(result) = cache.repository
+    {
+        return Ok(result);
+    }
+    let repo = Path::new(&settings.path);
+    let discovered = discover_files(repo)?;
+    let skip = SkipGlobs::new(&settings.skip_folders)?;
+    let classes = classify_files(repo, &discovered.files, &skip, &cache_dir, false)?.0;
+    let check_cache: CheckCache =
+        read_json(&cache_dir.join("lazymsbuild-check.json")).unwrap_or_default();
+    let mut analysed = BTreeSet::new();
+    let global = global_settings(root)?;
+    let idl_stems = repository_idl_stems(repo)?;
+    for pattern in status
+        .units
+        .iter()
+        .flat_map(|unit| unit.patterns.iter())
+        .filter(|pattern| pattern.policy == Policy::Target)
+    {
+        let Some(database) = &pattern.db else {
+            continue;
+        };
+        let (_, paths, _) = layered_files(
+            Path::new(&database.path),
+            LayerCheckContext {
+                repo,
+                idl_stems: &idl_stems,
+                cache_dir: &cache_dir,
+                all_settings: &all_settings,
+                global: &global,
+                analysis: None,
+                report: None,
+                prepared: None,
+            },
+        )?;
+        analysed.extend(paths);
+    }
+    let assignment = calculate_assignments(
+        repo,
+        &classes,
+        &skip,
+        &status.units,
+        AssignmentContext {
+            reports: &check_cache.reports,
+            analysed_files: &analysed,
+            solution_count: status.units.len(),
+            failed_count: check_cache.failed.len(),
+        },
+    );
+    let patterns = status
+        .units
+        .into_iter()
+        .flat_map(|unit| {
+            let path = unit.path;
+            unit.patterns.into_iter().filter_map(move |pattern| {
+                let gaps: crate::index::GapSummary = serde_json::from_value(pattern.gaps?).ok()?;
+                Some(crate::index::PatternGapSummary {
+                    unit: path.clone(),
+                    profile: pattern.profile,
+                    total: gaps.total,
+                })
+            })
+        })
+        .collect();
+    Ok(crate::index::RepoCheckResult {
+        repo: settings.id,
+        unassigned: crate::index::UnassignedDetails {
+            total: assignment.unassigned.total,
+            not_in_any_project: assignment.not_in_any_project.into_iter().collect(),
+            excluded_everywhere: assignment.excluded_everywhere.into_iter().collect(),
+            complete: assignment.unassigned.complete,
+        },
+        patterns,
+    })
+}
+
+fn entry_has_clr(entry: &CompileEntry) -> bool {
+    entry
+        .arguments
+        .clone()
+        .unwrap_or_else(|| split_command(entry.command.as_deref().unwrap_or_default()))
+        .iter()
+        .any(|argument| {
+            argument.eq_ignore_ascii_case("/clr")
+                || argument.to_ascii_lowercase().starts_with("/clr:")
+        })
+}
+
+fn repository_idl_stems(repo: &Path) -> Result<BTreeSet<String>> {
+    Ok(discover_files(repo)?
+        .files
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("idl"))
+        })
+        .filter_map(|path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_ascii_lowercase)
+        })
+        .collect())
+}
+
+fn generated_include_name(name: &str, idl_stems: &BTreeSet<String>) -> bool {
+    let normalized = name.replace('\\', "/");
+    let basename = normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(&normalized)
+        .to_ascii_lowercase();
+    basename.ends_with(".tlh")
+        || basename.ends_with(".tli")
+        || basename == "dlldata.c"
+        || idl_stems.iter().any(|stem| {
+            basename == format!("{stem}_h.h")
+                || basename == format!("{stem}.h")
+                || basename == format!("{stem}_i.c")
+                || basename == format!("{stem}_p.c")
+                || basename == format!("{stem}.tlb")
+        })
+}
+
+fn add_generated_problem(
+    values: &mut Vec<crate::index::GeneratedProblem>,
+    name: &str,
+    reason: &str,
+    from: &str,
+) {
+    if let Some(value) = values.iter_mut().find(|value| value.name == name) {
+        if value.reason == "import" && reason == "include"
+            || value.reason != "translation_unit" && reason == "translation_unit"
+        {
+            value.reason = reason.to_string();
+        }
+        if !value.from.contains(&from.to_string()) && value.from.len() < 20 {
+            value.from.push(from.to_string());
+        }
+        return;
+    }
+    values.push(crate::index::GeneratedProblem {
+        name: name.to_string(),
+        reason: reason.to_string(),
+        from: vec![from.to_string()],
+    });
+}
+
+fn add_include_problem(
+    values: &mut Vec<crate::index::IncludeProblem>,
+    name: &str,
+    reason: &str,
+    from: &str,
+) {
+    if let Some(value) = values
+        .iter_mut()
+        .find(|value| value.name == name && value.reason == reason)
+    {
+        if !value.from.contains(&from.to_string()) && value.from.len() < 20 {
+            value.from.push(from.to_string());
+        }
+        return;
+    }
+    values.push(crate::index::IncludeProblem {
+        name: name.to_string(),
+        reason: reason.to_string(),
+        from: vec![from.to_string()],
+    });
+}
+
+struct LayerCheckContext<'a> {
+    repo: &'a Path,
+    idl_stems: &'a BTreeSet<String>,
+    cache_dir: &'a Path,
+    all_settings: &'a [RepoSettings],
+    global: &'a GlobalSettings,
+    analysis: Option<&'a crate::index::Analysis>,
+    report: Option<&'a CheckReport>,
+    prepared: Option<&'a PreparedLayer>,
+}
+
+fn layered_files(
+    database: &Path,
+    context: LayerCheckContext<'_>,
+) -> Result<(
+    crate::index::CheckFiles,
+    BTreeSet<String>,
+    LayerDependencies,
+)> {
+    let LayerCheckContext {
+        repo,
+        idl_stems,
+        cache_dir,
+        all_settings,
+        global,
+        analysis,
+        report,
+        prepared,
+    } = context;
+    let mut files = crate::index::CheckFiles::default();
+    if let Some(report) = report {
+        files.db_stale = report
+            .stale
+            .iter()
+            .map(|item| crate::index::NamedPath {
+                name: item.name.clone(),
+                path: item.path.clone(),
+                reason: item.reason.clone(),
+            })
+            .collect();
+        files.coverage_short = report.coverage.missing.clone();
+        files.unbuildable_project = report
+            .projects
+            .iter()
+            .filter(|project| {
+                project.builds && project.configuration_type.as_deref() == Some("Makefile")
+            })
+            .map(|project| crate::index::ProjectProblem {
+                name: project.name.clone(),
+                path: project.path.clone(),
+            })
+            .collect();
+    }
+    let owned_entries: Vec<CompileEntry>;
+    let entries: &[CompileEntry] = if let Some(prepared) = prepared {
+        &prepared.entries
+    } else {
+        owned_entries = serde_json::from_slice(&fs::read(database)?)?;
+        &owned_entries
+    };
+    let mut translation_units = Vec::new();
+    for entry in entries {
+        let directory = if Path::new(&entry.directory).is_absolute() {
+            PathBuf::from(&entry.directory)
+        } else {
+            repo.join(&entry.directory)
+        };
+        let file = resolve_path(&directory, &entry.file);
+        let arguments = entry
+            .arguments
+            .clone()
+            .unwrap_or_else(|| split_command(entry.command.as_deref().unwrap_or_default()));
+        if file.is_file() {
+            translation_units.push(crate::include_scan::TranslationUnit::new(
+                file.clone(),
+                directory,
+                arguments.clone(),
+            ));
+            if entry_has_clr(entry) {
+                files
+                    .clang_unreadable
+                    .push(crate::index::UnreadableProblem {
+                        path: display_path(&file),
+                        reason: "clr".to_string(),
+                    });
+            }
+        } else {
+            add_generated_problem(
+                &mut files.missing_generated,
+                file.file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(&entry.file),
+                "translation_unit",
+                &display_path(database),
+            );
+        }
+    }
+    let scan = if let Some(prepared) = prepared {
+        prepared.scan.clone()
+    } else {
+        crate::include_scan::scan_include_closure(
+            &[repo.to_path_buf()],
+            &translation_units,
+            cache_dir,
+        )?
+    };
+    for failure in &scan.unreadable_files {
+        add_unreadable_problem(&mut files, failure);
+    }
+    for unresolved in &scan.unresolved {
+        let generated = unresolved.reason
+            == crate::include_scan::UnresolvedReason::MissingGenerated
+            || generated_include_name(&unresolved.name, idl_stems);
+        for source in unresolved.sources.iter().take(20) {
+            if generated {
+                add_generated_problem(
+                    &mut files.missing_generated,
+                    &unresolved.name,
+                    if source.kind == crate::include_scan::DirectiveKind::Import {
+                        "import"
+                    } else {
+                        "include"
+                    },
+                    &display_path(&source.from),
+                );
+            } else if matches!(
+                unresolved.reason,
+                crate::include_scan::UnresolvedReason::Missing
+                    | crate::include_scan::UnresolvedReason::NotUtf8
+            ) {
+                add_include_problem(
+                    &mut files.include_not_found,
+                    &unresolved.name,
+                    if unresolved.reason == crate::include_scan::UnresolvedReason::NotUtf8 {
+                        "not_utf8"
+                    } else {
+                        "not_found"
+                    },
+                    &display_path(&source.from),
+                );
+            }
+        }
+    }
+    for path in &scan.import_containing_files {
+        files
+            .clang_unreadable
+            .push(crate::index::UnreadableProblem {
+                path: display_path(path),
+                reason: "import".to_string(),
+            });
+    }
+    files.clang_unreadable.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then(left.reason.cmp(&right.reason))
+    });
+    files
+        .clang_unreadable
+        .dedup_by(|left, right| left.path == right.path && left.reason == right.reason);
+    let sdk_env = program_files_roots();
+    let analysed: Vec<PathBuf> = analysis
+        .map(|value| value.analysed_paths.iter().map(PathBuf::from).collect())
+        .unwrap_or_else(|| scan.analysed_files.clone());
+    files.outside_workspace = analysed
+        .iter()
+        .filter(|path| {
+            !path_under(path, repo)
+                && classify_outside_with_sdk(path, repo, all_settings, global, &sdk_env) == "other"
+        })
+        .map(|path| display_path(path))
+        .collect();
+    files.outside_workspace.sort();
+    files.outside_workspace.dedup();
+    if let Some(analysis) = analysis {
+        let unresolved_units = scan
+            .translation_units
+            .iter()
+            .filter(|unit| {
+                unit.unresolved.iter().any(|problem| {
+                    matches!(
+                        problem.reason,
+                        crate::include_scan::UnresolvedReason::Missing
+                            | crate::include_scan::UnresolvedReason::MissingGenerated
+                            | crate::include_scan::UnresolvedReason::NotUtf8
+                    )
+                })
+            })
+            .map(|unit| path_key(&unit.translation_unit))
+            .collect::<BTreeSet<_>>();
+        let unreadable = files
+            .clang_unreadable
+            .iter()
+            .map(|problem| path_key(Path::new(&problem.path)))
+            .collect::<BTreeSet<_>>();
+        let unreadable_units = scan
+            .translation_units
+            .iter()
+            .filter(|unit| {
+                unit.is_clr
+                    || unit
+                        .files
+                        .iter()
+                        .any(|path| unreadable.contains(&path_key(path)))
+            })
+            .map(|unit| path_key(&unit.translation_unit))
+            .collect::<BTreeSet<_>>();
+        files.parse_errors = analysis
+            .had_error_paths
+            .iter()
+            .filter(|path| {
+                let key = path_key(Path::new(path));
+                !unresolved_units.contains(&key) && !unreadable_units.contains(&key)
+            })
+            .cloned()
+            .collect();
+    }
+    files.missing_generated.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then(left.reason.cmp(&right.reason))
+    });
+    files.include_not_found.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then(left.reason.cmp(&right.reason))
+    });
+    let dependencies = layer_dependencies(repo, &scan);
+    Ok((
+        files,
+        analysed
+            .into_iter()
+            .filter(|path| path_under(path, repo))
+            .map(|path| path_key(&path))
+            .collect(),
+        dependencies,
+    ))
+}
+
+fn add_unreadable_problem(
+    files: &mut crate::index::CheckFiles,
+    failure: &crate::include_scan::UnreadableFile,
+) {
+    let path = display_path(&failure.path);
+    add_include_problem(&mut files.include_not_found, &path, "unreadable", &path);
+}
+
+fn prepare_layer_scans(
+    lazy: Option<&LazyStatus>,
+    repo: &Path,
+    settings: &RepoSettings,
+    global: &GlobalSettings,
+    cache_dir: &Path,
+) -> Result<BTreeMap<String, PreparedLayer>> {
+    let mut prepared_input = BTreeMap::new();
+    let Some(lazy) = lazy else {
+        return Ok(BTreeMap::new());
+    };
+    let skip_roots = global
+        .toolchain_roots
+        .iter()
+        .chain(global.sdk_roots.iter())
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    for solution in &lazy.solutions {
+        let solution_path = PathBuf::from(&solution.path);
+        let relative = if path_under(&solution_path, repo) {
+            slash_relative(repo, &solution_path)
+        } else {
+            relative_display(&solution_path)
+        };
+        for profile in &solution.profiles {
+            if effective_policy(settings, &relative, Some(&profile.profile)).0 != Policy::Target {
+                continue;
+            }
+            let database = Path::new(&profile.folder).join("compile_commands.json");
+            let key = display_path(&database);
+            if prepared_input.contains_key(&key) || !database.is_file() {
+                continue;
+            }
+            let entries: Vec<CompileEntry> = serde_json::from_slice(&fs::read(&database)?)?;
+            let translation_units = entries
+                .iter()
+                .filter_map(|entry| {
+                    let directory = if Path::new(&entry.directory).is_absolute() {
+                        PathBuf::from(&entry.directory)
+                    } else {
+                        repo.join(&entry.directory)
+                    };
+                    let file = resolve_path(&directory, &entry.file);
+                    if !file.is_file() {
+                        return None;
+                    }
+                    let arguments = entry.arguments.clone().unwrap_or_else(|| {
+                        split_command(entry.command.as_deref().unwrap_or_default())
+                    });
+                    Some(
+                        crate::include_scan::TranslationUnit::new(file, directory, arguments)
+                            .with_skip_directive_descent(skip_roots.iter().cloned()),
+                    )
+                })
+                .collect::<Vec<_>>();
+            prepared_input.insert(key, (entries, translation_units));
+        }
+    }
+    if prepared_input.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let groups = prepared_input
+        .values()
+        .map(|(_, units)| units.clone())
+        .collect::<Vec<_>>();
+    let scans = crate::include_scan::scan_include_closure_groups(
+        &[repo.to_path_buf()],
+        &groups,
+        cache_dir,
+    )?;
+    Ok(prepared_input
+        .into_iter()
+        .zip(scans)
+        .map(|((key, (entries, _)), scan)| (key, PreparedLayer { entries, scan }))
+        .collect())
 }
 
 fn status_repo(
@@ -366,13 +1042,64 @@ fn status_repo(
             }
         }
     };
+    let (check_reports, failed_checks) = match &lazy {
+        Some(status) => lazy_checks(
+            root,
+            &path,
+            settings,
+            &discovered.files,
+            &status.solutions,
+            refresh,
+        ),
+        None => (BTreeMap::new(), BTreeSet::new()),
+    };
+    let short_cache_file = cache_dir.join("short-check.json");
+    let old_short_cache: ShortCheckCache = read_json(&short_cache_file).unwrap_or_default();
+    let global = global_settings(root)?;
+    let lazy_for_cache = lazy.clone();
+    let short_key = short_check_key(
+        &path,
+        settings,
+        &global,
+        lazy.as_ref(),
+        &old_short_cache.dependencies,
+        &cache_dir,
+    );
+    if !refresh
+        && !short_key.is_empty()
+        && old_short_cache.key == short_key
+        && let Some(mut status) = old_short_cache.status.clone()
+    {
+        // The editor's pattern (▶) is not in the key: switching changes lazymsbuild's choice
+        // (`lazymsbuild path`), not the files the key hashes. Take it from this run.
+        if let Some(lazy) = lazy.as_ref() {
+            refresh_active_patterns(&mut status, lazy, &path);
+        }
+        return Ok(status);
+    }
     let builds_file: BuildsFile =
         read_json::<BuildsFile>(&root.join("repos").join(&settings.id).join("builds.json"))
             .ok()
             .filter(|file| file.format_version == FORMAT_VERSION)
             .unwrap_or_default();
-    let global = global_settings(root)?;
+    let idl_stems = classes
+        .iter()
+        .filter(|(file, _)| {
+            file.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("idl"))
+        })
+        .filter_map(|(file, _)| {
+            file.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_ascii_lowercase)
+        })
+        .collect::<BTreeSet<_>>();
+    let prepared_layers = prepare_layer_scans(lazy.as_ref(), &path, settings, &global, &cache_dir)?;
     let mut units = Vec::new();
+    let mut repository_analysed_files = BTreeSet::new();
+    let mut short_checks = BTreeMap::new();
+    let mut short_dependencies = LayerDependencies::default();
     if let Some(lazy_status) = lazy {
         for solution in lazy_status.solutions {
             let solution_path = PathBuf::from(&solution.path);
@@ -486,14 +1213,72 @@ fn status_repo(
                     }
                 }
                 let gaps = if policy == Policy::Target {
-                    Some(serde_json::to_value(crate::index::gaps(
+                    let mut gaps = crate::index::gaps(
                         db.is_some(),
                         index.is_some(),
                         index_analysis.as_ref(),
                         index
                             .as_ref()
                             .is_some_and(|summary| summary.state == "stale"),
-                    ))?)
+                    );
+                    if let Some(database) = &db {
+                        let report = check_reports.get(&solution.path).and_then(|reports| {
+                            reports
+                                .iter()
+                                .find(|report| report.profile == profile.profile)
+                        });
+                        let (mut layer_files, analysed_files, dependencies) = layered_files(
+                            Path::new(&database.path),
+                            LayerCheckContext {
+                                repo: &path,
+                                idl_stems: &idl_stems,
+                                cache_dir: &cache_dir,
+                                all_settings,
+                                global: &global,
+                                analysis: index_analysis.as_ref(),
+                                report,
+                                prepared: prepared_layers.get(&database.path),
+                            },
+                        )?;
+                        if let Some(analysis) = &index_analysis {
+                            layer_files.index_stale = analysis.stale_files.clone();
+                            layer_files.unindexed = analysis.unindexed_files.clone();
+                            layer_files.index_unsavable = analysis.unsavable_files.clone();
+                        }
+                        repository_analysed_files.extend(analysed_files);
+                        merge_layer_dependencies(&mut short_dependencies, dependencies);
+                        for (kind, count) in [
+                            ("db_stale", layer_files.db_stale.len()),
+                            ("coverage_short", layer_files.coverage_short.len()),
+                            ("unbuildable_project", layer_files.unbuildable_project.len()),
+                            ("missing_generated", layer_files.missing_generated.len()),
+                            ("include_not_found", layer_files.include_not_found.len()),
+                            ("outside_workspace", layer_files.outside_workspace.len()),
+                            ("clang_unreadable", layer_files.clang_unreadable.len()),
+                            ("parse_errors", layer_files.parse_errors.len()),
+                        ] {
+                            gaps.kinds.insert(kind.to_string(), count);
+                        }
+                        gaps.checked = if index.is_some() {
+                            ["db", "files", "index", "read"]
+                                .map(str::to_string)
+                                .to_vec()
+                        } else {
+                            ["db", "files", "read"].map(str::to_string).to_vec()
+                        };
+                        gaps.total = gaps.kinds.values().sum();
+                        short_checks.insert(
+                            check_cache_key(&relative, &profile.profile),
+                            crate::index::CheckResult {
+                                repo: settings.id.clone(),
+                                unit: relative.clone(),
+                                profile: profile.profile.clone(),
+                                gaps: gaps.clone(),
+                                files: layer_files,
+                            },
+                        );
+                    }
+                    Some(serde_json::to_value(gaps)?)
                 } else {
                     None
                 };
@@ -529,11 +1314,23 @@ fn status_repo(
         }
     }
 
+    let assignment = calculate_assignments(
+        &path,
+        &classes,
+        &skip_globs,
+        &units,
+        AssignmentContext {
+            reports: &check_reports,
+            analysed_files: &repository_analysed_files,
+            solution_count: unit_paths.len(),
+            failed_count: failed_checks.len(),
+        },
+    );
     let (analysed, not_in_db) =
         repository_totals(&path, &classes, &skip_globs, &units, &cache_dir, refresh)?;
     skipped_units.sort_by(|a, b| a.path.cmp(&b.path));
     units.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(RepoStatus {
+    let status = RepoStatus {
         id: settings.id.clone(),
         path: settings.path.clone(),
         kind: discovered.kind,
@@ -541,9 +1338,351 @@ fn status_repo(
         files,
         analysed_translation_units: analysed,
         cpp_sources_not_in_any_target_database: not_in_db,
+        analysed_files: repository_analysed_files.len(),
+        hidden_or_excluded_only: assignment.hidden_or_excluded_only,
+        unassigned: assignment.unassigned.clone(),
         skipped_units,
         units,
-    })
+    };
+    let repository = assignment_to_repository_check(&status, &assignment, &settings.id);
+    let dependencies: ShortCheckDependencies = short_dependencies.into();
+    let short_key = short_check_key(
+        &path,
+        settings,
+        &global,
+        lazy_for_cache.as_ref(),
+        &dependencies,
+        &cache_dir,
+    );
+    write_short_check(
+        &short_cache_file,
+        ShortCheckCache {
+            key: short_key,
+            dependencies,
+            status: Some(status.clone()),
+            repository: Some(repository),
+            checks: short_checks,
+        },
+    );
+    Ok(status)
+}
+
+struct AssignmentContext<'a> {
+    reports: &'a BTreeMap<String, Vec<CheckReport>>,
+    analysed_files: &'a BTreeSet<String>,
+    solution_count: usize,
+    failed_count: usize,
+}
+
+fn calculate_assignments(
+    repo: &Path,
+    classes: &[(PathBuf, String)],
+    skip: &SkipGlobs,
+    units: &[UnitStatus],
+    context: AssignmentContext<'_>,
+) -> AssignmentSummary {
+    let AssignmentContext {
+        reports,
+        analysed_files,
+        solution_count,
+        failed_count,
+    } = context;
+    let universe_paths = classes
+        .iter()
+        .filter(|(path, class)| {
+            class == "cpp" && skip.matching(&slash_relative(repo, path)).is_none()
+        })
+        .map(|(path, _)| (path_key(path), display_path(path)))
+        .collect::<BTreeMap<_, _>>();
+    let universe = universe_paths.keys().cloned().collect::<BTreeSet<_>>();
+    let mut included = BTreeSet::new();
+    let mut excluded = BTreeSet::new();
+    let mut target = BTreeSet::new();
+    let mut non_target = BTreeSet::new();
+    included.extend(analysed_files.iter().cloned());
+    for database in units
+        .iter()
+        .flat_map(|unit| &unit.patterns)
+        .filter_map(|pattern| pattern.db.as_ref())
+    {
+        if let Ok(bytes) = fs::read(&database.path)
+            && let Ok(entries) = serde_json::from_slice::<Vec<CompileEntry>>(&bytes)
+        {
+            included.extend(entries.into_iter().map(|entry| {
+                let directory = if Path::new(&entry.directory).is_absolute() {
+                    PathBuf::from(&entry.directory)
+                } else {
+                    repo.join(&entry.directory)
+                };
+                path_key(&resolve_path(&directory, &entry.file))
+            }));
+        }
+    }
+    for (solution, profiles) in reports {
+        let relative = slash_relative(repo, &PathBuf::from(solution));
+        for report in profiles {
+            let policy = units
+                .iter()
+                .find(|unit| unit.path == relative)
+                .and_then(|unit| {
+                    unit.patterns
+                        .iter()
+                        .find(|pattern| pattern.profile == report.profile)
+                })
+                .map(|pattern| pattern.policy.clone())
+                .unwrap_or_default();
+            for project in &report.projects {
+                let normal = project
+                    .sources
+                    .iter()
+                    .chain(project.headers.iter())
+                    .map(|path| path_key(Path::new(path)))
+                    .collect::<BTreeSet<_>>();
+                let only_excluded = project
+                    .excluded
+                    .iter()
+                    .map(|path| path_key(Path::new(path)))
+                    .collect::<BTreeSet<_>>();
+                included.extend(normal.iter().cloned());
+                excluded.extend(only_excluded.iter().cloned());
+                if policy == Policy::Target {
+                    target.extend(normal);
+                } else {
+                    non_target.extend(normal);
+                }
+            }
+        }
+    }
+    let member = included.union(&excluded).cloned().collect::<BTreeSet<_>>();
+    let mut not_in_any_project = universe
+        .difference(&member)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut excluded_everywhere = universe
+        .intersection(&excluded)
+        .filter(|path| !included.contains(*path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    not_in_any_project.remove("");
+    excluded_everywhere.remove("");
+    AssignmentSummary {
+        hidden_or_excluded_only: non_target.difference(&target).count(),
+        unassigned: UnassignedSummary {
+            total: not_in_any_project.len() + excluded_everywhere.len(),
+            not_in_any_project: not_in_any_project.len(),
+            excluded_everywhere: excluded_everywhere.len(),
+            complete: failed_count == 0 && reports.len() >= solution_count,
+        },
+        not_in_any_project: not_in_any_project
+            .iter()
+            .filter_map(|key| universe_paths.get(key).cloned())
+            .collect(),
+        excluded_everywhere: excluded_everywhere
+            .iter()
+            .filter_map(|key| universe_paths.get(key).cloned())
+            .collect(),
+    }
+}
+
+#[derive(Clone)]
+struct AssignmentSummary {
+    hidden_or_excluded_only: usize,
+    unassigned: UnassignedSummary,
+    not_in_any_project: BTreeSet<String>,
+    excluded_everywhere: BTreeSet<String>,
+}
+
+fn check_cache_key(unit: &str, profile: &str) -> String {
+    format!("{unit}|{profile}")
+}
+
+impl From<LayerDependencies> for ShortCheckDependencies {
+    fn from(value: LayerDependencies) -> Self {
+        Self {
+            files: value.files,
+            directories: value.directories,
+        }
+    }
+}
+
+fn merge_layer_dependencies(target: &mut LayerDependencies, source: LayerDependencies) {
+    target.files.extend(source.files);
+    target.directories.extend(source.directories);
+}
+
+fn layer_dependencies(repo: &Path, scan: &crate::include_scan::IncludeScan) -> LayerDependencies {
+    let mut dependencies = LayerDependencies::default();
+    for unit in &scan.translation_units {
+        dependencies.directories.extend(
+            unit.include_directories
+                .iter()
+                .map(|path| display_path(path)),
+        );
+        dependencies
+            .directories
+            .extend(unit.translation_unit.parent().map(display_path));
+        dependencies.directories.extend(
+            unit.files
+                .iter()
+                .filter_map(|path| path.parent())
+                .map(display_path),
+        );
+    }
+    dependencies.files.extend(
+        scan.analysed_files
+            .iter()
+            .filter(|path| !path_under(path, repo))
+            .map(|path| display_path(path)),
+    );
+    dependencies
+}
+
+fn assignment_to_repository_check(
+    status: &RepoStatus,
+    assignment: &AssignmentSummary,
+    repo: &str,
+) -> crate::index::RepoCheckResult {
+    let patterns = status
+        .units
+        .iter()
+        .flat_map(|unit| {
+            unit.patterns
+                .iter()
+                .map(move |pattern| (unit.path.as_str(), pattern))
+        })
+        .filter_map(|(unit, pattern)| {
+            let gaps: crate::index::GapSummary =
+                serde_json::from_value(pattern.gaps.clone()?).ok()?;
+            Some(crate::index::PatternGapSummary {
+                unit: unit.to_string(),
+                profile: pattern.profile.clone(),
+                total: gaps.total,
+            })
+        })
+        .collect();
+    crate::index::RepoCheckResult {
+        repo: repo.to_string(),
+        unassigned: crate::index::UnassignedDetails {
+            total: assignment.unassigned.total,
+            not_in_any_project: assignment.not_in_any_project.iter().cloned().collect(),
+            excluded_everywhere: assignment.excluded_everywhere.iter().cloned().collect(),
+            complete: assignment.unassigned.complete,
+        },
+        patterns,
+    }
+}
+
+fn write_short_check(path: &Path, cache: ShortCheckCache) {
+    if let Err(error) = write_json_atomic_if_changed(path, &cache) {
+        eprintln!("warning: cannot cache short check: {error}");
+    }
+}
+
+fn refresh_active_patterns(status: &mut RepoStatus, lazy: &LazyStatus, repo: &Path) {
+    for unit in &mut status.units {
+        let solution = lazy.solutions.iter().find(|solution| {
+            let solution_path = PathBuf::from(&solution.path);
+            let relative = if path_under(&solution_path, repo) {
+                slash_relative(repo, &solution_path)
+            } else {
+                relative_display(&solution_path)
+            };
+            relative == unit.path
+        });
+        for pattern in &mut unit.patterns {
+            pattern.active = solution.is_some_and(|solution| {
+                solution
+                    .profiles
+                    .iter()
+                    .any(|profile| profile.profile == pattern.profile && profile.active)
+            });
+        }
+    }
+}
+
+fn short_check_key(
+    repo: &Path,
+    settings: &RepoSettings,
+    global: &GlobalSettings,
+    lazy: Option<&LazyStatus>,
+    dependencies: &ShortCheckDependencies,
+    cache_dir: &Path,
+) -> String {
+    let calculate = || -> Result<String> {
+        let mut hasher = Sha256::new();
+        hasher.update(serde_json::to_vec(settings)?);
+        hasher.update(serde_json::to_vec(global)?);
+        hasher.update(display_path(repo));
+        if let Ok(cache) = read_json::<FileClassCache>(&cache_dir.join("file-classes.json")) {
+            for (path, file) in cache.files {
+                hasher.update(path);
+                hasher.update(file.size.to_le_bytes());
+                hasher.update(file.modified_ns.to_le_bytes());
+                hasher.update(file.class);
+            }
+        }
+        if let Ok(cache) = read_json::<LazyCache>(&cache_dir.join("lazymsbuild.json")) {
+            hasher.update(cache.key);
+            hasher.update(cache.database_key);
+        }
+        if let Ok(cache) = read_json::<CheckCache>(&cache_dir.join("lazymsbuild-check.json")) {
+            hasher.update(cache.key);
+        }
+        hash_optional_file_fingerprint(
+            &mut hasher,
+            &cache_dir
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join("builds.json"),
+        )?;
+        if let Some(lazy) = lazy {
+            for profile in lazy
+                .solutions
+                .iter()
+                .flat_map(|solution| solution.profiles.iter())
+            {
+                let database = Path::new(&profile.folder).join("compile_commands.json");
+                hasher.update(display_path(&database));
+                hash_optional_file_fingerprint(&mut hasher, &database)?;
+                if let Some(summary) = summarize_index(&database, cache_dir)? {
+                    hasher.update(summary.files.to_le_bytes());
+                    hasher.update(summary.at);
+                    hasher.update(summary.state);
+                } else {
+                    hasher.update(b"no-index");
+                }
+                hasher.update(
+                    metadata_modified_ns(
+                        &database
+                            .parent()
+                            .unwrap_or(Path::new("."))
+                            .join(".cache/clangd/repoprobe-index.json"),
+                    )
+                    .to_le_bytes(),
+                );
+            }
+        }
+        for path in &dependencies.files {
+            hasher.update(path);
+            hash_optional_file_fingerprint(&mut hasher, Path::new(path))?;
+        }
+        for path in &dependencies.directories {
+            hasher.update(path);
+            hasher.update(metadata_modified_ns(Path::new(path)).to_le_bytes());
+        }
+        Ok(format!("{:x}", hasher.finalize()))
+    };
+    calculate().unwrap_or_default()
+}
+
+fn hash_optional_file_fingerprint(hasher: &mut Sha256, path: &Path) -> Result<()> {
+    if path.is_file() {
+        hash_file_fingerprint(hasher, path)?;
+    } else {
+        hasher.update(display_path(path));
+        hasher.update(b"missing");
+    }
+    Ok(())
 }
 
 fn database_translation_units(database: &Path, repo: &Path) -> Result<Vec<PathBuf>> {
@@ -837,6 +1976,92 @@ fn lazy_status(
     Ok(status)
 }
 
+fn lazy_checks(
+    root: &Path,
+    repo: &Path,
+    settings: &RepoSettings,
+    files: &[PathBuf],
+    solutions: &[LazySolution],
+    refresh: bool,
+) -> (BTreeMap<String, Vec<CheckReport>>, BTreeSet<String>) {
+    let cache_file = root
+        .join("repos")
+        .join(&settings.id)
+        .join("cache/lazymsbuild-check.json");
+    let key = (|| {
+        let mut hasher = Sha256::new();
+        hasher.update(lazy_fingerprint(repo, files)?);
+        for file in files.iter().filter(|file| {
+            file.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    [
+                        "c", "cc", "cpp", "cxx", "c++", "h", "hh", "hpp", "hxx", "inl", "idl",
+                    ]
+                    .iter()
+                    .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+                })
+        }) {
+            hash_file_fingerprint(&mut hasher, file)?;
+        }
+        for profile in solutions
+            .iter()
+            .flat_map(|solution| solution.profiles.iter())
+        {
+            let database = Path::new(&profile.folder).join("compile_commands.json");
+            hasher.update(display_path(&database));
+            if database.exists() {
+                hash_file_fingerprint(&mut hasher, &database)?;
+            } else {
+                hasher.update(b"missing");
+            }
+        }
+        Ok::<_, anyhow::Error>(format!("{:x}", hasher.finalize()))
+    })()
+    .unwrap_or_default();
+    if !refresh
+        && !key.is_empty()
+        && let Ok(cache) = read_json::<CheckCache>(&cache_file)
+        && cache.key == key
+    {
+        return (cache.reports, cache.failed);
+    }
+    let mut reports = BTreeMap::new();
+    let mut failed = BTreeSet::new();
+    for solution in solutions {
+        let output = command(lazymsbuild_executable())
+            .arg("-C")
+            .arg(repo)
+            .arg("--solution")
+            .arg(&solution.path)
+            .args(["check", "--all-profiles", "--json"])
+            .output();
+        let parsed = output.ok().and_then(|output| {
+            matches!(output.status.code(), Some(0 | 1))
+                .then(|| serde_json::from_slice::<Vec<CheckReport>>(&output.stdout).ok())
+                .flatten()
+        });
+        if let Some(value) = parsed {
+            reports.insert(solution.path.clone(), value);
+        } else {
+            failed.insert(solution.path.clone());
+        }
+    }
+    if !key.is_empty()
+        && let Err(error) = write_json_atomic_if_changed(
+            &cache_file,
+            &CheckCache {
+                key,
+                reports: reports.clone(),
+                failed: failed.clone(),
+            },
+        )
+    {
+        eprintln!("warning: cannot cache lazymsbuild check: {error}");
+    }
+    (reports, failed)
+}
+
 pub(crate) fn cached_profile_folder(
     root: &Path,
     settings: &RepoSettings,
@@ -1033,7 +2258,7 @@ fn summarize_database(
     Ok(files)
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct CompileEntry {
     #[serde(default)]
     directory: String,
@@ -1145,7 +2370,6 @@ fn include_directories(entry: &CompileEntry, directory: &Path) -> Vec<PathBuf> {
             "-external:I",
             "/imsvc",
             "-imsvc",
-            "/I",
             "-I",
             "-isystem",
         ] {
@@ -1155,6 +2379,9 @@ fn include_directories(entry: &CompileEntry, directory: &Path) -> Vec<PathBuf> {
                 }
                 break;
             }
+        }
+        if joined.is_none() && argument.starts_with("/I") && argument.len() > 2 {
+            joined = Some(argument[2..].to_string());
         }
         if let Some(value) = joined {
             values.extend(
@@ -1891,6 +3118,23 @@ mod tests {
             include_directories(&command, directory),
             vec![directory.join("relative dir")]
         );
+
+        let lowercase_msvc_switches = CompileEntry {
+            directory: directory.to_string_lossy().to_string(),
+            file: "main.cpp".to_string(),
+            arguments: Some(vec![
+                "/interface".into(),
+                "/internalPartition".into(),
+                "/ifcOutput".into(),
+                "ignored.obj".into(),
+                "/Ireal".into(),
+            ]),
+            command: None,
+        };
+        assert_eq!(
+            include_directories(&lowercase_msvc_switches, directory),
+            vec![directory.join("real")]
+        );
     }
 
     #[test]
@@ -1978,6 +3222,174 @@ mod tests {
         assert!(pattern_is_new(&repo, "Demo.sln", "Release|x64"));
     }
 
+    #[test]
+    fn generated_names_follow_idl_outputs_and_com_type_suffixes() {
+        let stems = BTreeSet::from(["proxy".to_string()]);
+        for name in [
+            "proxy_h.h",
+            r"out\proxy.h",
+            "proxy_i.c",
+            "proxy_p.c",
+            "proxy.tlb",
+            "dlldata.c",
+            "import.tlh",
+            "import.tli",
+        ] {
+            assert!(generated_include_name(name, &stems), "{name}");
+        }
+        assert!(!generated_include_name("proxy_other.h", &stems));
+        assert!(!generated_include_name(r"generated\ordinary.h", &stems));
+    }
+
+    #[test]
+    fn unassigned_reports_never_project_and_excluded_only_separately() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let source = repo.join("source.cpp");
+        let excluded = repo.join("excluded.cpp");
+        let missing = repo.join("missing.cpp");
+        let notes = repo.join("notes.txt");
+        let classes = vec![
+            (source.clone(), "cpp".to_string()),
+            (excluded.clone(), "cpp".to_string()),
+            (missing.clone(), "cpp".to_string()),
+            (notes.clone(), "other_text".to_string()),
+        ];
+        let reports = BTreeMap::from([(
+            display_path(&repo.join("Demo.sln")),
+            vec![CheckReport {
+                profile: "Debug|x64".to_string(),
+                database_exists: true,
+                coverage: CheckCoverage::default(),
+                stale: Vec::new(),
+                unreadable: BTreeMap::new(),
+                projects: vec![CheckProject {
+                    name: "Demo".to_string(),
+                    path: display_path(&repo.join("Demo.vcxproj")),
+                    builds: true,
+                    configuration_type: Some("Application".to_string()),
+                    sources: vec![display_path(&source)],
+                    excluded: vec![display_path(&excluded)],
+                    headers: Vec::new(),
+                }],
+            }],
+        )]);
+        let assignment = calculate_assignments(
+            &repo,
+            &classes,
+            &SkipGlobs::new(&[]).unwrap(),
+            &[],
+            AssignmentContext {
+                reports: &reports,
+                analysed_files: &BTreeSet::new(),
+                solution_count: 1,
+                failed_count: 0,
+            },
+        );
+        assert_eq!(assignment.unassigned.total, 2);
+        assert_eq!(assignment.unassigned.not_in_any_project, 1);
+        assert_eq!(assignment.unassigned.excluded_everywhere, 1);
+        assert_eq!(
+            assignment.not_in_any_project,
+            BTreeSet::from([display_path(&missing)])
+        );
+        assert_eq!(
+            assignment.excluded_everywhere,
+            BTreeSet::from([display_path(&excluded)])
+        );
+        assert!(
+            !assignment
+                .not_in_any_project
+                .contains(&display_path(&notes))
+        );
+        assert!(assignment.unassigned.complete);
+    }
+
+    #[test]
+    fn unreadable_scanned_file_becomes_include_not_found() {
+        let path = PathBuf::from(r"C:\repo\locked.h");
+        let mut files = crate::index::CheckFiles::default();
+        add_unreadable_problem(
+            &mut files,
+            &crate::include_scan::UnreadableFile {
+                path: path.clone(),
+                error: "access denied".to_string(),
+            },
+        );
+        assert_eq!(files.include_not_found.len(), 1);
+        assert_eq!(files.include_not_found[0].name, display_path(&path));
+        assert_eq!(files.include_not_found[0].reason, "unreadable");
+        assert_eq!(files.include_not_found[0].from, [display_path(&path)]);
+    }
+
+    #[test]
+    fn parse_errors_exclude_unresolved_include_closures() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let cache = temp.path().join("cache");
+        let database = temp.path().join("compile_commands.json");
+        fs::create_dir_all(&repo).unwrap();
+        let broken = repo.join("broken.cpp");
+        let other = repo.join("other.cpp");
+        fs::write(&broken, b"#include \"missing.h\"\n").unwrap();
+        fs::write(&other, b"int value;\n").unwrap();
+        fs::write(
+            &database,
+            serde_json::to_vec(&serde_json::json!([
+                {
+                    "directory": display_path(&repo),
+                    "file": display_path(&broken),
+                    "arguments": []
+                },
+                {
+                    "directory": display_path(&repo),
+                    "file": display_path(&other),
+                    "arguments": []
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let analysis = crate::index::Analysis {
+            analysed: 2,
+            inside: 2,
+            registered: 0,
+            other: 0,
+            translation_units: 2,
+            headers: 0,
+            matched: 2,
+            stale: 0,
+            unindexed: 0,
+            too_long: 0,
+            had_errors: 2,
+            had_error_paths: vec![display_path(&broken), display_path(&other)],
+            analysed_paths: vec![display_path(&broken), display_path(&other)],
+            digest_mode: "xxh3",
+            version: Some(20),
+            unreadable_shards: 0,
+            stale_files: Vec::new(),
+            unindexed_files: Vec::new(),
+            unsavable_files: Vec::new(),
+        };
+        let (files, _, _) = layered_files(
+            &database,
+            LayerCheckContext {
+                repo: &repo,
+                idl_stems: &BTreeSet::from(["proxy".to_string()]),
+                cache_dir: &cache,
+                all_settings: &[],
+                global: &GlobalSettings::default(),
+                analysis: Some(&analysis),
+                report: None,
+                prepared: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(files.parse_errors, [display_path(&other)]);
+        assert_eq!(files.include_not_found[0].name, "missing.h");
+    }
+
     fn lazy_profile(name: &str, active: bool) -> LazyProfile {
         LazyProfile {
             profile: name.to_string(),
@@ -1992,6 +3404,61 @@ mod tests {
             updated_at: None,
             folder: String::new(),
         }
+    }
+
+    #[test]
+    fn a_cached_status_takes_the_editor_pattern_from_this_run() {
+        let repo = Path::new(r"C:\src\repo");
+        let pattern = |profile: &str, active: bool| PatternStatus {
+            configuration: profile.split('|').next().unwrap().to_string(),
+            platform: profile.split('|').nth(1).unwrap().to_string(),
+            profile: profile.to_string(),
+            policy: Policy::Target,
+            reason: None,
+            new: false,
+            active,
+            db: None,
+            build: None,
+            files: None,
+            index: None,
+            mirror: None,
+            gaps: None,
+        };
+        let mut status = RepoStatus {
+            id: "repo-1".to_string(),
+            path: display_path(repo),
+            kind: "repo".to_string(),
+            error: None,
+            files: FileCounts::default(),
+            analysed_translation_units: 0,
+            cpp_sources_not_in_any_target_database: 0,
+            analysed_files: 0,
+            hidden_or_excluded_only: 0,
+            unassigned: Default::default(),
+            skipped_units: Vec::new(),
+            units: vec![UnitStatus {
+                path: "Demo.sln".to_string(),
+                kind: "sln".to_string(),
+                policy: Policy::Target,
+                reason: None,
+                new: false,
+                patterns: vec![pattern("Debug|x64", true), pattern("Release|x64", false)],
+            }],
+        };
+        // The person switched to Release|x64 since the cache was written.
+        let lazy = LazyStatus {
+            solutions: vec![LazySolution {
+                path: r"C:\src\repo\Demo.sln".to_string(),
+                active_profile: Some("Release|x64".to_string()),
+                profiles: vec![
+                    lazy_profile("Debug|x64", false),
+                    lazy_profile("Release|x64", true),
+                ],
+            }],
+        };
+        refresh_active_patterns(&mut status, &lazy, repo);
+        let active: Vec<bool> = status.units[0].patterns.iter().map(|p| p.active).collect();
+        assert_eq!(active, [false, true]);
     }
 
     #[test]

@@ -82,11 +82,60 @@ pub struct StaleFile {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NamedPath {
+    pub name: String,
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectProblem {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeneratedProblem {
+    pub name: String,
+    pub reason: String,
+    pub from: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IncludeProblem {
+    pub name: String,
+    pub reason: String,
+    pub from: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnreadableProblem {
+    pub path: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct CheckFiles {
     pub index_stale: Vec<StaleFile>,
     pub unindexed: Vec<String>,
     pub index_unsavable: Vec<String>,
+    #[serde(default)]
+    pub db_stale: Vec<NamedPath>,
+    #[serde(default)]
+    pub coverage_short: Vec<String>,
+    #[serde(default)]
+    pub unbuildable_project: Vec<ProjectProblem>,
+    #[serde(default)]
+    pub missing_generated: Vec<GeneratedProblem>,
+    #[serde(default)]
+    pub include_not_found: Vec<IncludeProblem>,
+    #[serde(default)]
+    pub outside_workspace: Vec<String>,
+    #[serde(default)]
+    pub clang_unreadable: Vec<UnreadableProblem>,
+    #[serde(default)]
+    pub parse_errors: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -95,6 +144,8 @@ pub struct GapSummary {
     pub total: usize,
     #[serde(default)]
     pub kinds: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub unchecked_kinds: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -104,6 +155,28 @@ pub struct CheckResult {
     pub profile: String,
     pub gaps: GapSummary,
     pub files: CheckFiles,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnassignedDetails {
+    pub total: usize,
+    pub not_in_any_project: Vec<String>,
+    pub excluded_everywhere: Vec<String>,
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PatternGapSummary {
+    pub unit: String,
+    pub profile: String,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RepoCheckResult {
+    pub repo: String,
+    pub unassigned: UnassignedDetails,
+    pub patterns: Vec<PatternGapSummary>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +192,8 @@ pub struct Analysis {
     pub unindexed: usize,
     pub too_long: usize,
     pub had_errors: usize,
+    pub had_error_paths: Vec<String>,
+    pub analysed_paths: Vec<String>,
     pub digest_mode: &'static str,
     pub version: Option<u32>,
     /// Shards that could not be read; their files count as unindexed.
@@ -298,6 +373,12 @@ pub fn analyse(
 
     let tu_keys: HashSet<_> = translation_units
         .iter()
+        .filter(|path| path.is_file())
+        .map(|path| path_key(path))
+        .collect();
+    let missing_tu_keys: HashSet<_> = translation_units
+        .iter()
+        .filter(|path| !path.is_file())
         .map(|path| path_key(path))
         .collect();
     let repo_key = path_key(repo);
@@ -310,6 +391,9 @@ pub fn analyse(
     let mut reachable = translation_units
         .iter()
         .filter(|path| {
+            if !path.is_file() {
+                return false;
+            }
             if is_inside(path) {
                 return true;
             }
@@ -329,6 +413,9 @@ pub fn analyse(
             continue;
         };
         for include in &file.includes {
+            if missing_tu_keys.contains(&path_key(include)) {
+                continue;
+            }
             if !is_inside(include) {
                 let kind = classify(include);
                 if kind == "toolchain" || kind == "sdk" {
@@ -355,6 +442,7 @@ pub fn analyse(
     let mut unindexed = 0;
     let mut too_long = 0;
     let mut had_errors = 0;
+    let mut had_error_paths = Vec::new();
     let mut inside = 0;
     let mut registered = 0;
     let mut other = 0;
@@ -374,6 +462,7 @@ pub fn analyse(
             translation_unit_count += 1;
             if by_path.get(key).is_some_and(|file| file.flags & 2 != 0) {
                 had_errors += 1;
+                had_error_paths.push(display_path(path));
             }
         }
         let Some(indexed) = by_path.get(key) else {
@@ -426,8 +515,14 @@ pub fn analyse(
     stale_files.sort_by(|a, b| a.path.cmp(&b.path));
     unindexed_files.sort_unstable();
     unsavable_files.sort_unstable();
+    had_error_paths.sort_unstable();
+    let mut analysed_paths = reachable
+        .values()
+        .map(|path| display_path(path))
+        .collect::<Vec<_>>();
+    analysed_paths.sort_unstable();
     Ok(Some(Analysis {
-        analysed: reachable.len(),
+        analysed: analysed_paths.len(),
         inside,
         registered,
         other,
@@ -438,6 +533,8 @@ pub fn analyse(
         unindexed,
         too_long,
         had_errors,
+        had_error_paths,
+        analysed_paths,
         digest_mode,
         version,
         unreadable_shards,
@@ -634,6 +731,7 @@ pub fn gaps(
             checked: vec!["db".to_string()],
             total: 1,
             kinds: BTreeMap::from([("db_missing".to_string(), 1)]),
+            unchecked_kinds: vec!["db_build_drift".to_string(), "parse_errors".to_string()],
         };
     }
     if !index_exists {
@@ -641,6 +739,7 @@ pub fn gaps(
             checked: vec!["db".to_string()],
             total: 0,
             kinds: BTreeMap::new(),
+            unchecked_kinds: vec!["db_build_drift".to_string(), "parse_errors".to_string()],
         };
     }
     let Some(analysis) = analysis else {
@@ -649,6 +748,7 @@ pub fn gaps(
             checked: vec!["db".to_string(), "index".to_string()],
             total: 1,
             kinds: BTreeMap::from([("index_unreadable".to_string(), 1)]),
+            unchecked_kinds: vec!["db_build_drift".to_string()],
         };
     };
     let kinds = BTreeMap::from([
@@ -661,6 +761,7 @@ pub fn gaps(
         checked: vec!["db".to_string(), "index".to_string()],
         total: kinds.values().sum(),
         kinds,
+        unchecked_kinds: vec!["db_build_drift".to_string()],
     }
 }
 
@@ -913,6 +1014,24 @@ mod tests {
     }
 
     #[test]
+    fn missing_translation_units_are_not_part_of_the_index_set() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        let generated = repo.join("generated.cpp");
+        let analysis = analyse(
+            &temp.path().join("db/compile_commands.json"),
+            &cache,
+            &repo,
+            &[generated],
+            |_| "other".to_string(),
+        );
+        assert!(analysis.unwrap().is_none());
+    }
+
+    #[test]
     fn content_changes_invalidate_digest_cache_and_restore() {
         let temp = tempdir().unwrap();
         let repo = temp.path().join("repo");
@@ -944,7 +1063,9 @@ mod tests {
         assert_eq!(scan().matched, 1);
         fs::remove_file(&main).unwrap();
         let missing = scan();
-        assert_eq!(missing.stale_files[0].reason, "missing");
+        // A missing database translation unit belongs to the DB layer, not index S.
+        assert_eq!(missing.analysed, 0);
+        assert!(missing.stale_files.is_empty());
     }
 
     #[test]
@@ -986,6 +1107,8 @@ mod tests {
             unindexed: 0,
             too_long: 0,
             had_errors: 0,
+            had_error_paths: Vec::new(),
+            analysed_paths: Vec::new(),
             digest_mode: "xxh3",
             version: Some(20),
             unreadable_shards: 0,

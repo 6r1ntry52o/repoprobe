@@ -111,6 +111,9 @@ A repository appears once, even if referenced by several workspaces:
 | `files` | `all`, `cpp`, `other_text`, `binary`, `ignored`, and `in_skipped_folders` counts |
 | `analysed_translation_units` | Union of translation units in target-pattern databases |
 | `cpp_sources_not_in_any_target_database` | C/C++ source files outside skip globs absent from that union |
+| `analysed_files` | Unique files in target-pattern index/include closures that are inside this repository |
+| `hidden_or_excluded_only` | Files present only through hidden or excluded pattern project membership |
+| `unassigned` | `{total, not_in_any_project, excluded_everywhere, complete}` for C/C++ repository files outside skip globs |
 | `skipped_units` | Unit `{path, reason}` pairs omitted by skip globs |
 | `units` | Non-skipped `.sln` and `.slnx` ledgers |
 
@@ -159,14 +162,38 @@ Each pattern has:
   replace the previous record.
 - `gaps` is `null` for excluded and hidden patterns. Target patterns with no
   database use `{"checked":["db"],"total":1,"kinds":{"db_missing":1}}`; a database
-  without an index uses `{"checked":["db"],"total":0,"kinds":{}}`. With an index,
-  `checked` is `["db","index"]` and `kinds` always includes `index_stale`,
-  `unindexed`, `index_unsavable`, and `index_old_database` (including zero values).
-  `total` is their sum. `index_old_database` is 1 when `index.state` is `stale`.
+  without an index uses `checked:["db","files","read"]`; with an index, `index` is
+  added. `total` is the sum of `kinds`.
+  `unchecked_kinds` contains `db_build_drift` until binlog comparison is implemented,
+  plus `parse_errors` when no index exists.
+  Every count is a number of items in that kind, not a percentage or byte count.
   When shards exist but cannot be analysed, `kinds` is `{"index_unreadable":1}`.
   The layers are `mirror`, `db`, `files`, `index`, `read`, and `clangd`; a pattern is
-  complete only when every layer is in `checked` and `total` is 0, which no stage-3a
-  pattern reaches.
+  complete only when every layer is in `checked`, no kind remains unchecked, and
+  `total` is 0.
+
+The short-check gap kinds are:
+
+| Kind | Layer / unit | Meaning and action |
+| --- | --- | --- |
+| `db_stale` | DB / project | lazymsbuild reports a stale project; refresh the database or project |
+| `coverage_short` | DB / file | lazymsbuild lists a file missing from DB coverage; include it in a build |
+| `unbuildable_project` | DB / project | a `builds:true` project has `Makefile` configuration type; provide compilable commands |
+| `missing_generated` | DB / unique name | a missing DB translation unit or generated include/import; run its generation step |
+| `index_stale` | index / file | an indexed source differs from disk; reindex it |
+| `unindexed` | index / file | a reachable existing file has no shard; index it |
+| `index_unsavable` | index / file | clangd cannot save the long shard filename; shorten or rename it |
+| `index_old_database` | index / pattern | the index predates the current database; reindex |
+| `outside_workspace` | files / file | analysed `other` file is outside repos/toolchain/SDK; register or inspect it |
+| `include_not_found` | read / unique name+reason | a non-generated include is absent (`not_found`), unreadable (`unreadable`), or not UTF-8 (`not_utf8`); add/fix access or encoding |
+| `clang_unreadable` | read / file | `/clr` syntax or an `#import` file cannot be completely read by clang; use a compatible translation unit |
+| `parse_errors` | read / translation unit | indexed `HadErrors` remains after subtracting missing files, unresolved includes, and clang-unreadable closures |
+
+`repo.unassigned` counts non-ignored Git-tracked and untracked files outside skip globs
+that are absent from all project `sources`/`headers`/`excluded`, all database translation
+units, and all scanned/indexed analysed files. `not_in_any_project` is completely absent;
+`excluded_everywhere` appears only in `excluded`. `complete` is false when any build
+unit's `check --all-profiles --json` could not be read.
 - `mirror` remains `null`.
 
 An orphan has `id`, optional `path`, `reason`, and recursive `size` in bytes. Orphans are
@@ -187,7 +214,16 @@ index folder, since the patterns of a repository share `cache/`), keyed by shard
 size, and modification time, and `index-digests.json`, keyed by source path, size, and
 modification time. Cached shard reads retain the own source path, flags, digest,
 direct includes, format version, and shard time. Cached digest reads retain the
-XXH3-64 value; unchanged data is not read again.
+XXH3-64 value; unchanged data is not read again. Stage 3b adds
+`lazymsbuild-check.json`, keyed by project/DB metadata, and
+`include-directives.json`, keyed by each file's path, length, and modification time.
+The include cache performs only `stat` calls for unchanged files. Recursive include
+scanning is limited to depth 16 and reuses resolution and closure results across
+translation units and patterns. `short-check.json` stores the repository-level
+short-check result and detailed per-pattern results. Its private key includes the
+lazymsbuild check key, database and index summaries, repository file metadata, and
+the metadata of include folders and previously scanned outside files. Writes use
+temporary-file replacement.
 
 ## `check --json`
 
@@ -212,7 +248,15 @@ as build and switch operations. JSON has:
   "files":{
     "index_stale":[{"path":"C:\\src\\header.h","reason":"changed"}],
     "unindexed":[],
-    "index_unsavable":[]
+    "index_unsavable":[],
+    "db_stale":[{"name":"A","path":"C:\\src\\A.vcxproj","reason":"changed"}],
+    "coverage_short":[],
+    "unbuildable_project":[],
+    "missing_generated":[{"name":"proxy_h.h","reason":"include","from":["C:\\src\\main.cpp"]}],
+    "include_not_found":[{"name":"missing.h","reason":"not_found","from":["C:\\src\\main.cpp"]}],
+    "outside_workspace":[],
+    "clang_unreadable":[{"path":"C:\\src\\main.cpp","reason":"import"}],
+    "parse_errors":[]
   }
 }
 ```
@@ -221,6 +265,11 @@ as build and switch operations. JSON has:
 works when the index is absent, returning that pattern's database-only gaps and
 empty `files`. Text output prints each gap kind and count, followed by at most 20
 paths for kinds that have file details.
+
+`repoprobe check <repo> [--json]` returns repository unassignment with
+`not_in_any_project:[path]`, `excluded_everywhere:[path]`, `total`, and `complete`,
+plus each pattern's `unit`, `profile`, and gap `total`. This form performs the same
+cached short checks and does not run clangd.
 
 ## Operations and jobs
 

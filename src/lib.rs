@@ -1,3 +1,4 @@
+pub mod include_scan;
 pub mod index;
 pub mod jobs;
 pub mod lsp;

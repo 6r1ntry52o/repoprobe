@@ -244,6 +244,14 @@ pub struct SkippedUnit {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct UnassignedSummary {
+    pub total: usize,
+    pub not_in_any_project: usize,
+    pub excluded_everywhere: usize,
+    pub complete: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepoStatus {
     pub id: String,
@@ -253,6 +261,12 @@ pub struct RepoStatus {
     pub files: FileCounts,
     pub analysed_translation_units: usize,
     pub cpp_sources_not_in_any_target_database: usize,
+    #[serde(default)]
+    pub analysed_files: usize,
+    #[serde(default)]
+    pub hidden_or_excluded_only: usize,
+    #[serde(default)]
+    pub unassigned: UnassignedSummary,
     pub skipped_units: Vec<SkippedUnit>,
     pub units: Vec<UnitStatus>,
 }

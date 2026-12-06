@@ -140,8 +140,8 @@ struct SwitchArgs {
 #[derive(Debug, Args)]
 struct CheckArgs {
     repo: String,
-    unit: String,
-    profile: String,
+    unit: Option<String>,
+    profile: Option<String>,
     #[arg(long)]
     json: bool,
 }
@@ -243,7 +243,28 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn check_command(root: &Path, args: CheckArgs) -> Result<()> {
-    let result = repoprobe::status::check_pattern(root, &args.repo, &args.unit, &args.profile)?;
+    let (unit, profile) = match (args.unit.as_deref(), args.profile.as_deref()) {
+        (Some(unit), Some(profile)) => (unit, profile),
+        (None, None) => {
+            let result = repoprobe::status::check_repository(root, &args.repo)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "unassigned\t{}\t{}\t{}",
+                    result.unassigned.not_in_any_project.len(),
+                    result.unassigned.excluded_everywhere.len(),
+                    result.unassigned.total
+                );
+                for pattern in result.patterns {
+                    println!("{}\t{}\t{}", pattern.unit, pattern.profile, pattern.total);
+                }
+            }
+            return Ok(());
+        }
+        _ => bail!("unit and profile must be supplied together"),
+    };
+    let result = repoprobe::status::check_pattern(root, &args.repo, unit, profile)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
@@ -259,6 +280,39 @@ fn check_command(root: &Path, args: CheckArgs) -> Result<()> {
                 .collect(),
             "unindexed" => result.files.unindexed.clone(),
             "index_unsavable" => result.files.index_unsavable.clone(),
+            "db_stale" => result
+                .files
+                .db_stale
+                .iter()
+                .map(|item| item.path.clone())
+                .collect(),
+            "coverage_short" => result.files.coverage_short.clone(),
+            "unbuildable_project" => result
+                .files
+                .unbuildable_project
+                .iter()
+                .map(|item| item.path.clone())
+                .collect(),
+            "missing_generated" => result
+                .files
+                .missing_generated
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            "include_not_found" => result
+                .files
+                .include_not_found
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+            "outside_workspace" => result.files.outside_workspace.clone(),
+            "clang_unreadable" => result
+                .files
+                .clang_unreadable
+                .iter()
+                .map(|item| item.path.clone())
+                .collect(),
+            "parse_errors" => result.files.parse_errors.clone(),
             _ => Vec::new(),
         };
         for path in paths.into_iter().take(20) {
