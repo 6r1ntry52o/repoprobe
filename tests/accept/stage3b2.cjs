@@ -16,10 +16,14 @@ function check(name, ok, detail = "") {
 }
 
 const LAYERS = ["mirror", "db", "files", "index", "read", "clangd"];
-const ORDER = ["db_missing", "db_stale", "coverage_short", "unbuildable_project", "missing_generated", "db_build_drift",
+// The specification's layer order (mirror, database, files, index, read); stage 3c added the mirror layer
+// and "clangd database differs" (shown after the index kinds).
+const ORDER = ["mirror_missing", "mirror_stale", "reading_estimated", "build_reading_mismatch", "db_missing", "db_stale", "coverage_short", "unbuildable_project", "missing_generated", "db_build_drift",
   "outside_workspace", "index_stale", "unindexed", "index_unsavable", "index_old_database", "index_unreadable",
-  "include_not_found", "clang_unreadable", "parse_errors"];
+  "clangd_wrong_database", "include_not_found", "clang_unreadable", "parse_errors"];
 const NAMES = {
+  mirror_missing: "写していない", mirror_stale: "写しが古い", reading_estimated: "読み方が推定",
+  build_reading_mismatch: "ビルドと読み方が違う", clangd_wrong_database: "clangd の DB が違う",
   db_missing: "DB が無い", db_stale: "DB が古い", coverage_short: "網羅が欠ける", unbuildable_project: "DB を作れないプロジェクト",
   missing_generated: "まだ無い生成物", db_build_drift: "DB とビルドのずれ", outside_workspace: "ワークスペースの外",
   index_stale: "索引が古い", unindexed: "未索引", index_unsavable: "索引を保存できない", index_old_database: "索引の後に DB が変わった",
@@ -100,7 +104,7 @@ const ws = raw.workspaces.find((w) => w.file.includes("〇〇開発"));
 const model = logic.managementModel(status, ws.file);
 const debug = model.rows.find((r) => r.repoId === repoB.id && r.unitPath === "B本体.sln" && r.patternProfile === "Debug|x64");
 const debugGaps = repoB.units.find((u) => u.path === "B本体.sln").patterns.find((p) => p.profile === "Debug|x64").gaps;
-const wantLine = ORDER.filter((k) => (debugGaps.kinds[k] ?? 0) > 0).map((k) => `${NAMES[k]} ${debugGaps.kinds[k]}`).join("・");
+const wantLine = ORDER.filter((k) => (debugGaps.kinds[k] ?? 0) > 0).map((k) => `${NAMES[k]} ${debugGaps.kinds[k].toLocaleString("en-US")}`).join("・");
 const title = debug.cells[14].title ?? "";
 check("Debug|x64: kinds in layer order with Japanese names", title.split("\n")[0] === wantLine, `got '${title.split("\n")[0]}' want '${wantLine}'`);
 check("Debug|x64: unchecked lists 写し・clangd の DB・DB とビルドのずれ",
@@ -118,8 +122,9 @@ check("リポB heading: ・どこにも無い 47", headingB && headingB.text.inc
 const picks = logic.patternQuickPickItems(status, repoB.id);
 const pickRelease = picks.find((p) => p.unit === "B本体.sln" && p.profile === "Release|x64");
 const pickDebug = picks.find((p) => p.unit === "B本体.sln" && p.profile === "Debug|x64");
-check("quick pick: no ✕ for the pattern without index, ✕ 漏れ 13 for Debug|x64",
-  pickRelease && !pickRelease.description.includes("漏れ") && pickDebug && pickDebug.description.includes("✕ 漏れ 13"),
+const debugTotal = debugGaps.total.toLocaleString("en-US");
+check(`quick pick: no ✕ for the pattern without index, ✕ 漏れ ${debugTotal} for Debug|x64 (its gaps.total)`,
+  pickRelease && !pickRelease.description.includes("漏れ") && pickDebug && pickDebug.description.includes(`✕ 漏れ ${debugTotal}`),
   `${pickRelease?.description} / ${pickDebug?.description}`);
 const active = repoB.units.flatMap((u) => u.patterns.map((p) => ({ u, p }))).find(({ p }) => p.active);
 if (active) {
