@@ -513,7 +513,7 @@ fn hash_optional_path(hasher: &mut sha2::Sha256, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn fallback_mirror_root(config: &Path, repo: &Path) -> Option<String> {
+pub(crate) fn fallback_mirror_root(config: &Path, repo: &Path) -> Option<String> {
     let value: serde_json::Value = read_json(config).ok()?;
     let root = value.get("mirror")?.as_str()?;
     Some(

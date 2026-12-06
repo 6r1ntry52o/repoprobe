@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -271,6 +272,49 @@ pub struct RepoStatus {
     pub units: Vec<UnitStatus>,
     #[serde(default)]
     pub mirror: Option<crate::mirror::MirrorSummary>,
+    #[serde(default)]
+    pub clangd: Option<ClangdDatabaseStatus>,
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub(crate) mirror_root: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClangdDatabaseStatus {
+    pub state: String,
+    pub reason: Option<String>,
+    pub workspace: Option<String>,
+    pub file: Option<String>,
+    pub expected: Option<String>,
+    pub loaded: Option<String>,
+    pub clangd: Option<String>,
+    pub arguments: Vec<String>,
+    pub config_errors: Vec<ClangdConfigError>,
+    pub checked_at: Option<String>,
+}
+
+impl Default for ClangdDatabaseStatus {
+    fn default() -> Self {
+        Self {
+            state: "none".to_string(),
+            reason: None,
+            workspace: None,
+            file: None,
+            expected: None,
+            loaded: None,
+            clangd: None,
+            arguments: Vec::new(),
+            config_errors: Vec::new(),
+            checked_at: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClangdConfigError {
+    pub file: String,
+    pub line: u64,
+    pub column: u64,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

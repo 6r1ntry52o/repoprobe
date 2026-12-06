@@ -1,3 +1,4 @@
+pub mod clangd_database;
 pub mod include_scan;
 pub mod index;
 pub mod jobs;

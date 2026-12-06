@@ -116,6 +116,7 @@ A repository appears once, even if referenced by several workspaces:
 | `unassigned` | `{total, not_in_any_project, excluded_everywhere, complete}` for C/C++ repository files outside skip globs |
 | `skipped_units` | Unit `{path, reason}` pairs omitted by skip globs |
 | `units` | Non-skipped `.sln` and `.slnx` ledgers |
+| `clangd` | Result of checking one existing translation unit with the editor's clangd launch configuration |
 
 `files.all` counts Git-tracked and untracked non-ignored files. Git-ignored files are
 reported separately by `files.ignored` and are excluded from the class counts, unit
@@ -196,6 +197,7 @@ The short-check gap kinds are:
 | `include_not_found` | read / unique name+reason | a non-generated include is absent (`not_found`), unreadable (`unreadable`), or not UTF-8 (`not_utf8`); add/fix access or encoding |
 | `clang_unreadable` | read / file | `/clr` syntax or an `#import` file cannot be completely read by clang; use a compatible translation unit |
 | `parse_errors` | read / translation unit | indexed `HadErrors` remains after subtracting missing files, unresolved includes, and clang-unreadable closures |
+| `clangd_wrong_database` | clangd / pattern | the editor clangd loaded another database, no database, or did not use the mixenc entry for a mirrored repository |
 
 `repo.unassigned` counts non-ignored Git-tracked and untracked files outside skip globs
 that are absent from all project `sources`/`headers`/`excluded`, all database translation
@@ -207,6 +209,17 @@ unit's `check --all-profiles --json` could not be read.
 ```json
 {"needed":true,"config":"D:\\state\\settings\\sample.mixenc.json","synced_at":"2026-12-06T10:00:00.000+09:00","files":12,"mirrored":10,"binary":0,"undecided":1,"skipped":0,"failed":1,"estimated":1,"stale":2,"not_listed":1,"non_utf8":3}
 ```
+
+`repo.clangd` has `state` (`correct`, `entry`, `wrong`, `unknown`, or `none`),
+optional `reason`, the selected `workspace`, checked `file`, `expected` and `loaded`
+database paths, the `clangd` executable and effective `arguments`, parsed
+`config_errors` (`file`, `line`, `column`, `message`), and `checked_at`. `entry`
+means mixenc's editor entry launched clangd against a mirrored file; `correct`
+means a normal repository file loaded the active pattern's database. `wrong` has
+`other_database`, `no_database`, `not_entry`, or `no_mirror` as its reason.
+`none` is used when no active target pattern has an existing in-repository
+translation unit. Launch, discovery, and timeout failures are `unknown` with a
+reason.
 
 `needed` is true when a non-ignored repository C/C++ file or a target pattern's
 analysed file (including outside files, excluding Visual Studio and Windows Kits)
@@ -272,13 +285,20 @@ XXH3-64 value; unchanged data is not read again. Stage 3b adds
 Stage 3c-1 adds `encodings.json`, keyed by the complete file's path, size, and
 modification time, and `mixenc-files.json`, keyed by the mixenc config and the
 size/modification time of files under the mirror's `.mixenc` state directory.
+`clangd-database.json` stores the last `repo.clangd` result. Its key includes the
+clangd executable and editor arguments; workspace and VS Code user settings
+timestamps; clangd user/`LAZYMSBUILD_CLANGD_CONFIG` files; original and mirror
+`.clangd` files; expected database and checked source file metadata; and mirror
+state `repo.json`. An unchanged key reuses the result without launching clangd.
 The include cache performs only `stat` calls for unchanged files. Recursive include
 scanning is limited to depth 16 and reuses resolution and closure results across
 translation units and patterns. `short-check.json` stores the repository-level
 short-check result and detailed per-pattern results. Its private key includes the
 lazymsbuild check key, database and index summaries, repository file metadata, and
 the metadata of include folders and previously scanned outside files. Writes use
-temporary-file replacement.
+temporary-file replacement. Because lazymsbuild currently remembers an explicitly
+selected solution even for read-only commands, repoprobe records the editor's
+solution before `status` checks each solution and restores it afterwards.
 
 ## `check --json`
 

@@ -18,6 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct LazyStatus {
     solutions: Vec<LazySolution>,
+    #[serde(skip)]
+    remembered_solution: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -280,6 +282,30 @@ pub fn build_status(root: &Path, workspace: Option<&Path>, refresh: bool) -> Res
         .map(|setting| status_repo(root, setting, &settings, refresh))
         .collect::<Result<Vec<_>>>()?;
     repos.sort_by(|a, b| a.id.cmp(&b.id));
+    let clangd = crate::jobs::find_clangd(root)?;
+    for repo in &mut repos {
+        let mirror_config = repo
+            .mirror
+            .as_ref()
+            .and_then(|mirror| mirror.config.as_deref())
+            .map(PathBuf::from);
+        if repo.mirror_root.is_none()
+            && let Some(config) = mirror_config
+        {
+            repo.mirror_root = crate::mirror::fallback_mirror_root(&config, Path::new(&repo.path))
+                .map(PathBuf::from);
+        }
+        // A broken workspace file or an unreadable database must not stop the whole status.
+        let checked =
+            crate::clangd_database::check_repository(root, repo, &workspaces, clangd.as_ref())
+                .unwrap_or_else(|error| crate::model::ClangdDatabaseStatus {
+                    state: "unknown".to_string(),
+                    reason: Some(format!("check_failed: {error:#}")),
+                    ..Default::default()
+                });
+        repo.clangd = Some(checked);
+        crate::clangd_database::apply_gap(repo);
+    }
     for repo in &repos {
         if let Err(error) = write_json_atomic(
             &root.join("repos").join(&repo.id).join("manifest.json"),
@@ -298,7 +324,7 @@ pub fn build_status(root: &Path, workspace: Option<&Path>, refresh: bool) -> Res
                 path: display_path(&executable_path(&executable)),
                 version: lazymsbuild_version(),
             },
-            clangd: crate::jobs::find_clangd(root)?,
+            clangd,
         },
         workspaces,
         repos,
@@ -335,6 +361,7 @@ pub fn check_pattern(
                 .find(|candidate| candidate.profile == profile)
         })
         .with_context(|| format!("cannot find pattern {unit_name}|{profile}"))?;
+    let active = pattern.active;
     let short_cache = read_json::<ShortCheckCache>(
         &root
             .join("repos")
@@ -348,7 +375,9 @@ pub fn check_pattern(
             .get(&check_cache_key(&unit_name, profile))
             .cloned()
     }) {
-        return Ok(result);
+        return Ok(crate::clangd_database::apply_cached_to_check(
+            root, &settings.id, active, result,
+        ));
     }
     let mut files = crate::index::CheckFiles::default();
     let database_entries = pattern.db.as_ref().map_or(0, |database| database.entries);
@@ -481,13 +510,16 @@ pub fn check_pattern(
         }
         gaps.total = gaps.kinds.values().sum();
     }
-    Ok(crate::index::CheckResult {
-        repo: settings.id,
+    let result = crate::index::CheckResult {
+        repo: settings.id.clone(),
         unit: unit_name,
         profile: profile.to_string(),
         gaps,
         files,
-    })
+    };
+    Ok(crate::clangd_database::apply_cached_to_check(
+        root, &settings.id, active, result,
+    ))
 }
 
 pub fn check_repository(root: &Path, repository: &str) -> Result<crate::index::RepoCheckResult> {
@@ -1057,6 +1089,7 @@ fn status_repo(
             settings,
             &discovered.files,
             &status.solutions,
+            status.remembered_solution.as_deref(),
             refresh,
         ),
         None => (BTreeMap::new(), BTreeSet::new()),
@@ -1422,6 +1455,8 @@ fn status_repo(
         skipped_units,
         units,
         mirror: Some(mirror_state.summary),
+        clangd: None,
+        mirror_root: mirror_state.mirror_root,
     };
     let repository = assignment_to_repository_check(&status, &assignment, &settings.id);
     let dependencies: ShortCheckDependencies = short_dependencies.into();
@@ -2136,6 +2171,7 @@ fn lazy_status(
     {
         let mut status = status;
         let path = run_lazy_optional(repo, &["path"])?;
+        status.remembered_solution = lazy_path_solution(path.as_ref());
         apply_editor_path(&mut status, path);
         return Ok(status);
     }
@@ -2143,6 +2179,7 @@ fn lazy_status(
     let mut status: LazyStatus =
         serde_json::from_value(status_value).context("invalid lazymsbuild status --json output")?;
     let path = run_lazy_optional(repo, &["path"])?;
+    status.remembered_solution = lazy_path_solution(path.as_ref());
     apply_editor_path(&mut status, path.clone());
     write_json_atomic(
         &cache_file,
@@ -2162,6 +2199,7 @@ fn lazy_checks(
     settings: &RepoSettings,
     files: &[PathBuf],
     solutions: &[LazySolution],
+    remembered_solution: Option<&str>,
     refresh: bool,
 ) -> (BTreeMap<String, Vec<CheckReport>>, BTreeSet<String>) {
     let cache_file = root
@@ -2227,6 +2265,19 @@ fn lazy_checks(
             failed.insert(solution.path.clone());
         }
     }
+    if let Some(remembered) = remembered_solution {
+        match run_lazy_optional(repo, &["--solution", remembered, "path"]) {
+            Ok(Some(_)) => {}
+            Ok(None) => eprintln!(
+                "warning: cannot restore lazymsbuild solution to {}",
+                remembered
+            ),
+            Err(error) => eprintln!(
+                "warning: cannot restore lazymsbuild solution to {}: {error:#}",
+                remembered
+            ),
+        }
+    }
     if !key.is_empty()
         && let Err(error) = write_json_atomic_if_changed(
             &cache_file,
@@ -2272,6 +2323,12 @@ pub(crate) fn cached_profile_folder(
         }
     }
     None
+}
+
+fn lazy_path_solution(path: Option<&serde_json::Value>) -> Option<String> {
+    path.and_then(|value| value.get("solution"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
 }
 
 /// Marks the editor's pattern: the solution and profile `lazymsbuild path` reports. lazymsbuild
@@ -3625,9 +3682,12 @@ mod tests {
                 patterns: vec![pattern("Debug|x64", true), pattern("Release|x64", false)],
             }],
             mirror: None,
+            clangd: None,
+            mirror_root: None,
         };
         // The person switched to Release|x64 since the cache was written.
         let lazy = LazyStatus {
+            remembered_solution: Some(r"C:\src\repo\XX.sln".to_string()),
             solutions: vec![LazySolution {
                 path: r"C:\src\repo\Demo.sln".to_string(),
                 active_profile: Some("Release|x64".to_string()),
@@ -3646,6 +3706,7 @@ mod tests {
     fn only_the_editor_pattern_is_active() {
         // lazymsbuild keeps an active profile in each solution; the editor reads one of them.
         let two_solutions = || LazyStatus {
+            remembered_solution: Some(r"C:\repo\YY.sln".to_string()),
             solutions: vec![
                 LazySolution {
                     path: r"C:\repo\XX.sln".to_string(),
