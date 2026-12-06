@@ -80,5 +80,19 @@
   "Choose a pattern ({0})": "パターンを選ぶ（{0}）",
   "No patterns to choose.": "選べるパターンがありません。",
   "The active file is not in a registered repository.": "今のファイルは登録したリポジトリにありません。",
-  "Cancel a job": "ジョブを中止"
+  "Cancel a job": "ジョブを中止",
+  "repoprobe prepare is already running.": "repoprobe prepare は実行中です。",
+  "Cancelling…": "中止しています…",
+  "repoprobe prepare was stopped.": "repoprobe prepare が止まりました。",
+  "Open the repositories as a VS Code workspace (.code-workspace) first.": "先にリポを VS Code のワークスペース（.code-workspace）として開いてください。",
+  "repoprobe: making this workspace analysable": "repoprobe: このワークスペースを解析できるようにしています",
+  "Open management screen": "管理画面を開く",
+  "Every repository can be analysed with clangd.": "すべてのリポを clangd で解析できます。",
+  "{0} repositories are not ready yet.": "まだ解析できないリポが {0} 個あります。",
+  "repoprobe: making {0} analysable": "repoprobe: {0} を解析できるようにしています",
+  "Make the repositories analysable with clangd?": "リポを clangd で解析できるようにしますか？",
+  "repoprobe registers {0}, makes each repository's compile database (building when generated files are missing), mirrors files clangd cannot read as they are, indexes, and puts the clangd settings right (a copy of each changed file is kept).": "repoprobe が {0} を登録し、各リポの DB を作り（生成物が無ければビルド）、clangd がそのままでは読めないファイルを写し、索引を作り、clangd の設定を直します（変えたファイルは控えを残します）。",
+  "Puts repoprobe, lazymsbuild and mixenc on PATH": "repoprobe・lazymsbuild・mixenc を PATH に入れる",
+  "Install": "入れる",
+  "VS Code's clangd extension is not installed. Install it so that the editor and Copilot use clangd?": "VS Code の clangd 拡張機能が入っていません。エディタと Copilot が clangd を使うように入れますか？"
 }

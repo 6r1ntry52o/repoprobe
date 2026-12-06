@@ -1,0 +1,40 @@
+{
+  "ready": true,
+  "dry_run": true,
+  "workspace": "C:\\work\\app.code-workspace",
+  "tools": {
+    "repoprobe": "C:\\tools\\repoprobe.exe",
+    "lazymsbuild": "lazymsbuild 0.1.2 (C:\\tools\\lazymsbuild.exe)",
+    "mixenc": "mixenc 0.1.0 (C:\\tools\\mixenc.exe)",
+    "clangd": { "path": "C:\\tools\\clangd.exe", "version": "clangd version 23.1.0", "found_by": "environment" }
+  },
+  "repos": [
+    {
+      "id": "App-1a2b3c",
+      "name": "App",
+      "path": "C:\\work\\App",
+      "unit": "App.sln",
+      "profile": "Debug|x64",
+      "chosen": "active",
+      "other_patterns": ["App.sln Release|x64"],
+      "steps": [],
+      "db_entries": 20,
+      "coverage": [20, 20],
+      "index": "ready",
+      "index_files": 20,
+      "mirror": { "needed": false, "synced_at": null, "files": 0, "mirrored": 0, "failed": 0, "undecided": 0, "estimated": 0, "stale": 0 },
+      "clangd": "correct",
+      "clangd_reason": null,
+      "gaps_total": 0,
+      "gaps": {},
+      "unchecked": ["db_build_drift"],
+      "ready": true,
+      "complete": true,
+      "next": []
+    }
+  ],
+  "skipped": [{ "name": "Docs", "path": "C:\\work\\Docs", "reason": "no .sln or .slnx (nothing to build or analyse with clangd)" }],
+  "settings": [],
+  "restart_clangd": false,
+  "next": []
+}

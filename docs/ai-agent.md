@@ -2,149 +2,117 @@
 
 ## Short answer
 
-An AI coding agent with terminal access can use the bundled `repoprobe.exe` through
-its CLI and machine-readable JSON output to inspect, prepare, and verify a C/C++
-workspace.
+Install the VS Code extension and ask the agent to make the workspace analysable. In VS Code's
+agent mode the agent calls the extension's tool `repoprobe_prepare`; any agent with a terminal
+runs `repoprobe prepare --workspace FILE.code-workspace --json`. One call registers the
+workspace and, for every repository with a `.sln` or `.slnx`, makes the compile database,
+builds when generated files are missing, mirrors files that are not UTF-8, switches clangd to
+the pattern, builds clangd's index, puts the clangd settings right and checks the result. The
+agent then analyses with clangd through the editor's language features or Copilot CLI's LSP.
 
-This is **not currently an MCP integration**. Installing the VS Code extension does
-not register an MCP server or VS Code language-model tools. The agent must be able
-to run commands and locate the bundled executable.
+There is no MCP server yet: the tools are VS Code language model tools, and the CLI's JSON is
+the contract for every other agent.
 
-Installing the VSIX is enough to obtain:
+## What the extension gives an agent
 
-- `repoprobe.exe`
-- `lazymsbuild.exe`
-- `LazyMsBuild.Logger.dll`
-- `mixenc.exe`
+| Piece | What it is |
+|---|---|
+| `repoprobe_prepare` | Language model tool: `prepare` for the window's `.code-workspace` (or `workspaceFile`, `repository`, `allPatterns`, `build`). VS Code asks the user to confirm before it runs. |
+| `repoprobe_status` | Language model tool: the same report with `--dry-run` (nothing runs). |
+| `repoprobe_check` | Language model tool: one pattern's gaps (or a repository's sources in no pattern), at most 20 files per kind. |
+| `repoprobe` on `PATH` | VS Code terminals opened after the extension starts find `repoprobe`, `lazymsbuild` and `mixenc`. |
+| `%LOCALAPPDATA%\repoprobe\bin` | A junction to the bundled tools that stays when the extension is updated (made by the extension and by `prepare`). |
 
-It is not enough to provide these external prerequisites:
+The extension carries `repoprobe.exe`, `lazymsbuild.exe`, `LazyMsBuild.Logger.dll` and
+`mixenc.exe`. These come from the machine:
 
 | Prerequisite | Why it is needed |
 |---|---|
-| Windows x64 | The published VSIX and bundled executables are Windows x64 builds |
-| Git | Repository/file discovery and workspace checks |
-| Visual Studio Build Tools / MSBuild | Solution and project command discovery, builds, and database generation |
-| A real `clangd.exe` | Index generation and the clangd database check |
-| A VS Code workspace with `clangd.path` and `clangd.arguments` when auto-discovery is insufficient | repoprobe checks the same launch configuration the editor uses |
-| Agent terminal permission | repoprobe currently has no MCP or language-model-tool entry point |
+| Windows x64 | The VSIX and its executables are Windows x64 builds |
+| Git | Repository and file discovery |
+| Visual Studio 2022 Build Tools or later (MSBuild) | Compile databases and builds |
+| `clangd.exe` | The index and the clangd database check. repoprobe finds it from `REPOPROBE_CLANGD`, the settings, `PATH`, Mason, the VS Code clangd extension (its "Download language server") and Visual Studio |
 
-`repoprobe` auto-discovers clangd from the configured path, environment, Mason, the
-VS Code clangd extension, and Visual Studio. `REPOPROBE_CLANGD` is the explicit
-override. `clangd` is intentionally not bundled because its installation and version
-are part of the user's editor/toolchain environment.
+## `prepare`
+
+```console
+repoprobe prepare [REPO] [--workspace FILE.code-workspace] [--unit UNIT --profile PROFILE]
+                  [--all-patterns] [--build auto|always|never] [--no-settings] [--dry-run] [--json]
+```
+
+For each repository of the workspace (or only `REPO`):
+
+1. **Pattern**: the one given, else the one the editor already reads (▶), else the shallowest
+   `.sln`/`.slnx` with `Debug|x64` (then `Debug|Win32`, other `Debug`, `x64`). Hidden and
+   excluded units and patterns are never chosen. Repositories without a solution (documents)
+   are skipped.
+2. **Database**: a `db` job when the pattern has no database, an empty one, or stale projects
+   (`--build always` builds instead).
+3. **Switch**: lazymsbuild writes the repository's section of clangd's user configuration, so
+   clangd chooses the database by file path (every folder of a multi-root workspace gets its
+   own).
+4. **Build when needed**: with `--build auto` (the default), a build when the check finds
+   generated files the database's sources include that are not there yet. A build that does
+   not leave database entries is followed by a `db` job.
+5. **Mirror**: when files of the pattern are not UTF-8, a `mirror` job (mixenc).
+6. **Index**: an `index` job when the index is missing or older than the database.
+7. **Other patterns** (`--all-patterns`): the databases of every other target pattern.
+8. **Settings** (not with `--no-settings`):
+   - each `.code-workspace` holding a prepared repository loses `--compile-commands-dir` from
+     `clangd.arguments` (one database cannot serve every folder);
+   - when a repository needs the mirror, its workspace gets `clangd.path` = the mixenc entry
+     (`${env:LOCALAPPDATA}\repoprobe\bin\mixenc.exe`) and `clangd.arguments` starting with
+     `clangd`;
+   - when `~/.copilot` (or `COPILOT_HOME`) exists, `lsp-config.json` gets a clangd server when
+     it has none (the mixenc entry when a repository needs the mirror). Another clangd there
+     is kept unless the mirror needs the entry.
+
+   Comments and every other setting stay. Each changed file is copied first to
+   `<root>\backups\<time>\`, and the report lists the file, the copy and the changes.
+9. **Check**: `status` again (the clangd database check included) and the pattern's gaps.
+
+Jobs go through the same queue as the screen's, so a job already queued for the same pattern is
+reused. Progress lines go to stderr (`prepare: ...` and the jobs' progress). The exit code is 0
+when every prepared repository is ready, 3 when one is not (the report is still printed), and
+1 on an error.
+
+A repository is **ready** when its pattern has database entries, is the active pattern, has a
+current index (`ready` with files), and clangd reads that database (`clangd` is `correct`, or
+`entry` through the mixenc entry). It is **complete** when it is ready and the check found no
+gap. The JSON form is described in [`formats.md`](formats.md#prepare---json).
 
 ## Agent workflow
 
-1. Locate the VSIX bundled `repoprobe.exe`.
-2. Register the `.code-workspace`:
+1. Install the extension when it is missing (see the README's "For AI agents").
+2. Call `repoprobe_prepare` (VS Code) or `repoprobe prepare --workspace FILE --json`.
+3. Report: `ready`, each repository's pattern and state, `settings` (changed files and their
+   copies), and the `next` items. When `restart_clangd` is true, clangd must restart
+   ("clangd: Restart language server" or reload the window; the extension does it after its
+   own command and tool).
+4. Analyse with clangd. Before trusting "no references" in a repository, check that it is
+   ready and look at its gaps (`repoprobe_check` or `repoprobe check REPO UNIT PROFILE --json`).
 
-   ```console
-   repoprobe workspace add FILE.code-workspace
-   ```
+## Limits a person decides
 
-3. Read the complete ledger:
+Some gaps need project changes or human decisions; an agent reports them instead of changing
+anything:
 
-   ```console
-   repoprobe status --workspace FILE.code-workspace --json --refresh
-   ```
+- Makefile and other projects lazymsbuild cannot extract (`unbuildable_project`).
+- Generated files a failed build did not make (`missing_generated`), includes not found.
+- C++/CLI `/clr`, `#import` and code clang cannot read (`clang_unreadable`).
+- Files whose encoding mixenc could not decide or only estimated (`mirror.undecided`,
+  `mirror.estimated`): a person compares the readings (`mixenc read`) and records one
+  (`mixenc override`).
+- Policies: hidden or excluded units and patterns, skipped folders.
+- Build failures from the environment or the source.
 
-4. For each target pattern, apply only the missing actions:
+A correct database does not prove that every diagnostic is resolved; it proves that clangd
+reads the checked translation unit with the expected database. Build/database drift is checked
+only while lazymsbuild keeps the matching build events.
 
-   ```console
-   repoprobe switch REPO UNIT PROFILE --prepare --json
-   repoprobe db REPO UNIT PROFILE --wait --json
-   repoprobe index REPO UNIT PROFILE --wait --json
-   ```
+## Not yet
 
-   Run a mirror job first when `mirror.needed` is true:
-
-   ```console
-   repoprobe mirror REPO --wait --json
-   ```
-
-5. Check gaps and wait for queued jobs:
-
-   ```console
-   repoprobe check REPO UNIT PROFILE --json
-   repoprobe jobs --all --json
-   ```
-
-6. Run `status --json` again and verify:
-
-   - `db.entries > 0`
-   - the active pattern has the expected database
-   - `index.files > 0`
-   - the checked layers include `clangd`
-   - `repo.clangd.state` is `correct` or `entry`
-   - `gaps.total == 0` for target patterns expected to be complete
-
-`status --json` is the public integration contract; use it instead of parsing the
-screen or private cache files.
-
-## Why this is not yet "install and ask AI"
-
-The bundled executable is added to the VS Code extension process's environment,
-but it is not automatically installed on the agent terminal's `PATH`. An agent must
-know the extension installation path or the user must configure a stable
-`repoprobe.path`/`PATH` entry.
-
-The extension currently contributes UI commands only. It does not contribute:
-
-- an MCP server
-- MCP resources or tools
-- VS Code language-model tools
-- a single workspace preparation command
-- an agent prompt or skill defining the safe setup sequence
-- prerequisite installation or upgrade workflows
-- tracking or management of AI-owned clangd sessions
-- a `fix`/`対策する` implementation that safely executes every remediating action
-
-`--prepare` starts missing database/index work for the selected pattern, but there is
-no repository- or workspace-wide `doctor`/`fix` command that chooses every target
-pattern, handles every mirror, and waits for all jobs.
-
-## Limits that prevent a universal "perfect" result
-
-Some gaps require project changes or human decisions:
-
-- Makefile projects can be reported as unbuildable by the MSBuild-based database
-  extraction path.
-- Missing generated files may require a project build.
-- C++/CLI `/clr`, `#import`, unsupported paths, and unreadable encodings may not be
-  fully analysable by clangd.
-- CP932/EUC-JP ambiguity and some encoding overrides require a deliberate reading
-  choice.
-- Excluded/hidden patterns and skip globs are policy decisions, not facts the agent
-  should always change.
-- Builds can fail for environmental or source-code reasons.
-- A correct database does not prove that every diagnostic is resolved; it proves that
-  the checked translation unit used the expected database.
-- Build/DB drift can only be checked while lazymsbuild retains the matching build
-  logger events; after retention or a missing logger, it remains explicitly unchecked.
-
-The agent should report unresolved gaps and reasons rather than silently changing
-policies, source files, or toolchain settings.
-
-## Missing pieces for a one-install MCP experience
-
-The following work would make the intended experience explicit:
-
-1. Add an MCP server entry point bundled with the extension, or contribute native
-   VS Code language-model tools with equivalent schemas.
-2. Expose bounded tools for `workspace`, `status`, `check`, `switch`, `db`, `build`,
-   `index`, `mirror`, `jobs`, and `cancel`.
-3. Add a `doctor --json` command that reports all prerequisites, versions, executable
-   paths, and one remediation item per failure.
-4. Add a read/write `prepare-workspace` operation with dry-run, progress, cancellation,
-   and a final verification result.
-5. Publish the exact VSIX-bundled executable path to agents without requiring users
-   to discover the random extension installation directory.
-6. Add a no-human-input initialization path for supported repositories, while keeping
-   confirmation for policy, encoding, source-file, and build-setting changes.
-7. Test the extension package as an MCP/tool consumer, not only the CLI and webview.
-
-Until those pieces exist, the supportable claim is:
-
-> A terminal-enabled AI agent can use repoprobe to configure and verify a workspace,
-> provided the external toolchain prerequisites are present and the agent is allowed
-> to run the bundled CLI.
+- An MCP server (for Copilot CLI and other MCP clients) with the analysis tools of the
+  specification (find symbol, references, call hierarchy with the gap line).
+- Tracking the agents' own clangd processes and their memory.
+- Automatic upkeep (git hooks, `fix`).

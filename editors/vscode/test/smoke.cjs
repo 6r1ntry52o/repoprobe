@@ -18,12 +18,18 @@ async function main() {
       "        print!(\"{}\", env::var(\"REPOPROBE_STUB_JSON\").expect(\"REPOPROBE_STUB_JSON\"));",
       "        return;",
       "    }",
+      "    if args.get(1).map(String::as_str) == Some(\"prepare\") && args.iter().any(|arg| arg == \"--json\") {",
+      "        eprintln!(\"prepare: checking\");",
+      "        print!(\"{}\", env::var(\"REPOPROBE_STUB_PREPARE\").expect(\"REPOPROBE_STUB_PREPARE\"));",
+      "        return;",
+      "    }",
       "    eprintln!(\"unexpected arguments\");",
       "    std::process::exit(1);",
       "}"
     ].join("\n"), "utf8");
     execFileSync("rustc", [source, "-o", executable], { cwd: temporary, stdio: "inherit" });
     const json = readFileSync(resolve(__dirname, "fixtures", "status.json"), "utf8");
+    const prepare = readFileSync(resolve(__dirname, "fixtures", "prepare.json"), "utf8");
     const vscodeExecutablePath = await downloadAndUnzipVSCode("1.100.0");
     await runTests({
       vscodeExecutablePath,
@@ -33,7 +39,8 @@ async function main() {
       extensionTestsEnv: {
         ...process.env,
         REPOPROBE_STUB: executable,
-        REPOPROBE_STUB_JSON: json
+        REPOPROBE_STUB_JSON: json,
+        REPOPROBE_STUB_PREPARE: prepare
       }
     });
   } finally {

@@ -352,6 +352,75 @@ paths for kinds that have file details.
 plus each pattern's `unit`, `profile`, and gap `total`. This form performs the same
 cached short checks and does not run clangd.
 
+## `prepare --json`
+
+`repoprobe prepare` (see [`ai-agent.md`](ai-agent.md)) prints one object:
+
+```json
+{
+  "ready": true,
+  "dry_run": false,
+  "workspace": "C:\src\ws\app.code-workspace",
+  "tools": {
+    "repoprobe": "C:\Users\me\.vscode\extensions\6r1ntry52o.repoprobe-0.2.0\bin\repoprobe.exe",
+    "lazymsbuild": "lazymsbuild 0.1.2 (C:\...\bin\lazymsbuild.exe)",
+    "mixenc": "mixenc 0.1.0 (C:\...\bin\mixenc.exe)",
+    "clangd": {"path": "C:\...\clangd.exe", "version": "clangd version 23.1.0", "found_by": "environment"}
+  },
+  "repos": [
+    {
+      "id": "リポB-f970c9",
+      "name": "リポB",
+      "path": "C:\src\リポB",
+      "unit": "B本体.sln",
+      "profile": "Debug|x64",
+      "chosen": "default",
+      "other_patterns": ["B本体.sln Release|x64"],
+      "steps": [
+        {"step": "database", "state": "succeeded", "seconds": 8.9, "detail": "entries 6437, errors 0"},
+        {"step": "switch", "state": "succeeded", "seconds": 0.2, "detail": "switched B本体.sln to Debug|x64"},
+        {"step": "mirror", "state": "succeeded", "seconds": 7.2, "detail": "files 11613, mirrored 11549, failed 0, undecided 64"},
+        {"step": "index", "state": "succeeded", "seconds": 23.4, "detail": "files 6440"}
+      ],
+      "db_entries": 6437,
+      "coverage": [6436, 6436],
+      "index": "ready",
+      "index_files": 6440,
+      "mirror": {"needed": true, "synced_at": "2026-12-06T20:11:04.258+09:00", "files": 11613, "mirrored": 11549, "failed": 0, "undecided": 23, "estimated": 20, "stale": 0},
+      "clangd": "entry",
+      "clangd_reason": null,
+      "gaps_total": 2,
+      "gaps": {"include_not_found": 2},
+      "unchecked": [],
+      "ready": true,
+      "complete": false,
+      "next": ["include_not_found 2: includes not found: an SDK or generated header may be missing"]
+    }
+  ],
+  "skipped": [{"name": "ノウハウWiki", "path": "C:\src\wiki", "reason": "no .sln or .slnx (nothing to build or analyse with clangd)"}],
+  "settings": [
+    {
+      "file": "C:\src\ws\app.code-workspace",
+      "backup": "C:\Users\me\AppData\Local\repoprobe\backups\20261206-201140\app.code-workspace",
+      "changes": ["removed \"--compile-commands-dir=${workspaceFolder:リポA}\" from clangd.arguments"]
+    }
+  ],
+  "restart_clangd": true,
+  "next": ["restart clangd so it reads the new settings (VS Code: \"clangd: Restart language server\" or reload the window)"]
+}
+```
+
+`chosen` is `argument` (`--unit`/`--profile`), `active` (the pattern the editor reads), or
+`default`. `steps` lists only what ran, in order; `state` is a job state, or `skipped` with a
+`detail`. Step names are `database`, `build`, `switch`, `mirror`, `index`, and, for
+`--all-patterns`, `database <unit> <profile>`; `prepare` is a repository that failed before its
+first step. `coverage`, `index`, `index_files`, `mirror`, `clangd` and `clangd_reason` are those
+of `status --json` after the run (`null` when absent). `gaps` holds the pattern's non-zero gap
+kinds from `check --json`, and `unchecked` its `unchecked_kinds`. `ready` and `complete` are
+defined in [`ai-agent.md`](ai-agent.md#prepare). `next` items are sentences for a person or an
+agent. `settings` lists only files that changed; `backup` is `null` for a file that did not
+exist. With `--dry-run`, `steps` and `settings` are empty and nothing is registered or run.
+
 ## Operations and jobs
 
 `switch`, `db`, `build`, `index`, and `mirror` resolve the repository as `set` does

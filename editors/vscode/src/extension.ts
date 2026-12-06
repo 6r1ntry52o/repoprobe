@@ -1,6 +1,18 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { delimiter } from "node:path";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
+import {
+  CheckInput,
+  PrepareInput,
+  PrepareReport,
+  checkArgs,
+  checkText,
+  ensureStableBin,
+  prepareArgs,
+  repoprobeHome,
+  reportText
+} from "./agent";
 import {
   Job,
   JobKind,
@@ -24,7 +36,7 @@ import {
   uncheckedText,
   workspaceList
 } from "./logic";
-import { cliEnvironment, resolveCli } from "./toolchain";
+import { bundledBin, cliEnvironment, resolveCli } from "./toolchain";
 
 const execFileAsync = promisify(execFile);
 const ROOT = "repoprobe";
@@ -176,6 +188,212 @@ async function runCli(args: string[]): Promise<string> {
     }
     throw new Error(`${vscode.l10n.t("Could not run repoprobe.")} ${failure.message}`);
   }
+}
+
+interface PrepareRun {
+  report: PrepareReport | undefined;
+  error: string | undefined;
+}
+
+let prepareOutput: vscode.OutputChannel | undefined;
+let prepareInFlight: Promise<PrepareRun> | undefined;
+
+function output(): vscode.OutputChannel {
+  prepareOutput ??= vscode.window.createOutputChannel("repoprobe");
+  return prepareOutput;
+}
+
+/**
+ * `repoprobe prepare` without a time limit (builds and indexes take minutes): its progress lines
+ * go to the output channel and `onProgress`; cancelling cancels repoprobe's jobs first.
+ */
+function runPrepare(args: string[], token: vscode.CancellationToken | undefined, onProgress?: (line: string) => void): Promise<PrepareRun> {
+  if (!vscode.workspace.isTrusted) {
+    return Promise.resolve({ report: undefined, error: vscode.l10n.t("repoprobe will not run in an untrusted workspace.") });
+  }
+  if (prepareInFlight) {
+    return Promise.resolve({ report: undefined, error: vscode.l10n.t("repoprobe prepare is already running.") });
+  }
+  const configured = vscode.workspace.getConfiguration(ROOT).get<string>("path", "");
+  const cli = resolveCli(configured, extensionContext.extensionPath);
+  const channel = output();
+  channel.appendLine(`> repoprobe ${args.join(" ")}`);
+  const run = new Promise<PrepareRun>((resolvePromise) => {
+    const child = spawn(cli.path, args, {
+      env: cliEnvironment(extensionContext.extensionPath, cli.bundled),
+      windowsHide: true
+    });
+    let stdout = "";
+    let stderr = "";
+    let pending = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+      pending += chunk;
+      const lines = pending.split(/\r?\n/);
+      pending = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        channel.appendLine(line);
+        onProgress?.(line.replace(/^prepare: /, ""));
+      }
+    });
+    const cancellation = token?.onCancellationRequested(() => {
+      channel.appendLine(vscode.l10n.t("Cancelling…"));
+      execFile(cli.path, ["cancel", "--all", "--json"], { env: cliEnvironment(extensionContext.extensionPath, cli.bundled), windowsHide: true }, () => {
+        setTimeout(() => child.kill(), 2_000);
+      });
+    });
+    child.on("error", (error) => {
+      cancellation?.dispose();
+      resolvePromise({ report: undefined, error: `${vscode.l10n.t("Could not run repoprobe.")} ${error.message}` });
+    });
+    child.on("close", (code) => {
+      cancellation?.dispose();
+      if (pending.trim()) channel.appendLine(pending);
+      try {
+        const report = JSON.parse(stdout) as PrepareReport;
+        channel.appendLine(reportText(report));
+        resolvePromise({ report, error: undefined });
+      } catch {
+        const message = stderr.trim().split(/\r?\n/).filter((line) => !line.startsWith("prepare: ")).pop()
+          ?? vscode.l10n.t("repoprobe failed.");
+        channel.appendLine(message);
+        resolvePromise({ report: undefined, error: code === null ? vscode.l10n.t("repoprobe prepare was stopped.") : message });
+      }
+    });
+  });
+  prepareInFlight = run;
+  void run.finally(() => { prepareInFlight = undefined; });
+  return run;
+}
+
+const CLANGD_EXTENSION = "llvm-vs-code-extensions.vscode-clangd";
+
+/** Without VS Code's clangd extension, neither the editor nor Copilot's language features use clangd. */
+function clangdExtensionNote(): string {
+  return vscode.extensions.getExtension(CLANGD_EXTENSION)
+    ? ""
+    : `\nnext: VS Code's clangd extension is not installed, so the editor and Copilot's language features do not use clangd yet: code --install-extension ${CLANGD_EXTENSION} (then "clangd: Download language server" if it asks).`;
+}
+
+async function offerClangdExtension(): Promise<void> {
+  if (vscode.extensions.getExtension(CLANGD_EXTENSION)) return;
+  const install = vscode.l10n.t("Install");
+  const choice = await vscode.window.showInformationMessage(
+    vscode.l10n.t("VS Code's clangd extension is not installed. Install it so that the editor and Copilot use clangd?"),
+    install
+  );
+  if (choice === install) await vscode.commands.executeCommand("workbench.extensions.installExtension", CLANGD_EXTENSION);
+}
+
+async function afterPrepare(report: PrepareReport | undefined): Promise<void> {
+  if (report?.restart_clangd) {
+    const commands = await vscode.commands.getCommands(true);
+    if (commands.includes("clangd.restart")) {
+      try {
+        await vscode.commands.executeCommand("clangd.restart");
+      } catch {
+        // clangd may not be running in this window; it reads the settings when it starts.
+      }
+    }
+  }
+  await refreshAll();
+}
+
+async function prepareWorkspace(): Promise<void> {
+  const file = currentWorkspaceFile();
+  if (!file) {
+    await vscode.window.showInformationMessage(vscode.l10n.t("Open the repositories as a VS Code workspace (.code-workspace) first."));
+    return;
+  }
+  const result = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: vscode.l10n.t("repoprobe: making this workspace analysable"), cancellable: true },
+    (progress, token) => runPrepare(prepareArgs({}, file, false), token, (line) => progress.report({ message: line }))
+  );
+  await afterPrepare(result.report);
+  const details = vscode.l10n.t("Details");
+  const open = vscode.l10n.t("Open management screen");
+  if (!result.report) {
+    const choice = await vscode.window.showErrorMessage(result.error ?? vscode.l10n.t("repoprobe failed."), details);
+    if (choice === details) output().show();
+    return;
+  }
+  const left = result.report.repos.filter((repo) => !repo.ready).length;
+  const choice = result.report.ready
+    ? await vscode.window.showInformationMessage(vscode.l10n.t("Every repository can be analysed with clangd."), open, details)
+    : await vscode.window.showWarningMessage(vscode.l10n.t("{0} repositories are not ready yet.", left), details, open);
+  if (choice === details) output().show();
+  if (choice === open) await openPanel("management", file);
+  await offerClangdExtension();
+}
+
+function registerAgentTools(context: vscode.ExtensionContext): void {
+  // VS Code before the tools API: the commands and the terminal's PATH still serve agents.
+  if (typeof vscode.lm?.registerTool !== "function") return;
+  context.subscriptions.push(
+    vscode.lm.registerTool<PrepareInput>("repoprobe_prepare", {
+      prepareInvocation(options) {
+        const target = options.input.workspaceFile || currentWorkspaceFile() || options.input.repository || "";
+        return {
+          invocationMessage: vscode.l10n.t("repoprobe: making {0} analysable", target),
+          confirmationMessages: {
+            title: vscode.l10n.t("Make the repositories analysable with clangd?"),
+            message: vscode.l10n.t("repoprobe registers {0}, makes each repository's compile database (building when generated files are missing), mirrors files clangd cannot read as they are, indexes, and puts the clangd settings right (a copy of each changed file is kept).", target)
+          }
+        };
+      },
+      async invoke(options, token) {
+        let text: string;
+        try {
+          const result = await runPrepare(prepareArgs(options.input, currentWorkspaceFile(), false), token);
+          await afterPrepare(result.report);
+          text = result.report ? reportText(result.report) + clangdExtensionNote() : `repoprobe prepare failed: ${result.error}`;
+        } catch (error) {
+          text = `repoprobe prepare failed: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(text)]);
+      }
+    }),
+    vscode.lm.registerTool<PrepareInput>("repoprobe_status", {
+      async invoke(options, token) {
+        let text: string;
+        try {
+          const result = await runPrepare(prepareArgs(options.input, currentWorkspaceFile(), true), token);
+          text = result.report ? reportText(result.report) + clangdExtensionNote() : `repoprobe status failed: ${result.error}`;
+        } catch (error) {
+          text = `repoprobe status failed: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(text)]);
+      }
+    }),
+    vscode.lm.registerTool<CheckInput>("repoprobe_check", {
+      async invoke(options) {
+        let text: string;
+        try {
+          text = checkText(JSON.parse(await runCli(checkArgs(options.input))));
+        } catch (error) {
+          text = `repoprobe check failed: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(text)]);
+      }
+    })
+  );
+}
+
+/** Agents run `repoprobe` in VS Code's terminals; the bundled tools come first on their PATH. */
+function exposeBundledTools(context: vscode.ExtensionContext): void {
+  const configured = vscode.workspace.getConfiguration(ROOT).get<string>("path", "");
+  if (!resolveCli(configured, context.extensionPath).bundled) return;
+  const home = repoprobeHome();
+  const bin = process.platform === "win32" && home
+    ? ensureStableBin(home, bundledBin(context.extensionPath))
+    : bundledBin(context.extensionPath);
+  const collection = context.environmentVariableCollection;
+  collection.description = vscode.l10n.t("Puts repoprobe, lazymsbuild and mixenc on PATH");
+  collection.prepend("PATH", `${bin}${delimiter}`);
 }
 
 function activeJobList(): Job[] {
@@ -840,10 +1058,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand(`${ROOT}.makeDatabase`, () => operateCurrentPattern("db")),
     vscode.commands.registerCommand(`${ROOT}.makeIndex`, () => operateCurrentPattern("index")),
     vscode.commands.registerCommand(`${ROOT}.cancelJob`, chooseJobToCancel),
+    vscode.commands.registerCommand(`${ROOT}.prepareWorkspace`, prepareWorkspace),
     vscode.window.onDidChangeActiveTextEditor(() => { void updateStatusBar(); }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => { void refreshAll(); }),
     statusBar
   );
+  exposeBundledTools(context);
+  registerAgentTools(context);
   // A view that is already open when the extension starts gets no visibility change.
   void refreshAll();
   void suggestRegisterCurrent();
@@ -852,4 +1073,5 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 export function deactivate(): void {
   if (jobPollTimer) clearTimeout(jobPollTimer);
   currentPanel?.dispose();
+  prepareOutput?.dispose();
 }

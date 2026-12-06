@@ -2,7 +2,7 @@
   "name": "repoprobe",
   "displayName": "%extension.displayName%",
   "description": "%extension.description%",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "6r1ntry52o",
   "license": "MIT OR Apache-2.0",
   "engines": {
@@ -18,6 +18,12 @@
   ],
   "contributes": {
     "commands": [
+      {
+        "command": "repoprobe.prepareWorkspace",
+        "title": "%command.prepareWorkspace%",
+        "category": "repoprobe",
+        "icon": "$(tools)"
+      },
       {
         "command": "repoprobe.openWorkspaces",
         "title": "%command.openWorkspaces%",
@@ -94,6 +100,11 @@
           "command": "repoprobe.refresh",
           "when": "view == repoprobe.workspaces || view == repoprobe.current",
           "group": "navigation"
+        },
+        {
+          "command": "repoprobe.prepareWorkspace",
+          "when": "view == repoprobe.current",
+          "group": "navigation@1"
         }
       ]
     },
@@ -111,7 +122,108 @@
           ]
         }
       }
-    }
+    },
+    "languageModelTools": [
+      {
+        "name": "repoprobe_prepare",
+        "toolReferenceName": "repoprobePrepare",
+        "displayName": "%tool.prepare.displayName%",
+        "userDescription": "%tool.prepare.userDescription%",
+        "modelDescription": "Makes every C/C++ repository of the open VS Code workspace analysable with clangd in one call. It registers the .code-workspace with repoprobe, picks each repository's build pattern (the one the editor already uses, else Debug|x64 of the main .sln or .slnx), makes the pattern's compile_commands.json with lazymsbuild, builds when generated files the code includes are missing, mirrors files that are not UTF-8 with mixenc, switches clangd to the pattern (clangd chooses the database by file path, so every repository of a multi-root workspace gets its own), builds clangd's background index, puts the workspace's and Copilot CLI's clangd settings right (keeping a copy of each changed file), restarts clangd, and checks. It returns, per repository: the steps run, database entries, index files, the mirror, whether clangd reads the right database, the remaining gaps, and next actions. Use it when the user asks to make a repository or the workspace analysable, to set up clangd, compile_commands.json or the index, or before analysing C/C++ code with clangd (references, definitions, call hierarchy). It runs builds and indexing and can take several minutes. After it reports READY, use the editor's language features (clangd) to analyse; report the next actions it lists instead of changing build settings, source encodings or repoprobe policies yourself.",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(tools)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "workspaceFile": {
+              "type": "string",
+              "description": "The .code-workspace file. Omit it to use the workspace open in this window."
+            },
+            "repository": {
+              "type": "string",
+              "description": "Only this repository: a registered ID, its path, or its folder name. Omit it for every repository of the workspace."
+            },
+            "allPatterns": {
+              "type": "boolean",
+              "description": "Also make the compile databases of every other target pattern (no index). Slower; use it only when asked for all configurations."
+            },
+            "build": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "always",
+                "never"
+              ],
+              "description": "auto (default) builds a pattern only when generated files it needs are missing; always builds every prepared pattern; never does not build."
+            }
+          }
+        }
+      },
+      {
+        "name": "repoprobe_status",
+        "toolReferenceName": "repoprobeStatus",
+        "displayName": "%tool.status.displayName%",
+        "userDescription": "%tool.status.userDescription%",
+        "modelDescription": "Reports, without running anything, whether each C/C++ repository of the open VS Code workspace can be analysed with clangd: the pattern repoprobe would prepare, its compile database, index, mirror of non-UTF-8 files, whether clangd reads the right database, the remaining gaps, and next actions. The workspace must already be registered (repoprobe_prepare registers it). Use it to see whether clangd's answers in a repository can be trusted before analysing, or to answer what is left to set up.",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(checklist)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "workspaceFile": {
+              "type": "string",
+              "description": "The .code-workspace file. Omit it to use the workspace open in this window."
+            },
+            "repository": {
+              "type": "string",
+              "description": "Only this repository: a registered ID, its path, or its folder name. Omit it for every repository of the workspace."
+            },
+            "allPatterns": {
+              "type": "boolean",
+              "description": "Also make the compile databases of every other target pattern (no index). Slower; use it only when asked for all configurations."
+            },
+            "build": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "always",
+                "never"
+              ],
+              "description": "auto (default) builds a pattern only when generated files it needs are missing; always builds every prepared pattern; never does not build."
+            }
+          }
+        }
+      },
+      {
+        "name": "repoprobe_check",
+        "toolReferenceName": "repoprobeCheck",
+        "displayName": "%tool.check.displayName%",
+        "userDescription": "%tool.check.userDescription%",
+        "modelDescription": "Lists the gaps of one repository's pattern (or, without unit and profile, the sources that are in no pattern): files missing from the compile database, stale or unindexed files, includes not found, generated files missing, files clangd cannot read, mirror problems. At most 20 files per kind. Use it to explain why clangd's answers may be incomplete in some files, after repoprobe_prepare or repoprobe_status reports gaps.",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(search)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "repository": {
+              "type": "string",
+              "description": "A registered repository: its ID, path, or folder name (as repoprobe_status reports it)."
+            },
+            "unit": {
+              "type": "string",
+              "description": "The build unit (.sln or .slnx path relative to the repository), with profile."
+            },
+            "profile": {
+              "type": "string",
+              "description": "CONFIGURATION|PLATFORM, for example Debug|x64, with unit."
+            }
+          },
+          "required": [
+            "repository"
+          ]
+        }
+      }
+    ]
   },
   "repository": {
     "type": "git",

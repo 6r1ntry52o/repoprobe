@@ -1,6 +1,6 @@
 {
   "extension.displayName": "repoprobe",
-  "extension.description": "repoprobe のリポジトリとビルドパターンの台帳を表示します。",
+  "extension.description": "C/C++ のワークスペースの各リポを clangd で解析できるようにし（DB・ビルド・写し・索引）、その台帳と漏れを表示します。AI エージェント向けの道具も出します。",
   "command.openWorkspaces": "ワークスペースを開く",
   "command.openCurrent": "この窓の管理画面を開く",
   "command.registerWorkspace": "ワークスペースを登録",
@@ -12,5 +12,12 @@
   "command.cancelJob": "ジョブを中止",
   "view.workspaces": "ワークスペース",
   "view.current": "この窓のリポ",
-  "setting.path": "repoprobe 実行ファイルのパス。空欄ならこの拡張に同梱したものを使い、同梱されていない配布では PATH の repoprobe を使います。"
+  "setting.path": "repoprobe 実行ファイルのパス。空欄ならこの拡張に同梱したものを使い、同梱されていない配布では PATH の repoprobe を使います。",
+  "command.prepareWorkspace": "このワークスペースを解析できるようにする",
+  "tool.prepare.displayName": "repoprobe: リポを解析できるようにする",
+  "tool.prepare.userDescription": "ワークスペースの各リポに DB・要ればビルド・写し・索引・clangd の設定を用意する",
+  "tool.status.displayName": "repoprobe: 解析の状態",
+  "tool.status.userDescription": "各リポを clangd で解析できるかを、何も動かさずに返す",
+  "tool.check.displayName": "repoprobe: 漏れ",
+  "tool.check.userDescription": "clangd の答えが欠けうるファイルを種類ごとに返す"
 }

@@ -5,6 +5,7 @@ pub mod jobs;
 pub mod lsp;
 pub mod mirror;
 pub mod model;
+pub mod prepare;
 mod process;
 pub mod status;
 pub mod storage;

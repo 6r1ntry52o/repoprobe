@@ -52,6 +52,8 @@ enum Command {
     Index(OperationArgs),
     /// Queue mirror synchronization.
     Mirror(MirrorArgs),
+    /// Make every repository of a workspace analysable with clangd, in one call.
+    Prepare(PrepareArgs),
     /// List jobs.
     Jobs(JobsArgs),
     /// Cancel jobs.
@@ -172,6 +174,42 @@ struct MirrorArgs {
     json: bool,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BuildArg {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Args)]
+struct PrepareArgs {
+    /// Only this repository (ID, path or folder name).
+    repo: Option<String>,
+    /// The .code-workspace (registered when it is not yet).
+    #[arg(long, value_name = "FILE")]
+    workspace: Option<PathBuf>,
+    /// The build unit to prepare (with --profile and a repository).
+    #[arg(long, requires = "profile")]
+    unit: Option<String>,
+    /// The CONFIGURATION|PLATFORM to prepare (with --unit).
+    #[arg(long, requires = "unit")]
+    profile: Option<String>,
+    /// Also make the databases of every other target pattern.
+    #[arg(long)]
+    all_patterns: bool,
+    /// When to build: auto builds when generated files are missing.
+    #[arg(long, value_enum, default_value = "auto")]
+    build: BuildArg,
+    /// Do not write clangd settings (the workspace's and Copilot CLI's).
+    #[arg(long)]
+    no_settings: bool,
+    /// Report the state and the plan without running anything.
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Args)]
 struct JobsArgs {
     #[arg(long)]
@@ -243,6 +281,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Build(args) => operation_command(&root, jobs::JobKindArg::Build, args),
         Command::Index(args) => operation_command(&root, jobs::JobKindArg::Index, args),
         Command::Mirror(args) => mirror_command(&root, args),
+        Command::Prepare(args) => prepare_command(&root, args),
         Command::Jobs(args) => jobs_command(&root, args),
         Command::Cancel(args) => cancel_command(&root, args),
         Command::JobWorker { job_id } => {
@@ -442,6 +481,33 @@ fn mirror_command(root: &Path, args: MirrorArgs) -> Result<()> {
         } else {
             println!("{}", job.id);
         }
+    }
+    Ok(())
+}
+
+fn prepare_command(root: &Path, args: PrepareArgs) -> Result<()> {
+    let options = repoprobe::prepare::Options {
+        workspace: args.workspace,
+        repo: args.repo,
+        unit: args.unit,
+        profile: args.profile,
+        all_patterns: args.all_patterns,
+        build: match args.build {
+            BuildArg::Auto => repoprobe::prepare::BuildMode::Auto,
+            BuildArg::Always => repoprobe::prepare::BuildMode::Always,
+            BuildArg::Never => repoprobe::prepare::BuildMode::Never,
+        },
+        settings: !args.no_settings,
+        dry_run: args.dry_run,
+    };
+    let report = repoprobe::prepare::run(root, &options)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", repoprobe::prepare::text(&report));
+    }
+    if !report.ready && !report.dry_run {
+        std::process::exit(3);
     }
     Ok(())
 }
