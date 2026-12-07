@@ -117,9 +117,30 @@ pub struct MirrorGaps {
     pub build_reading_mismatch: Vec<MirrorGap>,
 }
 
+/// One file the mirror summary counts as not mirrored, estimated or stale (`kind` is the count it
+/// is in: `undecided`, `failed`, `estimated`, `stale`, `not_listed` or `skipped`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MirrorEntry {
+    pub path: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_as: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guess: Option<String>,
+    /// mixenc's problem (`undecided`, `override-mismatch`, `in_use`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RepoMirror {
     pub summary: MirrorSummary,
+    /// The files behind the summary's counts but `mirrored` and `binary`.
+    pub listing: Vec<MirrorEntry>,
     pub files: MixencFiles,
     pub mirror_root: Option<PathBuf>,
     encodings: BTreeMap<String, Encoding>,
@@ -156,6 +177,11 @@ pub fn mixenc_executable() -> PathBuf {
         return path;
     }
     PathBuf::from("mixenc")
+}
+
+/// Where the last status left the files behind a repository's mirror counts.
+pub fn listing_path(root: &Path, id: &str) -> PathBuf {
+    root.join("repos").join(id).join("mirror-files.json")
 }
 
 pub fn config_path(root: &Path, id: &str) -> PathBuf {
@@ -692,12 +718,75 @@ fn summarize_repo_mirror(state: &mut RepoMirror, repo: &Path, candidates: &[Path
             && is_source_extension(path.extension().and_then(|ext| ext.to_str()))
             && !listed.contains(&path_key(path))
     }) {
-        if source_newer_than(path, index_modified) {
+        let kind = if source_newer_than(path, index_modified) {
             state.summary.stale += 1;
+            "stale"
         } else {
             state.summary.not_listed += 1;
+            "not_listed"
+        };
+        state.listing.push(MirrorEntry {
+            path: display_path(path),
+            kind: kind.to_string(),
+            ..Default::default()
+        });
+    }
+    let mut listing = Vec::new();
+    for file in &state.files.files {
+        let problem = file.problem.as_ref().map(|problem| problem.kind.as_str());
+        let mut kinds = Vec::new();
+        if file.judged != "binary" {
+            match problem {
+                Some("undecided") => kinds.push("undecided"),
+                Some("skipped") => kinds.push("skipped"),
+                _ if !file.mirrored => kinds.push("failed"),
+                _ => {}
+            }
+        }
+        if reading_is_estimated(file) {
+            kinds.push("estimated");
+        }
+        if file_is_stale(file, state.mirror_root.as_deref(), repo) {
+            kinds.push("stale");
+        }
+        for kind in kinds {
+            listing.push(MirrorEntry {
+                path: file.path.clone(),
+                kind: kind.to_string(),
+                judged: Some(file.judged.clone()),
+                read_as: file.read_as.clone(),
+                guess: file.guess.clone(),
+                problem: problem.map(str::to_string),
+                detail: file
+                    .problem
+                    .as_ref()
+                    .and_then(|problem| problem.detail.clone()),
+            });
         }
     }
+    listing.append(&mut state.listing);
+    state.listing = listing;
+    // The list is what the counts count.
+    debug_assert!({
+        let count = |kind: &str| {
+            state
+                .listing
+                .iter()
+                .filter(|entry| entry.kind == kind)
+                .count()
+        };
+        let summary = &state.summary;
+        [
+            ("undecided", summary.undecided),
+            ("skipped", summary.skipped),
+            ("failed", summary.failed),
+            ("estimated", summary.estimated),
+            ("stale", summary.stale),
+            ("not_listed", summary.not_listed),
+        ]
+        .iter()
+        .all(|(kind, expected)| count(kind) == *expected)
+    });
 }
 
 fn file_is_stale(file: &MixencFile, mirror_root: Option<&Path>, repo: &Path) -> bool {

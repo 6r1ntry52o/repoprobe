@@ -34,7 +34,8 @@ when it matters, the unit (.sln) and the profile; never rely on the current fold
 starts with a gap line: say \"none\" or \"not found\" only when it says gaps 0 and the text search \
 finds nothing too. Start with status; when something is not analysable, call prepare; when gaps \
 are listed, call fix (it runs every automatic remedy) and act on what it leaves: who=ai is yours \
-(build, prepare, decide a file's reading with mirror_readings and set_reading), who=human goes to \
+(build, prepare, decide a file's reading with mirror_readings and set_reading; mirror_files lists \
+the mirror's files by kind), who=human goes to \
 the person. Do not call switch unless the person asked to change their editor's pattern.";
 
 const REPO: &str = "The repository: its path, folder name or ID, or the path of a file in it.";
@@ -176,6 +177,8 @@ impl Server {
             "build" => self.build(args),
             "mirror_readings" => self.mirror_readings(args),
             "set_reading" => self.set_reading(args),
+            "mirror_files" => self.mirror_files(args),
+            "mirror_extra" => self.mirror_extra(args),
             "find_symbol" | "definition" | "references" | "call_hierarchy" | "type_hierarchy"
             | "outline" | "read_lines" | "search" | "diagnose" => {
                 let target = self.target(args)?;
@@ -629,109 +632,62 @@ impl Server {
 
     fn mirror_readings(&self, args: &Value) -> Result<String> {
         let target = self.target(args)?;
-        let config = crate::mirror::config_path(&self.root, &target.settings.id);
-        if !config.is_file() {
-            bail!(
-                "{} has no mirror (its files read as UTF-8)",
-                name_of(&target.settings.path)
-            );
-        }
-        let mixenc = crate::mirror::mixenc_executable();
+        let settings = &target.settings;
         let Some(file) = string(args, "file") else {
             // The files whose reading a person or an agent should decide.
-            let output = command(&mixenc)
-                .arg("--config")
-                .arg(&config)
-                .args(["--json", "files", "--all"])
-                .output()
-                .context("cannot run mixenc")?;
-            let files: Value = serde_json::from_slice(&output.stdout).context("mixenc files")?;
-            let mut out = String::from(
-                "Files whose reading is estimated or open (file — judged, read as, problem):\n",
+            let mut files =
+                crate::mirror_ops::files(&self.root, settings, Some("undecided"), true)?;
+            files.extend(crate::mirror_ops::files(
+                &self.root,
+                settings,
+                Some("estimated"),
+                false,
+            )?);
+            files.extend(
+                crate::mirror_ops::files(&self.root, settings, Some("failed"), false)?
+                    .into_iter()
+                    .filter(|entry| entry.problem.as_deref() == Some("override-mismatch")),
             );
-            let mut count = 0;
-            for file in files["files"].as_array().into_iter().flatten() {
-                let judged = file["judged"].as_str().unwrap_or_default();
-                let problem = file["problem"]["kind"].as_str();
-                let estimated = judged.starts_with("ambiguous-")
-                    && file["read_as"].as_str().is_none_or(|r| r == judged);
-                if !estimated && !matches!(problem, Some("undecided" | "override-mismatch")) {
-                    continue;
-                }
-                count += 1;
-                if count <= 40 {
-                    out.push_str(&format!(
-                        "  {} — {judged}, {}{}\n",
-                        file["path"].as_str().unwrap_or_default(),
-                        file["guess"]
-                            .as_str()
-                            .or(file["read_as"].as_str())
-                            .unwrap_or("not mirrored"),
-                        problem.map(|p| format!(", {p}")).unwrap_or_default()
-                    ));
-                }
-            }
-            if count == 0 {
+            if files.is_empty() {
                 return Ok("No file waits for a reading decision.".to_string());
             }
-            if count > 40 {
-                out.push_str(&format!("  … {} more\n", count - 40));
+            let mut out = String::from(
+                "Files whose reading is estimated or open (file — kind, judged, read as):\n",
+            );
+            for entry in files.iter().take(40) {
+                out.push_str(&format!(
+                    "  {} — {}, {}, {}\n",
+                    entry.path,
+                    entry.kind,
+                    entry.judged.as_deref().unwrap_or("-"),
+                    crate::mirror_ops::estimated_reading(entry)
+                        .or_else(|| entry.problem.clone())
+                        .unwrap_or_else(|| "not mirrored".to_string())
+                ));
             }
-            out.push_str("Give file to see the two readings of the lines that differ; record one with set_reading.\n");
+            if files.len() > 40 {
+                out.push_str(&format!("  … {} more\n", files.len() - 40));
+            }
+            out.push_str("Give file to see the two readings of the lines that differ; record one with set_reading (reading=estimate accepts the estimate).\n");
             return Ok(out);
         };
-        let path = absolute(Path::new(&file))?;
-        let readings: Vec<String> = match string(args, "readings") {
-            Some(list) => list.split(',').map(|s| s.trim().to_string()).collect(),
-            None => vec!["cp932".to_string(), "euc-jp".to_string()],
-        };
-        let mut texts = Vec::new();
-        for reading in &readings {
-            let output = command(&mixenc)
-                .arg("--config")
-                .arg(&config)
-                .args(["--json", "read"])
-                .arg(&path)
-                .args(["--as", reading])
-                .output()
-                .context("cannot run mixenc")?;
-            let value: Value = serde_json::from_slice(&output.stdout).with_context(|| {
-                format!(
-                    "mixenc read --as {reading}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )
-            })?;
-            let lines: Vec<String> = value["lines"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|l| l.as_str().unwrap_or_default().to_string())
-                .collect();
-            texts.push(lines);
-        }
+        let readings: Vec<String> = string(args, "readings")
+            .map(|list| list.split(',').map(|s| s.trim().to_string()).collect())
+            .unwrap_or_default();
+        let found =
+            crate::mirror_ops::readings(&self.root, settings, Path::new(&file), &readings, 40)?;
         let mut out = format!(
             "{} — the lines that read differently ({}):\n",
-            path.display(),
-            readings.join(" | ")
+            found.path,
+            found.readings.join(" | ")
         );
-        let lines = texts.iter().map(Vec::len).max().unwrap_or(0);
-        let mut shown = 0;
-        for i in 0..lines {
-            let row: Vec<&str> = texts
-                .iter()
-                .map(|t| t.get(i).map(String::as_str).unwrap_or(""))
-                .collect();
-            if row.windows(2).all(|w| w[0] == w[1]) {
-                continue;
-            }
-            shown += 1;
-            if shown > 40 {
-                out.push_str("  … more lines differ\n");
-                break;
-            }
-            out.push_str(&format!("  {}: {}\n", i + 1, row.join("  |  ")));
+        for (line, texts) in &found.lines {
+            out.push_str(&format!("  {line}: {}\n", texts.join("  |  ")));
         }
-        if shown == 0 {
+        if found.more {
+            out.push_str("  … more lines differ\n");
+        }
+        if found.lines.is_empty() {
             out.push_str("  (no line differs)\n");
         }
         Ok(out)
@@ -739,60 +695,84 @@ impl Server {
 
     fn set_reading(&self, args: &Value) -> Result<String> {
         let target = self.target(args)?;
-        let file = string(args, "file").context("give file")?;
-        let reading =
-            string(args, "reading").context("give reading (cp932, euc-jp, utf8, ... or skip)")?;
+        let files = file_list(args);
+        if files.is_empty() {
+            bail!("give file (or files)");
+        }
+        let reading = string(args, "reading")
+            .context("give reading (cp932, euc-jp, utf8, ... skip, or estimate)")?;
         let reason = string(args, "reason").context("give the reason for the reading")?;
-        let config = crate::mirror::config_path(&self.root, &target.settings.id);
-        let path = absolute(Path::new(&file))?;
-        let output = command(crate::mirror::mixenc_executable())
-            .arg("--config")
-            .arg(&config)
-            .arg("override")
-            .arg(&path)
-            .arg(&reading)
-            .output()
-            .context("cannot run mixenc")?;
-        if !output.status.success() {
-            bail!(
-                "mixenc override: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        let log = self.root.join("settings").join("readings.log");
-        if let Some(parent) = log.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut file_log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)?;
-        writeln!(
-            file_log,
-            "{}\t{}\t{}\t{}",
-            now_rfc3339(),
-            display_path(&path),
-            reading,
-            reason.replace(['\t', '\n'], " ")
+        let lines = crate::mirror_ops::set_reading(
+            &self.root,
+            &target.settings,
+            &files,
+            &reading,
+            &reason,
         )?;
-        // The mirror changed: the index follows in the background.
-        let args: Vec<std::ffi::OsString> =
-            ["fix", "--trigger", "reading", "--repo", &target.settings.id]
-                .iter()
-                .map(Into::into)
-                .collect();
-        let _ = crate::jobs::spawn_detached(
-            &args,
-            &self
-                .root
-                .join("logs")
-                .join(format!("fix-{}.log", target.settings.id)),
-        );
         Ok(format!(
-            "{} is read as {reading} now (mixenc's overrides; the reason is in {}). {}",
-            display_path(&path),
-            display_path(&log),
-            String::from_utf8_lossy(&output.stdout).trim()
+            "{}\n(mixenc's overrides; the reasons are in {}; the mirror and the index follow in the background)",
+            lines.join("\n"),
+            display_path(&self.root.join("settings").join("readings.log"))
+        ))
+    }
+
+    fn mirror_files(&self, args: &Value) -> Result<String> {
+        let target = self.target(args)?;
+        let kind = string(args, "kind");
+        let files = crate::mirror_ops::files(&self.root, &target.settings, kind.as_deref(), true)?;
+        if files.is_empty() {
+            return Ok(format!(
+                "No file of {} in the mirror's lists.",
+                kind.as_deref().unwrap_or("any kind")
+            ));
+        }
+        let mut out = String::new();
+        for kind in crate::mirror_ops::KINDS {
+            let of_kind: Vec<_> = files.iter().filter(|entry| entry.kind == kind).collect();
+            if of_kind.is_empty() {
+                continue;
+            }
+            let (who, how) = mirror_kind_remedy(kind);
+            out.push_str(&format!("{kind} {} — who={who}: {how}\n", of_kind.len()));
+            for entry in of_kind.iter().take(40) {
+                let mut facts = Vec::new();
+                if let Some(judged) = &entry.judged {
+                    facts.push(judged.clone());
+                }
+                if let Some(reading) = crate::mirror_ops::estimated_reading(entry) {
+                    facts.push(format!("read as {reading}"));
+                }
+                if let Some(problem) = &entry.problem {
+                    facts.push(problem.clone());
+                }
+                if let Some(detail) = &entry.detail {
+                    facts.push(detail.clone());
+                }
+                out.push_str(&format!(
+                    "  {}{}\n",
+                    entry.path,
+                    if facts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", facts.join(", "))
+                    }
+                ));
+            }
+            if of_kind.len() > 40 {
+                out.push_str(&format!("  … {} more\n", of_kind.len() - 40));
+            }
+        }
+        Ok(out)
+    }
+
+    fn mirror_extra(&self, args: &Value) -> Result<String> {
+        let target = self.target(args)?;
+        let files = file_list(args);
+        let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+        let reason = string(args, "reason").context("give the reason")?;
+        let text = crate::mirror_ops::extra(&self.root, &target.settings, &files, remove, &reason)?;
+        Ok(format!(
+            "{text}\n(mixenc's extra table; the mirror and the index follow in the background)"
         ))
     }
 
@@ -1335,6 +1315,54 @@ pub(crate) fn switch_policy(root: &Path) -> String {
         .unwrap_or_else(|| "ask".to_string())
 }
 
+/// `file`, or `files` (an array or a comma-separated string).
+fn file_list(args: &Value) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Some(file) = string(args, "file") {
+        files.push(PathBuf::from(file));
+    }
+    match args.get("files") {
+        Some(Value::Array(items)) => {
+            files.extend(items.iter().filter_map(Value::as_str).map(PathBuf::from))
+        }
+        Some(Value::String(list)) => files.extend(
+            list.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(PathBuf::from),
+        ),
+        _ => {}
+    }
+    files
+}
+
+/// Who resolves a kind of the mirror's list, and how.
+fn mirror_kind_remedy(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "undecided" => (
+            "ai",
+            "compare the readings (mirror_readings with file) and record one (set_reading)",
+        ),
+        "estimated" => (
+            "ai",
+            "compare the readings; set_reading reading=estimate accepts the estimate, or record the right one",
+        ),
+        "failed" => (
+            "human",
+            "the reason is beside each file (in_use: close the program that holds it; override-mismatch: the agent records a reading that fits)",
+        ),
+        "stale" => ("auto", "fix syncs the mirror again"),
+        "not_listed" => (
+            "auto",
+            "fix adds the files the patterns use to mixenc's extra table (mirror_extra by hand)",
+        ),
+        _ => (
+            "human",
+            "a person chose to skip it (set_reading with a reading takes it back)",
+        ),
+    }
+}
+
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
         "name": name,
@@ -1433,11 +1461,29 @@ fn tools() -> Value {
         ),
         tool(
             "set_reading",
-            "Record how a file is read (mixenc's overrides), with the reason; the mirror and index follow.",
+            "Record how files are read (mixenc's overrides), with the reason; the mirror and index follow. reading=estimate accepts each file's estimate.",
             with(json!({ "file": { "type": "string" },
-                          "reading": { "type": "string", "description": "cp932, euc-jp, utf8, utf8-bom, utf16le, iso-2022-jp, or skip" },
+                          "files": { "type": "array", "items": { "type": "string" }, "description": "Several files at once." },
+                          "reading": { "type": "string", "description": "cp932, euc-jp, utf8, utf8-bom, utf16le, iso-2022-jp, skip, or estimate" },
                           "reason": { "type": "string" } })),
-            &["repository", "file", "reading", "reason"]
+            &["repository", "reading", "reason"]
+        ),
+        tool(
+            "mirror_files",
+            "The files the mirror leaves out, only estimated, or has stale, by kind (undecided, estimated, failed, stale, not_listed, skipped), each kind with who resolves it and how.",
+            with(
+                json!({ "kind": { "type": "string", "enum": ["undecided", "estimated", "failed", "stale", "not_listed", "skipped"] } })
+            ),
+            &["repository"]
+        ),
+        tool(
+            "mirror_extra",
+            "Mirror files git does not list (a generated header .gitignore hides; mixenc's extra table), or stop with remove; the mirror and index follow. fix already adds the ones the patterns use.",
+            with(json!({ "file": { "type": "string" },
+                          "files": { "type": "array", "items": { "type": "string" } },
+                          "remove": { "type": "boolean" },
+                          "reason": { "type": "string" } })),
+            &["repository", "reason"]
         ),
         tool(
             "find_symbol",
@@ -1759,6 +1805,8 @@ mod tests {
             "build",
             "mirror_readings",
             "set_reading",
+            "mirror_files",
+            "mirror_extra",
             "find_symbol",
             "definition",
             "references",

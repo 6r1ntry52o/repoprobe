@@ -3,8 +3,9 @@
 //! needs no decision — the database again when lazymsbuild reports it stale or a translation unit
 //! is gone, the mirror when files are unmirrored or stale, the index when files changed — checks
 //! again, and returns how many gaps went and what is left: what an AI decides (a reading, a build,
-//! the clangd settings) and what needs a person. It never builds and never writes settings
-//! (`prepare` does). Git hooks, the editors and finished database jobs run it in the background.
+//! the clangd settings) and what needs a person. It never builds; the one setting it writes is
+//! mixenc's `extra` table (a file the pattern uses that git does not list is mirrored too, and
+//! logged in `settings\extra.log`); the rest is `prepare`'s. Git hooks, the editors and finished database jobs run it in the background.
 //!
 //! A remedy that already ran against the same check result is not repeated (the last result of
 //! each pattern is kept in the repository's cache), so the hooks stay cheap when nothing changed.
@@ -87,6 +88,8 @@ pub struct Left {
 /// The remedies a check calls for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Remedies {
+    /// Add the files mixenc does not list (git ignores them) to its `extra` table.
+    pub extra: bool,
     pub database: bool,
     pub mirror: bool,
     pub index: bool,
@@ -111,19 +114,36 @@ pub fn plan(check: &CheckResult, mirror_needed: bool, active: bool, indexed: boo
         .iter()
         .chain(&check.files.mirror_stale)
         .any(|gap| !matches!(gap.reason.as_str(), "not_listed" | "skipped"));
-    let mirror = mirror_needed && active && (database || resync);
+    // The mirror is one tree for every pattern: a stale or unmirrored file is synced whichever
+    // pattern found it; a new database only changes the mirror of the pattern the editor reads.
+    let mirror = mirror_needed && ((active && database) || resync);
+    let extra = mirror_needed && not_listed(check).next().is_some();
     let index_rebuild = indexed && count("index_unreadable") + count("index_old_clangd") > 0;
     let index = indexed
         && (database
             || mirror
+            || extra
             || index_rebuild
             || count("index_stale") + count("unindexed") + count("index_old_database") > 0);
     Remedies {
+        extra,
         database,
         mirror,
         index,
         index_rebuild,
     }
+}
+
+/// The files a pattern uses that mixenc does not list (git ignores them, or they are outside every
+/// folder it mirrors) and that are on the disk.
+fn not_listed(check: &CheckResult) -> impl Iterator<Item = &str> {
+    check
+        .files
+        .mirror_missing
+        .iter()
+        .filter(|gap| gap.reason == "not_listed")
+        .map(|gap| gap.path.as_str())
+        .filter(|path| Path::new(path).is_file())
 }
 
 /// Who resolves what a kind leaves, and how (one line).
@@ -143,7 +163,7 @@ pub fn left(kind: &str, count: usize, check: Option<&CheckResult>) -> Left {
         ),
         "mirror_missing" => (
             "human",
-            "mixenc cannot mirror it (repoprobe check --json gives the reason and, for a file in use, the program that holds it): close that program, or add or skip the file in mixenc's settings",
+            "mixenc cannot mirror it (repoprobe files --kind failed gives the reason and, for a file in use, the program that holds it): close that program, add the file (repoprobe extra) or skip it (repoprobe reading --as skip)",
         ),
         "mirror_stale" => (
             "human",
@@ -360,7 +380,7 @@ fn select_repos(root: &Path, options: &Options) -> Result<Vec<RepoSettings>> {
     Ok(found)
 }
 
-fn resolve_repo(root: &Path, repo: &str) -> Result<RepoSettings> {
+pub fn resolve_repo(root: &Path, repo: &str) -> Result<RepoSettings> {
     match resolve_setting(root, repo) {
         Ok(settings) => Ok(settings),
         Err(error) => {
@@ -486,6 +506,7 @@ fn fix_pattern(
     let mut steps = Vec::new();
     let mut ran = Vec::new();
     for (name, wanted) in [
+        ("extra", remedies.extra),
         ("database", remedies.database),
         ("mirror", remedies.mirror),
         ("index", remedies.index),
@@ -516,6 +537,29 @@ fn fix_pattern(
         }
         eprintln!("fix: {id} {unit} {profile}: {name}");
         let started = Instant::now();
+        if name == "extra" {
+            let files: Vec<PathBuf> = not_listed(&before).map(PathBuf::from).collect();
+            let added = resolve_repo(root, id).and_then(|settings| {
+                crate::mirror_ops::extra_quiet(
+                    root,
+                    &settings,
+                    &files,
+                    false,
+                    &format!("fix: {unit} {profile} uses it and git does not list it"),
+                )
+            });
+            steps.push(match added {
+                Ok(_) => Step {
+                    step: name.to_string(),
+                    state: "succeeded".to_string(),
+                    seconds: round(started.elapsed().as_secs_f64()),
+                    detail: Some(format!("{} files git does not list", files.len())),
+                },
+                Err(error) => failed_step(name, started, error),
+            });
+            ran.push(name.to_string());
+            continue;
+        }
         let outcome = match name {
             "mirror" => jobs::queue_mirror_with_created(root, id, false),
             "database" => jobs::queue_with_created(root, JobKindArg::Db, id, unit, profile, false),
@@ -794,7 +838,8 @@ mod tests {
                 database: true,
                 mirror: true,
                 index: true,
-                index_rebuild: false
+                index_rebuild: false,
+                extra: false,
             }
         );
         let stale = check(&[("db_stale", 1)], CheckFiles::default());
@@ -808,14 +853,15 @@ mod tests {
     }
 
     #[test]
-    fn the_mirror_is_synchronised_for_the_active_pattern_unless_resyncing_cannot_help() {
+    fn the_mirror_is_synchronised_for_any_pattern_unless_resyncing_cannot_help() {
         let files = |reason: &str| CheckFiles {
             mirror_missing: vec![gap(reason)],
             ..Default::default()
         };
         let unmirrored = check(&[("mirror_missing", 1)], files("no_mirror"));
         assert!(plan(&unmirrored, true, true, false).mirror);
-        assert!(!plan(&unmirrored, true, false, false).mirror);
+        // Another pattern's unmirrored file is synced too (one mirror tree for every pattern).
+        assert!(plan(&unmirrored, true, false, false).mirror);
         assert!(!plan(&unmirrored, false, true, false).mirror);
         for reason in ["not_listed", "skipped"] {
             let left = check(&[("mirror_missing", 1)], files(reason));
@@ -834,6 +880,48 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn a_used_file_git_does_not_list_goes_to_the_extra_table_when_it_is_there() {
+        let dir = std::env::temp_dir().join(format!("repoprobe-extra-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let header = dir.join("version_gen.h");
+        fs::write(
+            &header,
+            "#pragma once
+",
+        )
+        .unwrap();
+        let gap_at = |path: &Path| MirrorGap {
+            path: path.display().to_string(),
+            ..gap("not_listed")
+        };
+        let there = check(
+            &[("mirror_missing", 1)],
+            CheckFiles {
+                mirror_missing: vec![gap_at(&header)],
+                ..Default::default()
+            },
+        );
+        let remedies = plan(&there, true, false, true);
+        assert!(remedies.extra && remedies.index && !remedies.mirror);
+        assert!(
+            !plan(&there, false, true, true).extra,
+            "no mirror, nothing to add"
+        );
+        let gone = check(
+            &[("mirror_missing", 1)],
+            CheckFiles {
+                mirror_missing: vec![gap_at(&dir.join("not_built.h"))],
+                ..Default::default()
+            },
+        );
+        assert!(
+            !plan(&gone, true, true, true).extra,
+            "not on the disk: a build makes it"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

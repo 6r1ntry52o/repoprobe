@@ -134,5 +134,9 @@
   "Waiting": "待ち",
   "The job is no longer listed.": "仕事が一覧から消えた（終わってから時間がたった）",
   "No jobs ran recently.": "最近の仕事はありません。",
-  "Follow a job's log": "ログを追う仕事を選ぶ"
+  "Follow a job's log": "ログを追う仕事を選ぶ",
+  "Record {0} for {1} files?": "{1} 個のファイルを {0} で読むと決めますか？",
+  "the estimated reading": "推定どおり",
+  "Record": "決める",
+  "Mirror {0} files git does not list?": "git が無視する {0} 個のファイルを写しますか？"
 }

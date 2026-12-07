@@ -83,6 +83,9 @@ interface WebviewAction {
   column?: number;
   rows?: Array<{ repoId: string; unitPath: string; patternProfile: string }>;
   jobId?: string;
+  kind?: string;
+  files?: string[];
+  reading?: string;
 }
 
 const INSTALL_STATE_KEY = "repoprobe.installState";
@@ -1106,6 +1109,20 @@ async function handleWebviewMessage(message: WebviewAction): Promise<void> {
     case "openWorkspace":
       if (message.file) await openPanel("management", message.file);
       break;
+    case "mirrorFiles":
+      if (message.repoId) await postMirrorFiles(message.repoId, message.kind);
+      break;
+    case "mirrorReadings":
+      if (message.repoId && message.path) await postMirrorReadings(message.repoId, message.path);
+      break;
+    case "mirrorReading":
+      if (message.repoId && message.files?.length && message.reading) {
+        await decideMirrorReading(message.repoId, message.files, message.reading, message.kind);
+      }
+      break;
+    case "mirrorExtra":
+      if (message.repoId && message.files?.length) await addMirrorExtra(message.repoId, message.files, message.kind);
+      break;
     case "back":
       await openPanel("list");
       break;
@@ -1428,6 +1445,68 @@ async function removeWorkspace(file: string): Promise<void> {
   } catch (error) {
     await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
   }
+}
+
+/** The files behind a count of a repository's mirror, for the list under its details. */
+async function postMirrorFiles(repoId: string, kind?: string, refresh = false): Promise<void> {
+  try {
+    const args = ["files", "--repo", repoId, "--json"];
+    if (kind) args.push("--kind", kind);
+    if (refresh) args.push("--refresh");
+    const value = JSON.parse(await runCli(args, 300_000)) as { files?: unknown[] };
+    await currentPanel?.webview.postMessage({ type: "mirrorFiles", repoId, kind, files: value.files ?? [] });
+  } catch (error) {
+    await currentPanel?.webview.postMessage({ type: "mirrorFiles", repoId, kind, files: [], error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function postMirrorReadings(repoId: string, path: string): Promise<void> {
+  try {
+    const value = JSON.parse(await runCli(["readings", "--repo", repoId, "--json", path], 120_000)) as unknown;
+    await currentPanel?.webview.postMessage({ type: "mirrorReadings", repoId, path, readings: value });
+  } catch (error) {
+    await currentPanel?.webview.postMessage({ type: "mirrorReadings", repoId, path, error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/** Records a reading for files (mixenc's overrides); several at once only after a confirmation. */
+async function decideMirrorReading(repoId: string, files: string[], reading: string, kind?: string): Promise<void> {
+  if (files.length > 1) {
+    const choice = await vscode.window.showWarningMessage(
+      vscode.l10n.t("Record {0} for {1} files?", reading === "estimate" ? vscode.l10n.t("the estimated reading") : reading, files.length),
+      { modal: true },
+      vscode.l10n.t("Record")
+    );
+    if (!choice) return;
+  }
+  try {
+    await runCli(["reading", "--repo", repoId, "--as", reading, "--reason", "decided on the repoprobe screen", ...files], 600_000);
+  } catch (error) {
+    await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
+  }
+  invalidateStatus();
+  await postMirrorFiles(repoId, kind, true);
+  await refreshAll();
+}
+
+/** Mirrors files git does not list (mixenc's extra table). */
+async function addMirrorExtra(repoId: string, files: string[], kind?: string): Promise<void> {
+  if (files.length > 1) {
+    const choice = await vscode.window.showWarningMessage(
+      vscode.l10n.t("Mirror {0} files git does not list?", files.length),
+      { modal: true },
+      vscode.l10n.t("Mirror now")
+    );
+    if (!choice) return;
+  }
+  try {
+    await runCli(["extra", "--repo", repoId, "--reason", "added on the repoprobe screen", ...files], 600_000);
+  } catch (error) {
+    await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
+  }
+  invalidateStatus();
+  await postMirrorFiles(repoId, kind, true);
+  await refreshAll();
 }
 
 async function deleteOrphan(id: string, size: number): Promise<void> {

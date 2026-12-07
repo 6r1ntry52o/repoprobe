@@ -9,6 +9,7 @@ pub mod jobs;
 pub mod lsp;
 pub mod mcp;
 pub mod mirror;
+pub mod mirror_ops;
 pub mod model;
 pub mod prepare;
 mod process;

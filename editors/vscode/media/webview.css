@@ -309,3 +309,17 @@ th.number, th.numeric, th.time { font-family: inherit; }
   .job-list { grid-template-columns: max-content minmax(0, 1fr); }
   .job-progress, .job-elapsed, .job-message, .job-controls { grid-column: 2; }
 }
+
+/* The mirror's counts open the list of their files. */
+.mirror-kinds { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+.mirror-kind.open { outline: 1px solid var(--vscode-focusBorder); }
+.mirror-kind.mark-error { color: var(--vscode-errorForeground); }
+.mirror-kind.mark-warning { color: var(--vscode-editorWarning-foreground); }
+.mirror-list-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.mirror-files { border-collapse: collapse; margin-top: 4px; }
+.mirror-files td { padding: 2px 8px 2px 0; vertical-align: top; }
+.mirror-actions { white-space: nowrap; }
+.mirror-actions button { margin-right: 4px; }
+.readings-diff { border-collapse: collapse; margin: 4px 0 8px 16px; }
+.readings-diff th, .readings-diff td { border: 1px solid var(--vscode-panel-border); padding: 1px 6px; text-align: left; }
+.mark-error { color: var(--vscode-errorForeground); }

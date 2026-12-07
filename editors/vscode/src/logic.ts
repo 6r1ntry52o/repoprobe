@@ -264,6 +264,8 @@ export interface Cell {
 export interface ManagementRow {
   key: string;
   repoId: string;
+  /** The repository's folder (the mirror's list shows paths under it shortly). */
+  repoPath: string;
   isPattern: boolean;
   canMirror: boolean;
   unitPath: string;
@@ -1087,6 +1089,7 @@ export function managementModel(
         rows.push({
           key: patternKey(repo.id, unit.path, pattern.profile),
           repoId: repo.id,
+          repoPath: repo.path,
           isPattern: true,
           canMirror: repo.mirror?.needed === true,
           unitPath: unit.path,
@@ -1148,6 +1151,7 @@ export function managementModel(
       rows.push({
         key: `${repo.id}\0unassigned`,
         repoId: repo.id,
+        repoPath: repo.path,
         isPattern: false,
         canMirror: repo.mirror?.needed === true,
         unitPath: "",

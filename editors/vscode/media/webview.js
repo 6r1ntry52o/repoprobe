@@ -846,6 +846,139 @@
     no_database_report: "clangd が DB を言わなかった"
   };
 
+  const MIRROR_KINDS = [
+    ["undecided", "保留"],
+    ["failed", "失敗"],
+    ["estimated", "推定"],
+    ["stale", "古い"],
+    ["not_listed", "写す物に無い"],
+    ["skipped", "外した"]
+  ];
+  const MIRROR_KIND_HELP = {
+    undecided: "CP932 か EUC-JP か決まらない。見比べて読み方を決める",
+    failed: "写せなかった。理由を見て、使用中ならそのプログラムを閉じて写し直す",
+    estimated: "読み方を推して写した。見比べて、合っていれば推定どおりに決める",
+    stale: "原本が最後の同期より新しい。写し直す",
+    not_listed: "git が無視する生成物など。足して写す（fix は解析が使うものを自動で足す）",
+    skipped: "上書き表で写さないと決めたファイル"
+  };
+  const READING_CHOICES = [["cp932", "CP932"], ["euc-jp", "EUC-JP"], ["utf8", "UTF-8"], ["skip", "写さない"]];
+  // repoId → { kind, files, error, loading, readings: Map(path → readings | { error } | "loading") }
+  const mirrorLists = new Map();
+  // repoId → { host, rowModel } of the detail drawn last.
+  const mirrorHosts = new Map();
+
+  function toggleMirrorList(rowModel, kind) {
+    const list = mirrorLists.get(rowModel.repoId);
+    if (list?.kind === kind) {
+      mirrorLists.delete(rowModel.repoId);
+    } else {
+      mirrorLists.set(rowModel.repoId, { kind, files: [], loading: true, readings: new Map() });
+      post("mirrorFiles", { repoId: rowModel.repoId, kind });
+    }
+    document.querySelectorAll(".mirror-kind.open").forEach((chip) => chip.classList.remove("open"));
+    fillMirrorList(rowModel.repoId);
+  }
+
+  function shortPath(path, rowModel) {
+    const repo = (rowModel.repoPath ?? "").replace(/[\\/]+$/, "");
+    if (repo && path.toLowerCase().startsWith(repo.toLowerCase() + "\\")) return path.slice(repo.length + 1);
+    return path;
+  }
+
+  function mirrorAction(type, repoId, value) {
+    const list = mirrorLists.get(repoId);
+    if (list) list.loading = true;
+    fillMirrorList(repoId);
+    post(type, { repoId, kind: list?.kind, ...value });
+  }
+
+  function fillMirrorList(repoId) {
+    const place = mirrorHosts.get(repoId);
+    if (!place) return;
+    const { host, rowModel } = place;
+    host.replaceChildren();
+    const list = mirrorLists.get(repoId);
+    if (!list) return;
+    const name = MIRROR_KINDS.find(([kind]) => kind === list.kind)?.[1] ?? list.kind;
+    const head = node("div", "mirror-list-head");
+    head.append(node("strong", "", `${name}: ${list.loading ? "読み込み中…" : `${number(list.files.length)} 件`}`));
+    head.append(node("span", "muted", MIRROR_KIND_HELP[list.kind] ?? ""));
+    const paths = list.files.map((file) => file.path);
+    if (!list.loading && paths.length) {
+      if (list.kind === "estimated") {
+        head.append(button("推定どおりに全部決める", () => mirrorAction("mirrorReading", repoId, { files: paths, reading: "estimate" })));
+      } else if (list.kind === "not_listed") {
+        head.append(button("全部足して写す", () => mirrorAction("mirrorExtra", repoId, { files: paths })));
+      } else if (list.kind === "stale" || list.kind === "failed") {
+        const again = button("写し直す", () => operate("mirror", [rowModel]));
+        again.disabled = !rowModel.canMirror;
+        head.append(again);
+      }
+    }
+    head.append(button("閉じる", () => toggleMirrorList(rowModel, list.kind), "secondary"));
+    host.append(head);
+    if (list.error) host.append(node("p", "mark-error", list.error));
+    const table = node("table", "mirror-files");
+    list.files.slice(0, 500).forEach((file) => {
+      const row = node("tr");
+      const where = node("td", "code", shortPath(file.path, rowModel));
+      where.title = file.path;
+      const facts = [];
+      if (file.judged) facts.push(file.judged);
+      if (list.kind === "estimated") {
+        const reading = file.judged === "ambiguous-utf8-cp932" ? "utf8" : file.guess;
+        if (reading) facts.push(`推定 ${reading}`);
+      }
+      if (file.problem && file.problem !== list.kind) facts.push(file.problem);
+      if (file.detail) facts.push(file.detail);
+      const actions = node("td", "mirror-actions");
+      if (list.kind === "undecided" || list.kind === "estimated" || file.problem === "override-mismatch") {
+        actions.append(button("見比べる", () => {
+          list.readings.set(file.path, "loading");
+          fillMirrorList(repoId);
+          post("mirrorReadings", { repoId, path: file.path });
+        }, "secondary"));
+        if (list.kind === "estimated") {
+          actions.append(button("推定どおり", () => mirrorAction("mirrorReading", repoId, { files: [file.path], reading: "estimate" })));
+        }
+        READING_CHOICES.forEach(([reading, text]) => {
+          actions.append(button(text, () => mirrorAction("mirrorReading", repoId, { files: [file.path], reading }), "secondary"));
+        });
+      } else if (list.kind === "not_listed") {
+        actions.append(button("足して写す", () => mirrorAction("mirrorExtra", repoId, { files: [file.path] })));
+      }
+      row.append(where, node("td", "muted", facts.join("・")), actions);
+      table.append(row);
+      const readings = list.readings.get(file.path);
+      if (readings) {
+        const more = node("tr", "mirror-readings");
+        const cell = node("td");
+        cell.colSpan = 3;
+        if (readings === "loading") cell.append(node("span", "muted", "読み比べ中…"));
+        else if (readings.error) cell.append(node("span", "mark-error", readings.error));
+        else {
+          const diff = node("table", "readings-diff");
+          const header = node("tr");
+          header.append(node("th", "", "行"), ...readings.readings.map((name) => node("th", "", name)));
+          diff.append(header);
+          readings.lines.forEach(([line, texts]) => {
+            const tr = node("tr");
+            tr.append(node("td", "muted", line), ...texts.map((text) => node("td", "code", text)));
+            diff.append(tr);
+          });
+          if (!readings.lines.length) cell.append(node("span", "muted", "読み方で違う行はありません"));
+          else cell.append(diff);
+          if (readings.more) cell.append(node("span", "muted", "…ほかにも違う行があります"));
+        }
+        more.append(cell);
+        table.append(more);
+      }
+    });
+    host.append(table);
+    if (list.files.length > 500) host.append(node("p", "muted", `ほか ${number(list.files.length - 500)} 件（repoprobe files --repo … --kind ${list.kind}）`));
+  }
+
   function appendRepositoryDetails(cell, rowModel, detail) {
     const mirror = detail.mirror;
     if (mirror?.needed) {
@@ -854,12 +987,27 @@
       section.append(node(
         "p",
         "",
-        `写した ${number(mirror.mirrored)}/${number(mirror.files)}・保留 ${number(mirror.undecided)}・失敗 ${number(mirror.failed)}・推定 ${number(mirror.estimated)}・古い ${number(mirror.stale)}・写す物に無い ${number(mirror.not_listed)}・バイナリ ${number(mirror.binary)}・外した ${number(mirror.skipped)}`
+        `写した ${number(mirror.mirrored)}/${number(mirror.files)}・バイナリ ${number(mirror.binary)}`
       ));
+      // Each count opens the list of its files, with what can be done about each.
+      const counts = node("div", "mirror-kinds");
+      MIRROR_KINDS.forEach(([kind, name]) => {
+        const count = mirror[kind] ?? 0;
+        const open = mirrorLists.get(rowModel.repoId)?.kind === kind;
+        const chip = button(`${name} ${number(count)}`, () => toggleMirrorList(rowModel, kind), `secondary mirror-kind${count && kind === "failed" ? " mark-error" : count && kind !== "skipped" ? " mark-warning" : ""}${open ? " open" : ""}`);
+        chip.disabled = !count;
+        chip.title = MIRROR_KIND_HELP[kind];
+        counts.append(chip);
+      });
+      section.append(counts);
       section.append(node("p", "muted", `${label("lastSync")}: ${detailTime(mirror.synced_at)}`));
       const rerun = button(label("mirrorAgain"), () => operate("mirror", [rowModel]), "secondary");
       rerun.disabled = !rowModel.canMirror;
       section.append(rerun);
+      const host = node("div", "mirror-list");
+      mirrorHosts.set(rowModel.repoId, { host, rowModel });
+      fillMirrorList(rowModel.repoId);
+      section.append(host);
       cell.append(section);
     }
     const clangd = detail.clangd;
@@ -1014,6 +1162,20 @@
           }
         }
         updateSelection();
+      }
+    } else if (message?.type === "mirrorFiles") {
+      const list = mirrorLists.get(message.repoId);
+      if (list && (!message.kind || list.kind === message.kind)) {
+        list.files = message.files ?? [];
+        list.error = message.error;
+        list.loading = false;
+        fillMirrorList(message.repoId);
+      }
+    } else if (message?.type === "mirrorReadings") {
+      const list = mirrorLists.get(message.repoId);
+      if (list) {
+        list.readings.set(message.path, message.error ? { error: message.error } : message.readings);
+        fillMirrorList(message.repoId);
       }
     } else if (message?.type === "checkResult") {
       const key = message.unitPath && message.patternProfile

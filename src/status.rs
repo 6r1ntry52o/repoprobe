@@ -1790,6 +1790,11 @@ fn status_repo(
     mirror_candidates.dedup_by(|left, right| path_key(left) == path_key(right));
     let mirror_state =
         crate::mirror::repo_mirror(root, &settings.id, &path, &mirror_candidates, &cache_dir)?;
+    // The files behind the mirror's counts, for `repoprobe files` and the screen's list.
+    let _ = write_json_atomic_if_changed(
+        &crate::mirror::listing_path(root, &settings.id),
+        &mirror_state.listing,
+    );
     let mirror_gaps = mirror_inputs
         .par_iter()
         .map(|(key, (files, translation_units))| {

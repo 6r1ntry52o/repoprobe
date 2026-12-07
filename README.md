@@ -104,6 +104,10 @@ repoprobe prepare [REPO] [--workspace FILE.code-workspace] [--unit UNIT --profil
 repoprobe repair [--workspace FILE.code-workspace] [--dry-run] [--json]
 repoprobe fix [--repo REPO | --workspace FILE.code-workspace] [--unit UNIT --profile PROFILE]
               [--all-patterns] [--detach] [--trigger NAME] [--dry-run] [--json]
+repoprobe files --repo REPO [--kind undecided|estimated|failed|stale|not_listed|skipped] [--refresh] [--json]
+repoprobe readings --repo REPO FILE [--as cp932,euc-jp] [--json]
+repoprobe reading --repo REPO FILE... --as ENCODING|skip|estimate --reason TEXT [--json]
+repoprobe extra --repo REPO FILE... [--remove] [--reason TEXT] [--json]
 repoprobe hooks install|uninstall|status [REPO...] [--json]
 repoprobe install [--vsix FILE] [--only bin,vscode,hooks,skill,mcp,nvim] [--remove] [--dry-run] [--json]
 repoprobe mcp
@@ -123,10 +127,18 @@ repairs first and then prepares the repositories.
 
 `fix` runs the automatic remedies for the pattern each repository's editor reads: the
 database again when lazymsbuild reports it stale or a translation unit is gone, the mirror when
-files are unmirrored or stale, the index when files changed. It never builds and never writes
-settings; what is left comes back with `who` (`ai` or `human`) and one line of `how`. The git
+files are unmirrored or stale (whichever pattern found them: the mirror is one tree), and the
+index when files changed. A file a pattern uses that git does not list (a generated header
+`.gitignore` hides) goes into mixenc's `extra` table, logged with its reason in the root's
+`settings\extra.log`. It never builds and writes no other settings; what is left comes back with `who` (`ai` or `human`) and one line of `how`. The git
 hooks (`post-checkout`, `post-merge`, `post-rewrite`), the editors when a registered workspace
 opens, and a database or build job that a person asked for all run it in the background.
+
+`files` lists the files behind the mirror's counts in `status` (the screen opens the same list
+from each count). `readings` puts the lines that read differently side by side; `reading` records
+a reading in mixenc's overrides (`estimate` accepts each file's estimate) with its reason in
+`settingseadings.log`; `extra` mirrors files git does not list. Each change starts `fix` in
+the background, so the mirror and the index follow.
 `install` puts in the hooks of every registered repository, the agent skill
 (`skills/repoprobe/SKILL.md` into `~/.claude/skills` and `~/.copilot/skills`) and the Neovim
 plugin files; `hooks uninstall REPO` takes one repository's hooks out for good.

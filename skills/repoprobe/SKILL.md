@@ -7,7 +7,8 @@ description: Analyse C and C++ in Visual Studio solutions (.sln/.slnx) with clan
 
 The repoprobe MCP server (tools `status`, `check`, `fix`, `prepare`, `find_symbol`,
 `definition`, `references`, `call_hierarchy`, `type_hierarchy`, `outline`, `read_lines`,
-`search`, `diagnose`, `build`, `mirror_readings`, `set_reading`, `switch`) answers with its own
+`search`, `diagnose`, `build`, `mirror_files`, `mirror_readings`, `set_reading`, `mirror_extra`,
+`switch`) answers with its own
 clangd per pattern. Without the server, the same work is `repoprobe <command> --json`.
 
 ## Rules
@@ -30,7 +31,9 @@ clangd per pattern. Without the server, the same work is `repoprobe <command> --
    "previous result" is shown as it was (a job of it runs, or it is read again in the
    background): call `status` again later before trusting its numbers.
 2. Gaps → `fix`. For what it leaves: `who: ai` is yours (`build`, `prepare`, or for a file's
-   encoding: `mirror_readings` to compare, then `set_reading` with a reason); `who: human` goes
-   to the person, one line each with its `how`.
+   encoding: `mirror_readings` to compare, then `set_reading` with a reason — `reading: estimate`
+   accepts estimates that read right); `who: human` goes to the person, one line each with its
+   `how`. `mirror_files` lists the mirror's files by kind with who resolves each; `fix` already
+   adds a used file git does not list to mixenc's extra table (`mirror_extra` does it by hand).
 3. Then ask: `find_symbol` / `definition` / `references` / `call_hierarchy` / `type_hierarchy`
    with `symbol` (and `path` + `line` where the name is written, to pick one).

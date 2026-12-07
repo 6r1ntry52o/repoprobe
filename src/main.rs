@@ -58,6 +58,15 @@ enum Command {
     Repair(RepairArgs),
     /// Run the automatic remedies (database, mirror, index) and report what is left.
     Fix(FixArgs),
+    /// List the files the mirror leaves out, only estimated, or has stale, by kind.
+    Files(FilesArgs),
+    /// Show the lines of a file that read differently in two readings (default CP932 and EUC-JP).
+    Readings(ReadingsArgs),
+    /// Decide how files are read (mixenc's overrides): an encoding, skip, or estimate (accept the
+    /// reading each was estimated as).
+    Reading(ReadingArgs),
+    /// Mirror files git does not list (mixenc's extra table), or stop (--remove).
+    Extra(ExtraArgs),
     /// Install, remove or show the git hooks that run fix after a checkout, merge or rebase.
     Hooks {
         #[command(subcommand)]
@@ -261,6 +270,67 @@ struct PrepareArgs {
 }
 
 #[derive(Debug, Args)]
+struct FilesArgs {
+    /// The repository (ID, path, folder name, or a folder inside it).
+    #[arg(long)]
+    repo: String,
+    /// undecided, estimated, failed, stale, not_listed or skipped (default: all).
+    #[arg(long)]
+    kind: Option<String>,
+    /// Read the repository again first (default: as the last status left it).
+    #[arg(long)]
+    refresh: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReadingsArgs {
+    #[arg(long)]
+    repo: String,
+    file: PathBuf,
+    /// The readings to compare, separated by commas (default cp932,euc-jp).
+    #[arg(long = "as", value_delimiter = ',')]
+    readings: Vec<String>,
+    /// The most lines to show.
+    #[arg(long, default_value_t = 200)]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReadingArgs {
+    #[arg(long)]
+    repo: String,
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    /// cp932, euc-jp, utf8, ... skip, or estimate.
+    #[arg(long = "as")]
+    reading: String,
+    /// Why (kept in the root's settings\readings.log).
+    #[arg(long)]
+    reason: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ExtraArgs {
+    #[arg(long)]
+    repo: String,
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    #[arg(long)]
+    remove: bool,
+    /// Why (kept in the root's settings\extra.log).
+    #[arg(long, default_value = "manual")]
+    reason: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct FixArgs {
     /// The repository (ID, path, folder name, or a folder inside it).
     #[arg(long)]
@@ -394,6 +464,10 @@ fn run(cli: Cli) -> Result<()> {
         Command::Prepare(args) => prepare_command(&root, args),
         Command::Repair(args) => repair_command(&root, args),
         Command::Fix(args) => fix_command(&root, args),
+        Command::Files(args) => files_command(&root, args),
+        Command::Readings(args) => readings_command(&root, args),
+        Command::Reading(args) => reading_command(&root, args),
+        Command::Extra(args) => extra_command(&root, args),
         Command::Hooks { command } => hooks_command(&root, command),
         Command::Install(args) => install_command(&root, args),
         Command::Mcp => repoprobe::mcp::serve(&root),
@@ -411,6 +485,84 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn files_command(root: &Path, args: FilesArgs) -> Result<()> {
+    let settings = repoprobe::fix::resolve_repo(root, &args.repo)?;
+    let files = repoprobe::mirror_ops::files(root, &settings, args.kind.as_deref(), args.refresh)?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "files": files }))?
+        );
+        return Ok(());
+    }
+    for file in &files {
+        println!(
+            "{}	{}	{}	{}",
+            file.kind,
+            file.path,
+            file.judged.as_deref().unwrap_or("-"),
+            file.guess
+                .as_deref()
+                .or(file.problem.as_deref())
+                .unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+fn readings_command(root: &Path, args: ReadingsArgs) -> Result<()> {
+    let settings = repoprobe::fix::resolve_repo(root, &args.repo)?;
+    let found =
+        repoprobe::mirror_ops::readings(root, &settings, &args.file, &args.readings, args.limit)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&found)?);
+        return Ok(());
+    }
+    println!("{} ({})", found.path, found.readings.join(" | "));
+    for (line, texts) in &found.lines {
+        println!("{line}: {}", texts.join("  |  "));
+    }
+    if found.more {
+        println!("... more lines differ");
+    }
+    Ok(())
+}
+
+fn reading_command(root: &Path, args: ReadingArgs) -> Result<()> {
+    let settings = repoprobe::fix::resolve_repo(root, &args.repo)?;
+    let lines = repoprobe::mirror_ops::set_reading(
+        root,
+        &settings,
+        &args.files,
+        &args.reading,
+        &args.reason,
+    )?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "done": lines }))?
+        );
+    } else {
+        lines.iter().for_each(|line| println!("{line}"));
+    }
+    Ok(())
+}
+
+fn extra_command(root: &Path, args: ExtraArgs) -> Result<()> {
+    let settings = repoprobe::fix::resolve_repo(root, &args.repo)?;
+    let text =
+        repoprobe::mirror_ops::extra(root, &settings, &args.files, args.remove, &args.reason)?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "done": text }))?
+        );
+    } else {
+        println!("{text}");
+    }
+    Ok(())
 }
 
 fn check_command(root: &Path, args: CheckArgs) -> Result<()> {
