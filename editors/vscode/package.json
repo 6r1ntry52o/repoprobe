@@ -2,7 +2,7 @@
   "name": "repoprobe",
   "displayName": "%extension.displayName%",
   "description": "%extension.description%",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "publisher": "6r1ntry52o",
   "license": "MIT OR Apache-2.0",
   "engines": {
