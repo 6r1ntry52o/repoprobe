@@ -90,6 +90,7 @@ pub struct Remedies {
     pub database: bool,
     pub mirror: bool,
     pub index: bool,
+    pub index_rebuild: bool,
 }
 
 /// What to run for `check`. `mirror_needed`: the repository needs the mirror; `active`: the
@@ -111,14 +112,17 @@ pub fn plan(check: &CheckResult, mirror_needed: bool, active: bool, indexed: boo
         .chain(&check.files.mirror_stale)
         .any(|gap| !matches!(gap.reason.as_str(), "not_listed" | "skipped"));
     let mirror = mirror_needed && active && (database || resync);
+    let index_rebuild = indexed && count("index_unreadable") + count("index_old_clangd") > 0;
     let index = indexed
         && (database
             || mirror
+            || index_rebuild
             || count("index_stale") + count("unindexed") + count("index_old_database") > 0);
     Remedies {
         database,
         mirror,
         index,
+        index_rebuild,
     }
 }
 
@@ -161,10 +165,14 @@ pub fn left(kind: &str, count: usize, check: Option<&CheckResult>) -> Left {
             "ai",
             "build the pattern (repoprobe build) so its generators make the files",
         ),
-        "index_old_database" => ("ai", "index the pattern again (repoprobe index)"),
+        "index_old_database" => ("ai", "update the index incrementally (repoprobe index)"),
+        "index_old_clangd" => (
+            "ai",
+            "rebuild the index with the current clangd (repoprobe index --rebuild)",
+        ),
         "clangd_wrong_database" => (
             "ai",
-            "run repoprobe prepare: it puts the clangd settings right and keeps a copy of what it changes",
+            "run repoprobe prepare: it fixes workspace settings, including overriding a user --compile-commands-dir, and keeps a copy of what it changes",
         ),
         "db_stale" => (
             "human",
@@ -207,8 +215,8 @@ pub fn left(kind: &str, count: usize, check: Option<&CheckResult>) -> Left {
             "the translation unit has parse errors (repoprobe check --json lists them)",
         ),
         "index_unreadable" => (
-            "human",
-            "the index cannot be read: index the pattern again (repoprobe index)",
+            "ai",
+            "rebuild the unreadable index (repoprobe index --rebuild)",
         ),
         "db_missing" => ("ai", "make the database (repoprobe prepare)"),
         _ => ("human", "read it in repoprobe check"),
@@ -503,7 +511,14 @@ fn fix_pattern(
         let outcome = match name {
             "mirror" => jobs::queue_mirror_with_created(root, id, false),
             "database" => jobs::queue_with_created(root, JobKindArg::Db, id, unit, profile, false),
-            _ => jobs::queue_with_created(root, JobKindArg::Index, id, unit, profile, false),
+            _ => jobs::queue_with_created(
+                root,
+                JobKindArg::Index,
+                id,
+                unit,
+                profile,
+                remedies.index_rebuild,
+            ),
         }
         .and_then(|(job, created)| jobs::wait_job(root, &job.id, created));
         steps.push(match outcome {
@@ -766,7 +781,8 @@ mod tests {
             Remedies {
                 database: true,
                 mirror: true,
-                index: true
+                index: true,
+                index_rebuild: false
             }
         );
         let stale = check(&[("db_stale", 1)], CheckFiles::default());

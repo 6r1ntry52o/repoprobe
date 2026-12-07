@@ -66,15 +66,15 @@ VSIX には `repoprobe.exe`、`lazymsbuild.exe`、`LazyMsBuild.Logger.dll`、`mi
 | 3 | 切り替える（clangd のユーザー設定に、リポジトリごとの節を書く。clangd はファイルのパスで DB を選ぶので、複数のリポジトリの窓でも各リポジトリが自分の DB を読む） |
 | 4 | DB が名前を挙げる生成物（MIDL のヘッダなど）が無ければビルドする |
 | 5 | UTF-8 でないファイルがあれば、mixenc で写しを作る |
-| 6 | clangd の索引を作る（無い・DB より古い時） |
-| 7 | clangd の設定を直す（下の表） |
+| 6 | clangd の索引を更新する（無い・古い・DB より古い時。読めない索引や古い clangd の索引は作り直す） |
+| 7 | clangd の設定を直す（下の表。ユーザー設定の `--compile-commands-dir` も `.code-workspace` 側で上書きする） |
 | 8 | 確かめる（clangd が正しい DB を読むか・漏れ） |
 
 直す設定と、その前に取る控え:
 
 | ファイル | 直すこと |
 |---|---|
-| 開いている `.code-workspace` | `clangd.arguments` の `--compile-commands-dir` を外す（1 つの DB で全部のリポジトリは読めない）。写しが要るリポジトリがあれば、`clangd.path` を mixenc の入口（`${env:LOCALAPPDATA}\repoprobe\bin\mixenc.exe`）にし、`clangd.arguments` の先頭を `clangd` にする |
+| 開いている `.code-workspace` とユーザー設定 | `clangd.arguments` の `--compile-commands-dir` を外す。ユーザー設定にあれば、それを除いた引数を `.code-workspace` に書いて上書きする（ユーザー設定は書き換えない・1 つの DB で全部のリポジトリは読めない）。写しが要るリポジトリがあれば、`clangd.path` を mixenc の入口（`${env:LOCALAPPDATA}\repoprobe\bin\mixenc.exe`）にし、`clangd.arguments` の先頭を `clangd` にする |
 | `~/.copilot/lsp-config.json`（Copilot CLI を使っている時だけ） | clangd が無ければ足す（写しが要れば mixenc の入口） |
 
 コメントやほかの設定はそのままです。変える前のファイルは
@@ -162,8 +162,12 @@ MCP の口が無いエージェントは、clangd で解析します（VS Code �
 
 ## 6. 個別に操作する
 
-画面の管理画面で行を選び、**DB を作る**・**切り替え**・**索引を作る**・**ビルド** を押すか、
+画面の管理画面で行を選び、**DB を作る**・**切り替え**・**索引を更新（増分）**・
+**索引を作り直す（全部）**・**ビルド** を押すか、
 CLI を使います。
+
+ワークスペース一覧の行では、**読み直す** で `.code-workspace` の内容を読み直し、
+**登録を外す** で登録だけを外せます。登録を外してもリポジトリのデータは消えません。
 
 ```console
 repoprobe workspace add C:\path\to\project.code-workspace
@@ -172,6 +176,7 @@ repoprobe db REPO_ID Demo.sln "Debug|x64" --wait --json
 repoprobe switch REPO_ID Demo.sln "Debug|x64" --json
 repoprobe mirror REPO_ID --wait --json
 repoprobe index REPO_ID Demo.sln "Debug|x64" --wait --json
+repoprobe index REPO_ID Demo.sln "Debug|x64" --rebuild --wait --json
 repoprobe check REPO_ID Demo.sln "Debug|x64" --json
 ```
 
@@ -206,7 +211,7 @@ repoprobe check REPO_ID Demo.sln "Debug|x64" --json
 
 | reason | 意味 | 直し方 |
 |---|---|---|
-| `other_database` | clangd が別の `compile_commands.json` を読みました | `prepare`（`--compile-commands-dir` を外す） |
+| `other_database` | clangd が別の `compile_commands.json` を読みました | `prepare`（窓とユーザーの `--compile-commands-dir` を外す） |
 | `no_database` | clangd が DB を見つけませんでした | `prepare`（DB と切り替え） |
 | `not_entry` | 写しが必要なのに mixenc の入口を使っていません | `prepare`（`clangd.path` を入口に） |
 | `no_mirror` | 写しが無いか、検査するファイルが写しにありません | `repoprobe mirror REPO --wait` |

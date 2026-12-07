@@ -71,6 +71,11 @@
         "category": "repoprobe"
       },
       {
+        "command": "repoprobe.rebuildIndex",
+        "title": "%command.rebuildIndex%",
+        "category": "repoprobe"
+      },
+      {
         "command": "repoprobe.cancelJob",
         "title": "%command.cancelJob%",
         "category": "repoprobe"

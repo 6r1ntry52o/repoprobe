@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use repoprobe::jobs;
@@ -92,8 +92,10 @@ enum WorkspaceCommand {
     Add { file: PathBuf },
     /// List registered workspaces.
     List,
+    /// Read a workspace file again and update its repositories.
+    Reload { workspace: String },
     /// Unregister a workspace without deleting repository data.
-    Remove { file: PathBuf },
+    Remove { workspace: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -521,8 +523,8 @@ fn switch_command(root: &Path, args: SwitchArgs) -> Result<()> {
 }
 
 fn operation_command(root: &Path, kind: jobs::JobKindArg, args: OperationArgs) -> Result<()> {
-    if args.rebuild && kind != jobs::JobKindArg::Build {
-        bail!("--rebuild is only valid for build");
+    if args.rebuild && !matches!(kind, jobs::JobKindArg::Build | jobs::JobKindArg::Index) {
+        bail!("--rebuild is only valid for build and index; db rebuilds its database by default");
     }
     let (job, created) = jobs::queue_follow_up(
         root,
@@ -771,9 +773,16 @@ fn workspace_command(root: &Path, command: WorkspaceCommand) -> Result<()> {
             }
             Ok(())
         }
-        WorkspaceCommand::Remove { file } => {
-            let file = absolute(&file)?;
+        WorkspaceCommand::Reload { workspace } => {
+            let list = workspace_list(root)?;
+            let file = registered_workspace_file(&list, &workspace)?;
+            repoprobe::workspace::reload_workspace(root, &file)?;
+            println!("reloaded {}", display_path(&file));
+            Ok(())
+        }
+        WorkspaceCommand::Remove { workspace } => {
             let mut list = workspace_list(root)?;
+            let file = registered_workspace_file(&list, &workspace)?;
             let before = list.workspaces.len();
             list.workspaces
                 .retain(|workspace| !paths_equal(Path::new(&workspace.file), &file));
@@ -793,7 +802,9 @@ fn workspace_add(root: &Path, file: &Path) -> Result<()> {
     let file = absolute(file)?;
     let mut registered = Vec::new();
     for path in paths {
-        registered.push(register_repo(root, &path)?);
+        if path.is_dir() {
+            registered.push(register_repo(root, &path)?);
+        }
     }
     let mut list = workspace_list(root)?;
     if let Some(existing) = list
@@ -802,6 +813,7 @@ fn workspace_add(root: &Path, file: &Path) -> Result<()> {
         .find(|item| paths_equal(Path::new(&item.file), &file))
     {
         existing.file = display_path(&file);
+        existing.fingerprint = repoprobe::workspace::workspace_fingerprint(&file);
     } else {
         list.workspaces.push(registered_workspace(&file));
     }
@@ -844,8 +856,38 @@ fn workspace_add(root: &Path, file: &Path) -> Result<()> {
             );
         }
     }
-    println!("{} folders registered", workspace.folders.len());
+    let missing = workspace.folders.len() - registered.len();
+    if missing == 0 {
+        println!("{} folders registered", registered.len());
+    } else {
+        println!(
+            "{} folders registered, {missing} not found (see repoprobe status)",
+            registered.len()
+        );
+    }
     Ok(())
+}
+
+fn registered_workspace_file(
+    list: &repoprobe::model::WorkspaceList,
+    identifier: &str,
+) -> Result<PathBuf> {
+    let asked = Path::new(identifier);
+    let absolute = absolute(asked).ok();
+    list.workspaces
+        .iter()
+        .find(|item| {
+            absolute
+                .as_ref()
+                .is_some_and(|path| paths_equal(Path::new(&item.file), path))
+                || Path::new(&item.file)
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(identifier))
+                || item.file.eq_ignore_ascii_case(identifier)
+        })
+        .map(|item| PathBuf::from(&item.file))
+        .with_context(|| format!("workspace is not registered: {identifier}"))
 }
 
 fn set_command(root: &Path, args: SetArgs) -> Result<()> {

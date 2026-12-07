@@ -125,6 +125,7 @@
     const heading = node("tr");
     ["", label("name"), label("file"), label("repositories"), label("patterns"), label("hidden"), label("complete"), label("lastChecked")]
       .forEach((value) => heading.append(node("th", "", value)));
+    heading.append(node("th", "", ""));
     const thead = node("thead");
     thead.append(heading);
     table.append(thead);
@@ -138,6 +139,14 @@
       name.append(button(workspace.name, () => post("openWorkspace", { file: workspace.file }), "link-button"));
       const file = node("td", "path-cell");
       file.append(copyButton(workspace.file));
+      if (workspace.notes?.length) {
+        file.append(node("div", "workspace-notes", workspace.notes.join("・")));
+      }
+      const actions = node("td", "workspace-actions");
+      actions.append(
+        button(label("reloadWorkspace"), () => post("reloadWorkspace", { file: workspace.file }), "secondary"),
+        button(label("removeWorkspace"), () => post("removeWorkspace", { file: workspace.file }), "danger")
+      );
       row.append(
         name,
         file,
@@ -145,7 +154,8 @@
         node("td", "number", `${number(workspace.targetPatterns)}/${number(workspace.allPatterns)}`),
         node("td", "number", number(workspace.hiddenCount)),
         node("td", workspace.gapCount > 0 ? "mark-bad" : "", workspace.gapCount > 0 ? `✕ 漏れ ${number(workspace.gapCount)}` : "-"),
-        node("td", "time", workspace.lastChecked)
+        node("td", "time", workspace.lastChecked),
+        actions
       );
       body.append(row);
     });
@@ -241,10 +251,11 @@
       build: button(label("build"), () => operate("build"), "secondary"),
       db: button(label("makeDatabase"), () => operate("db"), "secondary"),
       index: button(label("makeIndex"), () => operate("index"), "secondary"),
+      rebuildIndex: button(label("rebuildIndex"), () => operate("rebuildIndex"), "secondary"),
       mirror: button(label("mirrorNow"), () => operate("mirror"), "secondary")
     };
     actions.append(
-      loading, breadcrumb, node("span", "", "＞"), buttons.switch, buttons.build, buttons.db, buttons.index, buttons.mirror,
+      loading, breadcrumb, node("span", "", "＞"), buttons.switch, buttons.build, buttons.db, buttons.index, buttons.rebuildIndex, buttons.mirror,
       button(label("refresh"), () => post("refresh"), "secondary")
     );
     const titlebar = node("header", "toolbar");
@@ -252,6 +263,9 @@
     fragment.append(titlebar);
     const notices = noticeArea();
     fragment.append(notices);
+    if (model.workspace.notes?.length) {
+      fragment.append(node("div", "workspace-notes notice", model.workspace.notes.join("・")));
+    }
     const filterBar = node("div", "filter-bar");
     const gapSummary = model.gapCount > 0 ? `漏れ ${number(model.gapCount)}・` : "";
     filterBar.append(node("span", "summary", `${gapSummary}${label("target")} ${number(model.targetCount)}/${number(model.patternCount)}・${label("hidden")} ${number(model.hiddenCount)}`));
@@ -443,7 +457,7 @@
     const rows = view.rows;
     const targets = operationRows(rows);
     view.buttons.switch.disabled = targets.length !== 1;
-    for (const name of ["build", "db", "index"]) view.buttons[name].disabled = targets.length === 0;
+    for (const name of ["build", "db", "index", "rebuildIndex"]) view.buttons[name].disabled = targets.length === 0;
     view.buttons.mirror.disabled = mirrorOperationRows(rows).length === 0;
   }
 
@@ -602,6 +616,7 @@
       ["build", label("build")],
       ["db", label("makeDatabase")],
       ["index", label("makeIndex")],
+      ["rebuildIndex", label("rebuildIndex")],
       ["mirror", label("mirrorNow")]
     ].forEach(([operation, text]) => {
       const item = button(text, () => {

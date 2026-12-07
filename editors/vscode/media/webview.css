@@ -102,6 +102,8 @@ button:disabled { cursor: default; opacity: .5; }
 .workspace-table th, .orphan-table th { position: sticky; z-index: 2; top: 0; background: var(--vscode-editor-background); }
 .workspace-table tr.selected, .workspace-table tbody tr:hover { background: var(--vscode-list-hoverBackground); }
 .workspace-marker { width: 1.5rem; color: var(--vscode-progressBar-background); }
+.workspace-notes { margin-top: var(--space-1); color: var(--vscode-editorWarning-foreground); white-space: normal; }
+.workspace-actions { display: flex; gap: var(--space-1); white-space: nowrap; }
 .number, .numeric, .time {
   font-family: var(--vscode-editor-font-family, monospace);
   white-space: nowrap;

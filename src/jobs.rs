@@ -28,6 +28,25 @@ pub enum JobKindArg {
     Mirror,
 }
 
+fn prepare_index_cache(database_folder: &Path, rebuild: bool) -> Result<()> {
+    let cache = database_folder.join(".cache").join("clangd");
+    let expected_parent = database_folder.join(".cache");
+    if cache.parent() != Some(expected_parent.as_path())
+        || cache.file_name().and_then(|name| name.to_str()) != Some("clangd")
+        || !cache.starts_with(database_folder)
+    {
+        bail!(
+            "refusing to rebuild index outside the pattern database folder: {}",
+            cache.display()
+        );
+    }
+    if rebuild && cache.exists() {
+        fs::remove_dir_all(&cache)
+            .with_context(|| format!("cannot remove index {}", cache.display()))?;
+    }
+    Ok(())
+}
+
 pub struct WaitOutcome {
     pub job: Job,
     pub cancelled: bool,
@@ -660,8 +679,20 @@ pub fn run_worker(root: &Path, id: &str) -> Result<bool> {
         root,
         id,
         &format!(
-            "[{}] worker {} started\n",
+            "[{}] {}{} worker {} started\n",
             now_rfc3339(),
+            serde_json::to_string(&job.kind)
+                .unwrap_or_default()
+                .trim_matches('"'),
+            if job.kind == JobKind::Index {
+                if job.rebuild {
+                    " (rebuild)"
+                } else {
+                    " (incremental)"
+                }
+            } else {
+                ""
+            },
             std::process::id()
         ),
     )?;
@@ -996,12 +1027,25 @@ pub fn job_line(job: &Job) -> String {
                 .num_seconds()
         })
         .unwrap_or(0);
+    let kind = serde_json::to_string(&job.kind)
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_string();
     format!(
         "{}\t{}\t{}\t{}|{}\t{}\t{}{}",
         job.id,
-        serde_json::to_string(&job.kind)
-            .unwrap_or_default()
-            .trim_matches('"'),
+        if job.kind == JobKind::Index {
+            format!(
+                "{kind} ({})",
+                if job.rebuild {
+                    "rebuild"
+                } else {
+                    "incremental"
+                }
+            )
+        } else {
+            kind
+        },
         job.repo,
         job.unit,
         job.profile,
@@ -1260,11 +1304,17 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
     let database_folder = database.parent().context("database has no parent")?;
     let clangd = find_clangd(root)?
         .context("clangd was not found; configure settings.clangd or REPOPROBE_CLANGD")?;
+    prepare_index_cache(database_folder, job.rebuild)?;
     append_log(
         root,
         &job.id,
         &format!(
-            "index {} in {}\n",
+            "index ({}) {} in {}\n",
+            if job.rebuild {
+                "rebuild"
+            } else {
+                "incremental"
+            },
             display_path(&database),
             display_path(&workdir)
         ),
@@ -2421,6 +2471,24 @@ mod tests {
             database_exists: false,
             database_entries: 0,
         }
+    }
+
+    #[test]
+    fn rebuild_removes_only_the_patterns_index_and_incremental_keeps_shards() {
+        let temp = tempdir().unwrap();
+        let first = temp.path().join("pattern-a");
+        let second = temp.path().join("pattern-b");
+        let shard = Path::new(".cache/clangd/a.idx");
+        fs::create_dir_all(first.join(".cache/clangd")).unwrap();
+        fs::create_dir_all(second.join(".cache/clangd")).unwrap();
+        fs::write(first.join(shard), b"a").unwrap();
+        fs::write(second.join(shard), b"b").unwrap();
+
+        prepare_index_cache(&first, false).unwrap();
+        assert!(first.join(shard).is_file());
+        prepare_index_cache(&first, true).unwrap();
+        assert!(!first.join(".cache/clangd").exists());
+        assert!(second.join(shard).is_file());
     }
 
     #[test]

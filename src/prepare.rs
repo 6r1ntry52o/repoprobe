@@ -263,7 +263,6 @@ pub fn run(root: &Path, options: &Options) -> Result<Report> {
             }),
         }
     }
-
     let mut steps: BTreeMap<String, Vec<Step>> = BTreeMap::new();
     let mut restart_clangd = false;
     if !options.dry_run {
@@ -360,8 +359,15 @@ fn register_workspace_quiet(root: &Path, file: &Path) -> Result<()> {
         .any(|item| paths_equal(Path::new(&item.file), file))
     {
         list.workspaces.push(registered_workspace(file));
-        save_workspace_list(root, &list)?;
     }
+    if let Some(item) = list
+        .workspaces
+        .iter_mut()
+        .find(|item| paths_equal(Path::new(&item.file), file))
+    {
+        item.fingerprint = crate::workspace::workspace_fingerprint(file);
+    }
+    save_workspace_list(root, &list)?;
     // Like `workspace add`: the patterns found now are not "new".
     for folder in &workspace.folders {
         let Some(id) = &folder.repo else { continue };
@@ -910,7 +916,7 @@ fn report_repo(
             .and_then(|clangd| clangd.reason.as_deref())
             .unwrap_or("not checked");
         next.push(match reason {
-            "other_database" => "clangd reads another compile_commands.json: remove --compile-commands-dir from clangd.arguments (prepare does this unless --no-settings) and restart clangd".to_string(),
+            "other_database" => "clangd reads another compile_commands.json: run repoprobe prepare (it removes --compile-commands-dir from workspace and user arguments by overriding the latter in the workspace, unless --no-settings) and restart clangd".to_string(),
             "not_entry" => "files clangd cannot read as they are need the mixenc entry: clangd.path = mixenc.exe and clangd.arguments starting with \"clangd\" (prepare does this unless --no-settings)".to_string(),
             "no_mirror" => format!("the mirror is missing: repoprobe mirror {} --wait", plan.id),
             reason => format!("clangd does not read this pattern's database ({reason})"),
@@ -1150,6 +1156,16 @@ pub fn fix_workspace_settings(
     entry_needed: bool,
     bin: &Path,
 ) -> Result<Option<SettingsChange>> {
+    fix_workspace_settings_with_user(root, file, entry_needed, bin, &user_settings())
+}
+
+fn fix_workspace_settings_with_user(
+    root: &Path,
+    file: &Path,
+    entry_needed: bool,
+    bin: &Path,
+    user: &Value,
+) -> Result<Option<SettingsChange>> {
     let text =
         fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
     let parsed = CstRootNode::parse(&text, &ParseOptions::default())
@@ -1157,7 +1173,6 @@ pub fn fix_workspace_settings(
     let object = parsed
         .object_value()
         .with_context(|| format!("{} is not a JSON object", file.display()))?;
-    let user = user_settings();
     let mut changes = Vec::new();
     let settings_prop = object.get("settings");
     let arguments_node = settings_prop
@@ -1259,6 +1274,41 @@ pub fn fix_workspace_settings(
                 changes
                     .push("clangd.arguments: [\"clangd\", ...] (the entry's command)".to_string());
             }
+        }
+    }
+
+    if !entry_needed && arguments_node.is_none() {
+        let user_arguments: Vec<&str> = user
+            .get("clangd.arguments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if user_arguments
+            .iter()
+            .any(|argument| is_compile_commands_dir(argument))
+        {
+            let mut values = Vec::new();
+            let mut skip_next = false;
+            for argument in user_arguments {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if is_compile_commands_dir(argument) {
+                    skip_next = argument == "--compile-commands-dir";
+                    continue;
+                }
+                values.push(CstInputValue::String(argument.to_string()));
+            }
+            object
+                .object_value_or_set("settings")
+                .append("clangd.arguments", CstInputValue::Array(values));
+            changes.push(
+                "clangd.arguments: copied the user arguments without --compile-commands-dir so the workspace overrides the user setting"
+                    .to_string(),
+            );
         }
     }
 
@@ -1502,6 +1552,37 @@ pub fn text(report: &Report) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn overrides_a_compile_commands_dir_from_user_settings() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("user.code-workspace");
+        fs::write(&file, r#"{ "folders": [ { "path": "repo" } ] }"#).unwrap();
+        let user = json!({
+            "clangd.arguments": [
+                "--background-index",
+                "--compile-commands-dir",
+                "C:\\wrong",
+                "--compile-commands-dir=C:\\also-wrong",
+                "--log=error"
+            ]
+        });
+        let change =
+            fix_workspace_settings_with_user(temp.path(), &file, false, temp.path(), &user)
+                .unwrap()
+                .unwrap();
+        assert!(
+            change
+                .changes
+                .iter()
+                .any(|line| line.contains("user arguments"))
+        );
+        let value = serde_json_jsonc(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            value["settings"]["clangd.arguments"],
+            json!(["--background-index", "--log=error"])
+        );
+    }
 
     #[test]
     fn removes_compile_commands_dir_and_keeps_comments() {

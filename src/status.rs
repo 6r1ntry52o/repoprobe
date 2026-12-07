@@ -151,6 +151,7 @@ struct PatternComputation {
 }
 
 struct PatternContext<'a> {
+    root: &'a Path,
     solution_path: &'a str,
     settings: &'a RepoSettings,
     all_settings: &'a [RepoSettings],
@@ -332,23 +333,48 @@ pub fn workspace_statuses(
     only: Option<&Path>,
     settings: &[RepoSettings],
 ) -> Result<Vec<WorkspaceStatus>> {
-    let list = workspace_list(root)?;
+    let mut list = workspace_list(root)?;
     let mut result = Vec::new();
-    for registered in list.workspaces {
+    let mut changed = false;
+    let mut settings_now = settings.to_vec();
+    for registered in &mut list.workspaces {
         let file = PathBuf::from(&registered.file);
         if only.is_some_and(|only| !paths_equal(only, &file)) {
             continue;
         }
+        let fingerprint = crate::workspace::workspace_fingerprint(&file);
+        if fingerprint != registered.fingerprint {
+            match crate::workspace::register_workspace(root, &file) {
+                Ok(_) => {
+                    registered.fingerprint = fingerprint;
+                    settings_now = all_repo_settings(root)?;
+                    changed = true;
+                }
+                Err(error) => {
+                    result.push(WorkspaceStatus {
+                        file: registered.file.clone(),
+                        name: file
+                            .file_stem()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        notes: vec![error.to_string()],
+                        folders: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+        }
         match parse_workspace(&file) {
             Ok((mut workspace, paths)) => {
                 for (folder, path) in workspace.folders.iter_mut().zip(paths) {
-                    folder.repo = folder_id(root, settings, &path);
+                    folder.repo = folder_id(root, &settings_now, &path);
                 }
                 result.push(workspace);
             }
             Err(error) => {
                 result.push(WorkspaceStatus {
-                    file: registered.file,
+                    file: registered.file.clone(),
                     name: file
                         .file_stem()
                         .and_then(|x| x.to_str())
@@ -359,6 +385,9 @@ pub fn workspace_statuses(
                 });
             }
         }
+    }
+    if changed {
+        save_workspace_list(root, &list)?;
     }
     Ok(result)
 }
@@ -386,6 +415,7 @@ pub fn build_status_within(
     let _span = crate::trace::span(|| "status".to_string());
     let settings = all_repo_settings(root)?;
     let workspaces = workspace_statuses(root, workspace, &settings)?;
+    let settings = all_repo_settings(root)?;
     let workspace_ids: BTreeSet<_> = if workspace.is_some() {
         workspaces
             .iter()
@@ -600,12 +630,20 @@ pub fn check_pattern(
             .get(&check_cache_key(&unit_name, profile))
             .cloned()
     }) {
-        return Ok(crate::clangd_database::apply_cached_to_check(
-            root,
-            &settings.id,
-            active,
-            result,
-        ));
+        let mut result =
+            crate::clangd_database::apply_cached_to_check(root, &settings.id, active, result);
+        if let Some(database) = &pattern.db {
+            let mirror_repo =
+                crate::mirror::mirror_repo_root(root, &settings.id, Path::new(&settings.path));
+            let place = index_place(
+                mirror_repo.as_deref(),
+                &unit_name,
+                profile,
+                Path::new(&database.path),
+            );
+            add_index_old_clangd_gap(root, &place.database, &mut result.gaps);
+        }
+        return Ok(result);
     }
     let mut files = crate::index::CheckFiles::default();
     let database_entries = pattern.db.as_ref().map_or(0, |database| database.entries);
@@ -636,7 +674,7 @@ pub fn check_pattern(
             },
             &place.pairs,
         )?;
-        let gaps = crate::index::gaps(
+        let mut gaps = crate::index::gaps(
             true,
             database.entries,
             pattern.index.is_some(),
@@ -646,6 +684,7 @@ pub fn check_pattern(
                 .as_ref()
                 .is_some_and(|index| index.state == "stale"),
         );
+        add_index_old_clangd_gap(root, &place.database, &mut gaps);
         (gaps, analysis)
     } else {
         (crate::index::gaps(false, 0, false, None, false), None)
@@ -1280,6 +1319,7 @@ fn compute_pattern(
     context: PatternContext<'_>,
 ) -> Result<PatternComputation> {
     let PatternContext {
+        root,
         solution_path,
         settings,
         all_settings,
@@ -1411,6 +1451,7 @@ fn compute_pattern(
                 .as_ref()
                 .is_some_and(|summary| summary.state == "stale"),
         );
+        add_index_old_clangd_gap(root, &place.database, &mut gaps);
         if let Some(database) = &db
             && database.entries > 0
         {
@@ -1689,6 +1730,7 @@ fn status_repo(
                         profile,
                         &relative,
                         PatternContext {
+                            root,
                             solution_path: &solution.path,
                             settings,
                             all_settings,
@@ -3396,6 +3438,35 @@ fn metadata_modified_ns(path: &Path) -> u128 {
         .and_then(|metadata| metadata.modified())
         .map(|modified| modified_ns(&modified))
         .unwrap_or(0)
+}
+
+fn add_index_old_clangd_gap(root: &Path, database: &Path, gaps: &mut crate::index::GapSummary) {
+    let marker: Option<IndexMarker> = database
+        .parent()
+        .and_then(|folder| read_json(&folder.join(".cache/clangd/repoprobe-index.json")).ok());
+    // An unfinished marker (a run in progress or cut short) or one without a version says
+    // nothing about the clangd that made the index.
+    let Some(marker) =
+        marker.filter(|marker| !marker.finished_at.is_empty() && !marker.clangd.version.is_empty())
+    else {
+        return;
+    };
+    // Looking clangd up walks several folders: once per process, not once per pattern.
+    static CURRENT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let current = CURRENT.get_or_init(|| {
+        crate::jobs::find_clangd(root)
+            .ok()
+            .flatten()
+            .map(|clangd| clangd.version)
+            .filter(|version| !version.is_empty())
+    });
+    let old = current
+        .as_ref()
+        .is_some_and(|version| *version != marker.clangd.version);
+    if old {
+        gaps.kinds.insert("index_old_clangd".to_string(), 1);
+        gaps.total = gaps.kinds.values().sum();
+    }
 }
 
 fn repository_totals(

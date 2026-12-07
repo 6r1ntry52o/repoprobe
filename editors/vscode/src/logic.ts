@@ -57,6 +57,7 @@ export interface BuildSummary {
 
 export type JobState = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 export type JobKind = "db" | "build" | "index" | "mirror";
+export type PatternOperation = "switch" | JobKind | "rebuildIndex";
 
 export interface Job {
   format_version: number;
@@ -67,6 +68,7 @@ export interface Job {
   unit: string;
   profile: string;
   state: JobState;
+  rebuild?: boolean;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -190,7 +192,7 @@ export function previousRepos(status: Status, jobs?: Job[]): { job: string[]; re
   const of = (reason: string): RepoStatus[] => status.repos.filter((repo) => repo.previous?.reason === reason);
   const withJob = (repo: RepoStatus): string => {
     const job = jobs?.find((item) => item.repo === repo.id && isActiveJob(item));
-    return job ? `${name(repo)}（${jobKindName(job.kind)}${job.profile ? ` ${job.profile}` : ""}）` : name(repo);
+    return job ? `${name(repo)}（${jobKindName(job.kind, job.rebuild)}${job.profile ? ` ${job.profile}` : ""}）` : name(repo);
   };
   return { job: of("job").map(withJob), reading: of("reading").map(name) };
 }
@@ -238,6 +240,7 @@ export interface WorkspaceListRow {
   moved: boolean;
   complete: boolean;
   gapCount: number;
+  notes: string[];
 }
 
 export interface Cell {
@@ -450,7 +453,8 @@ export function workspaceList(status: Status, currentFile?: string): WorkspaceLi
         lastChecked: formatTime(status.generated_at),
         moved,
         complete: targetPatterns > 0 && gapRows === 0,
-        gapCount: gapRows
+        gapCount: gapRows,
+        notes: [...(workspace.notes ?? [])]
       };
     })
     .sort((left, right) => Number(right.current) - Number(left.current));
@@ -522,8 +526,8 @@ export function isActiveJob(job: Job): boolean {
   return job.state === "queued" || job.state === "running";
 }
 
-export function jobKindName(kind: JobKind): string {
-  return kind === "db" ? "DB" : kind === "build" ? "ビルド" : kind === "mirror" ? "写し" : "索引";
+export function jobKindName(kind: JobKind, rebuild = false): string {
+  return kind === "db" ? "DB" : kind === "build" ? "ビルド" : kind === "mirror" ? "写し" : rebuild ? "索引（全部）" : "索引";
 }
 
 export function jobCell(job: Job, now = Date.now()): Cell {
@@ -582,7 +586,7 @@ export function jobBandRows(status: Status, jobs: Job[], now = Date.now()): JobB
       message: isActiveJob(job) ? job.progress?.message ?? "" : "",
       hasLog: Boolean(job.live_log || job.log),
       kind: job.kind,
-      kindName: jobKindName(job.kind),
+      kindName: jobKindName(job.kind, job.rebuild),
       state: job.state,
       result,
       progress: jobProgress(job, now),
@@ -631,12 +635,13 @@ const GAP_KINDS: GapKindDefinition[] = [
   { kind: "missing_generated", layer: "db", name: "まだ無い生成物", action: "ビルドすると作られる（自動ではビルドしない）" },
   { kind: "db_build_drift", layer: "db", name: "DB とビルドのずれ", action: "ビルドし直す（DB の項目をビルドの引数で書き直す）" },
   { kind: "outside_workspace", layer: "files", name: "ワークスペースの外", action: "ワークスペースに足すか、中を確かめる" },
-  { kind: "index_stale", layer: "index", name: "索引が古い", action: "索引を作り直す" },
-  { kind: "unindexed", layer: "index", name: "未索引", action: "索引を作る" },
+  { kind: "index_stale", layer: "index", name: "索引が古い", action: "索引を更新" },
+  { kind: "unindexed", layer: "index", name: "未索引", action: "索引を更新" },
   { kind: "index_unsavable", layer: "index", name: "索引を保存できない", action: "名前が長すぎる（答えは正しい）" },
-  { kind: "index_old_database", layer: "index", name: "索引の後に DB が変わった", action: "索引を作り直す" },
+  { kind: "index_old_database", layer: "index", name: "索引の後に DB が変わった", action: "索引を更新" },
+  { kind: "index_old_clangd", layer: "index", name: "索引を作った clangd が古い", action: "索引を作り直す" },
   { kind: "index_unreadable", layer: "index", name: "索引が読めない", action: "索引を作り直す" },
-  { kind: "clangd_wrong_database", layer: "clangd", name: "clangd の DB が違う", action: "窓の clangd の設定を直す（`--compile-commands-dir` を外す・UTF-8 でないリポは mixenc の入口）" },
+  { kind: "clangd_wrong_database", layer: "clangd", name: "clangd の DB が違う", action: "prepare で窓とユーザーの clangd の設定を直す（`--compile-commands-dir` を上書き・UTF-8 でないリポは mixenc の入口）" },
   { kind: "include_not_found", layer: "read", name: "include が見つからない", action: "生成物ならビルド・ほかはパスを確かめる" },
   { kind: "clang_unreadable", layer: "read", name: "clang が読めない書き方", action: "clang では読めない（C++/CLI・#import）" },
   { kind: "parse_errors", layer: "read", name: "そのほかの解析のエラー", action: "深い確かめで見る" }
@@ -773,7 +778,7 @@ export function patternQuickPickItems(status: Status, repoId: string, jobs: Job[
     for (const pattern of sorted) {
       if (pattern.policy === "hidden" || pattern.policy === "excluded") continue;
       const job = activeJobs.find((item) => item.unit === unit.path && item.profile === pattern.profile && item.kind === "index");
-      const description = job ? `… 索引 ${jobProgress(job)}`
+      const description = job ? `… ${jobKindName(job.kind, job.rebuild)} ${jobProgress(job)}`
         : `${pattern.db === null ? "- DB 無し" : indexDescription(pattern)}${completenessDescription(pattern)}`;
       rows.push({
         label: `${pattern.active ? "▶ " : "  "}${basename(unit.path)}  ${pattern.profile}`,
@@ -797,7 +802,7 @@ export function statusBarText(status: Status, repoId: string, jobs: Job[] = [], 
   const name = repositoryName ?? basename(repo.path);
   if (job) {
     const more = repoJobs.length > 1 ? `  +${repoJobs.length - 1}` : "";
-    return `$(sync~spin) ${name}  ${jobKindName(job.kind)}${job.profile ? ` ${job.profile}` : ""} ${jobProgress(job)}${more}`;
+    return `$(sync~spin) ${name}  ${jobKindName(job.kind, job.rebuild)}${job.profile ? ` ${job.profile}` : ""} ${jobProgress(job)}${more}`;
   }
   const active = repo.units.flatMap((unit) => unit.patterns.map((pattern) => ({ unit, pattern }))).find(({ pattern }) => pattern.active);
   if (!active) return `$(symbol-structure) ${name}  - 索引 無し`;

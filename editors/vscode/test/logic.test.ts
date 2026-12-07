@@ -38,6 +38,7 @@ test("workspace rows aggregate policies and mark the current workspace", () => {
   assert.equal(rows[0]?.hiddenCount, 2);
   assert.equal(rows[0]?.moved, true);
   assert.equal(rows[0]?.lastChecked, "12/04 12:34");
+  assert.deepEqual(rows[0]?.notes, []);
 });
 
 test("management model preserves order, blanks repeated left values, and marks cells", () => {
@@ -331,9 +332,11 @@ test("builds job cell and band rows for running and finished jobs", () => {
   const rows = jobBandRows(status, [running, finished], now);
   assert.equal(rows[0]?.progress, "37%");
   assert.equal(rows[0]?.elapsed, "0:42");
+  assert.equal(rows[0]?.kindName, "索引");
   assert.equal(rows[1]?.result, "✓ 書けませんでした");
   assert.equal(rows[1]?.detail, "書けませんでした");
   assert.equal(jobBandRows(status, [{ ...running, kind: "mirror", unit: "", profile: "" }], now)[0]?.kindName, "写し");
+  assert.equal(jobBandRows(status, [{ ...running, rebuild: true }], now)[0]?.kindName, "索引（全部）");
 });
 
 test("status bar and quick picks use active patterns, order, skipped policies, and marks", () => {
@@ -348,6 +351,7 @@ test("status bar and quick picks use active patterns, order, skipped policies, a
     finished_at: null, progress: { percentage: 37 }, result: null, error: null, log: null
   };
   assert.equal(statusBarText(status, "repo-a", [running]), "$(sync~spin) 共有  索引 Debug|x64 37%");
+  assert.equal(statusBarText(status, "repo-a", [{ ...running, rebuild: true }]), "$(sync~spin) 共有  索引（全部） Debug|x64 37%");
   // The running job's pattern, and how many more wait.
   assert.equal(
     statusBarText(status, "repo-a", [{ ...running, id: "a", state: "queued", profile: "Debug|x86" }, { ...running, id: "b" }]),
@@ -467,13 +471,19 @@ test("orders all 3c gap kinds in layer order and keeps unknown ids last", () => 
     "mirror_missing", "mirror_stale", "reading_estimated", "build_reading_mismatch",
     "db_missing", "db_stale", "coverage_short", "unbuildable_project", "missing_generated",
     "db_build_drift", "outside_workspace", "index_stale", "unindexed", "index_unsavable",
-    "index_old_database", "index_unreadable", "clangd_wrong_database", "include_not_found",
+    "index_old_database", "index_old_clangd", "index_unreadable", "clangd_wrong_database", "include_not_found",
     "clang_unreadable", "parse_errors"
   ]);
   assert.deepEqual(definitions.slice(0, 4).map((item) => item.layer), ["mirror", "mirror", "mirror", "mirror"]);
   assert.equal(definitions.find((item) => item.kind === "coverage_short")?.name, "網羅が欠ける");
   assert.equal(definitions.find((item) => item.kind === "db_build_drift")?.action, "ビルドし直す（DB の項目をビルドの引数で書き直す）");
   assert.equal(definitions.find((item) => item.kind === "clangd_wrong_database")?.name, "clangd の DB が違う");
+  assert.equal(definitions.find((item) => item.kind === "index_stale")?.action, "索引を更新");
+  assert.equal(definitions.find((item) => item.kind === "index_old_database")?.action, "索引を更新");
+  assert.equal(definitions.find((item) => item.kind === "unindexed")?.action, "索引を更新");
+  assert.equal(definitions.find((item) => item.kind === "index_unreadable")?.action, "索引を作り直す");
+  assert.equal(definitions.find((item) => item.kind === "index_old_clangd")?.action, "索引を作り直す");
+  assert.match(definitions.find((item) => item.kind === "clangd_wrong_database")?.action ?? "", /窓とユーザー/);
   assert.equal(gapReasonName("mirror_missing", "no_mirror"), "まだ写していない");
   assert.equal(gapReasonName("mirror_missing", "undecided"), "保留（読み方が決まらない）");
   assert.equal(gapReasonName("mirror_missing", "failed"), "失敗");

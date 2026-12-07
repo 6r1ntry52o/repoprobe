@@ -6,6 +6,7 @@ use crate::storage::{
 use anyhow::{Context, Result, anyhow, bail};
 use jsonc_parser::{CollectOptions, ParseOptions, parse_to_ast};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -54,6 +55,34 @@ pub fn parse_workspace(file: &Path) -> Result<(WorkspaceStatus, Vec<PathBuf>)> {
         .unwrap_or_default()
         .to_string();
     let mut notes = Vec::new();
+    for (folder, path) in status_folders.iter().zip(&paths) {
+        if !path.is_dir() {
+            notes.push(format!(
+                "フォルダが無い: {}（{}）",
+                path.display(),
+                folders
+                    .iter()
+                    .find(|value| {
+                        value
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|candidate| {
+                                absolute(&base.join(candidate))
+                                    .is_ok_and(|resolved| paths_equal(&resolved, path))
+                            })
+                    })
+                    .and_then(|value| value.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&folder.path)
+            ));
+        }
+    }
+    if !paths.is_empty() && paths.iter().all(|path| !path.is_dir()) {
+        notes.push(
+            "フォルダが 1 つも見つからない: 相対パスはこのファイルの場所から解きます（ファイルを写した／移した？）"
+                .to_string(),
+        );
+    }
     if has_compile_commands_dir(&value) {
         notes.push(
             "clangd.arguments contains --compile-commands-dir; a single database cannot serve \
@@ -70,6 +99,13 @@ pub fn parse_workspace(file: &Path) -> Result<(WorkspaceStatus, Vec<PathBuf>)> {
         },
         paths,
     ))
+}
+
+pub fn workspace_fingerprint(file: &Path) -> String {
+    fs::read(file)
+        .ok()
+        .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+        .unwrap_or_default()
 }
 
 fn has_compile_commands_dir(value: &Value) -> bool {
@@ -89,9 +125,26 @@ fn has_compile_commands_dir(value: &Value) -> bool {
 pub fn register_workspace(root: &Path, file: &Path) -> Result<WorkspaceStatus> {
     let (mut workspace, paths) = parse_workspace(file)?;
     for (folder, path) in workspace.folders.iter_mut().zip(paths) {
-        let settings = register_repo(root, &path)?;
-        folder.repo = Some(settings.id);
+        if path.is_dir() {
+            let settings = register_repo(root, &path)?;
+            folder.repo = Some(settings.id);
+        }
     }
+    Ok(workspace)
+}
+
+pub fn reload_workspace(root: &Path, file: &Path) -> Result<WorkspaceStatus> {
+    let workspace = register_workspace(root, file)?;
+    let file = absolute(file)?;
+    let mut list = crate::storage::workspace_list(root)?;
+    let entry = list
+        .workspaces
+        .iter_mut()
+        .find(|item| paths_equal(Path::new(&item.file), &file))
+        .ok_or_else(|| anyhow!("workspace is not registered: {}", file.display()))?;
+    entry.file = display_path(&file);
+    entry.fingerprint = workspace_fingerprint(&file);
+    crate::storage::save_workspace_list(root, &list)?;
     Ok(workspace)
 }
 
@@ -204,5 +257,60 @@ mod tests {
         assert_eq!(workspace.folders[1].name, "");
         assert_eq!(path_key(&paths[0]), path_key(&relative));
         assert_eq!(path_key(&paths[1]), path_key(&absolute));
+    }
+
+    #[test]
+    fn copied_workspace_explains_missing_relative_folders() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("copied.code-workspace");
+        fs::write(
+            &file,
+            r#"{ "folders": [ { "path": "src\\repo-a" }, { "path": "..\\repo-b" } ] }"#,
+        )
+        .unwrap();
+        let (workspace, paths) = parse_workspace(&file).unwrap();
+        assert!(
+            workspace
+                .notes
+                .iter()
+                .any(|note| note.contains("フォルダが無い") && note.contains("src\\repo-a"))
+        );
+        assert!(
+            workspace
+                .notes
+                .iter()
+                .any(|note| note.contains("フォルダが 1 つも見つからない"))
+        );
+        assert!(paths.iter().all(|path| !path.is_dir()));
+    }
+
+    #[test]
+    fn reload_registers_new_folders_without_deleting_old_repository_data() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("state");
+        let workspace_dir = temp.path().join("workspaces");
+        let old = temp.path().join("old");
+        let new = temp.path().join("new");
+        fs::create_dir_all(root.join("settings")).unwrap();
+        fs::create_dir_all(&workspace_dir).unwrap();
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        let file = workspace_dir.join("sample.code-workspace");
+        fs::write(&file, r#"{ "folders": [ { "path": "../old" } ] }"#).unwrap();
+        let status = register_workspace(&root, &file).unwrap();
+        let old_id = status.folders[0].repo.clone().unwrap();
+        let mut list = crate::model::WorkspaceList::default();
+        list.workspaces
+            .push(crate::storage::registered_workspace(&file));
+        crate::storage::save_workspace_list(&root, &list).unwrap();
+
+        fs::write(&file, r#"{ "folders": [ { "path": "../new" } ] }"#).unwrap();
+        let reloaded = reload_workspace(&root, &file).unwrap();
+        assert_ne!(reloaded.folders[0].repo.as_deref(), Some(old_id.as_str()));
+        assert!(
+            root.join("settings")
+                .join(format!("{old_id}.json"))
+                .is_file()
+        );
     }
 }

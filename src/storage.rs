@@ -431,6 +431,7 @@ pub fn registered_workspace(file: &Path) -> RegisteredWorkspace {
     RegisteredWorkspace {
         file: display_path(file),
         added_at: now_rfc3339(),
+        fingerprint: crate::workspace::workspace_fingerprint(file),
     }
 }
 

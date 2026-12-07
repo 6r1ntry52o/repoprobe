@@ -14,7 +14,7 @@ async function run() {
   const commands = await vscode.commands.getCommands(true);
   for (const command of [
     "repoprobe.switchPattern", "repoprobe.build", "repoprobe.makeDatabase",
-    "repoprobe.makeIndex", "repoprobe.cancelJob", "repoprobe.prepareWorkspace", "repoprobe.followJobLog"
+    "repoprobe.makeIndex", "repoprobe.rebuildIndex", "repoprobe.cancelJob", "repoprobe.prepareWorkspace", "repoprobe.followJobLog"
   ]) assert.ok(commands.includes(command), `missing command: ${command}`);
   // Agents (VS Code's Copilot) see the tools the extension contributes.
   const tools = vscode.lm.tools.map((tool) => tool.name);

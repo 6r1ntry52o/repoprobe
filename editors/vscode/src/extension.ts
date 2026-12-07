@@ -16,6 +16,7 @@ import {
 import {
   Job,
   JobKind,
+  PatternOperation,
   ManagementFilters,
   Status,
   CHECK_LAYERS,
@@ -72,7 +73,7 @@ interface WebviewAction {
   size?: number;
   path?: string;
   filters?: ManagementFilters;
-  operation?: "switch" | JobKind;
+  operation?: PatternOperation;
   repoId?: string;
   unitPath?: string;
   patternProfile?: string;
@@ -160,7 +161,10 @@ function makeStrings(): WebviewStrings {
     completeHelp: vscode.l10n.t("✓ only when every verification layer is checked and has no gaps"),
     switch: vscode.l10n.t("Switch"),
     makeDatabase: vscode.l10n.t("Make database"),
-    makeIndex: vscode.l10n.t("Make index"),
+    makeIndex: vscode.l10n.t("Update index (incremental)"),
+    rebuildIndex: vscode.l10n.t("Rebuild index (all)"),
+    reloadWorkspace: vscode.l10n.t("Reload"),
+    removeWorkspace: vscode.l10n.t("Unregister"),
     jobs: vscode.l10n.t("Jobs"),
     cancel: vscode.l10n.t("Cancel"),
     queued: vscode.l10n.t("Queued"),
@@ -463,7 +467,7 @@ async function updateStatusBar(): Promise<void> {
   const index = active?.pattern.index;
   // Every job of the repository with its pattern: which configuration is being indexed or built.
   const running = activeJobList().filter((job) => job.repo === match.repo.id).map((job) =>
-    `${job.state === "running" ? "…" : "待ち"} ${jobKindName(job.kind)}: ${job.unit ? `${job.unit} ` : ""}${job.profile}${job.progress?.message ? `\n    ${job.progress.message}` : ""}`
+    `${job.state === "running" ? "…" : "待ち"} ${jobKindName(job.kind, job.rebuild)}: ${job.unit ? `${job.unit} ` : ""}${job.profile}${job.progress?.message ? `\n    ${job.progress.message}` : ""}`
   );
   statusBar.tooltip = [
     active ? `▶ ${active.unit.path} ${active.pattern.profile}` : "",
@@ -599,7 +603,7 @@ function followJobLog(id: string): void {
   const job = jobs.find((item) => item.id === id);
   if (!job) return;
   const repoName = status?.repos.find((repo) => repo.id === job.repo)?.path.split(/[\\/]/).filter(Boolean).pop() ?? job.repo;
-  const name = `${jobKindName(job.kind)} ${repoName}${job.profile ? ` ${job.profile}` : ""}`;
+  const name = `${jobKindName(job.kind, job.rebuild)} ${repoName}${job.profile ? ` ${job.profile}` : ""}`;
   const terminal = vscode.window.createTerminal({
     name,
     iconPath: new vscode.ThemeIcon("output"),
@@ -635,7 +639,7 @@ async function chooseJobToFollow(): Promise<void> {
     return;
   }
   const items = [...jobs].reverse().map((job) => ({
-    label: `${jobKindName(job.kind)}  ${job.unit ? `${job.unit} ` : ""}${job.profile}`,
+    label: `${jobKindName(job.kind, job.rebuild)}  ${job.unit ? `${job.unit} ` : ""}${job.profile}`,
     description: `${status?.repos.find((repo) => repo.id === job.repo)?.path ?? job.repo}・${job.state === "running" ? "実行中" : job.state === "queued" ? "待ち" : job.state === "succeeded" ? "✓" : "✕"}`,
     id: job.id
   }));
@@ -1026,6 +1030,12 @@ async function handleWebviewMessage(message: WebviewAction): Promise<void> {
     case "register":
       await registerWorkspace();
       break;
+    case "reloadWorkspace":
+      if (message.file) await reloadWorkspace(message.file);
+      break;
+    case "removeWorkspace":
+      if (message.file) await removeWorkspace(message.file);
+      break;
     case "openWorkspace":
       if (message.file) await openPanel("management", message.file);
       break;
@@ -1241,11 +1251,19 @@ interface PatternRef {
   patternProfile: string;
 }
 
-async function runPatternOperation(operation: "switch" | JobKind, rows: PatternRef[], prepare = false): Promise<void> {
+async function runPatternOperation(operation: PatternOperation, rows: PatternRef[], prepare = false): Promise<void> {
   if (rows.length === 0) return;
   if (operation === "switch" && rows.length !== 1) {
     await vscode.window.showInformationMessage(vscode.l10n.t("Switch one pattern at a time."));
     return;
+  }
+  if (operation === "rebuildIndex") {
+    const choice = await vscode.window.showWarningMessage(
+      vscode.l10n.t("Rebuild the entire index for the selected pattern?"),
+      { modal: true },
+      vscode.l10n.t("Rebuild")
+    );
+    if (!choice) return;
   }
   try {
     const targets = operation === "mirror"
@@ -1255,8 +1273,9 @@ async function runPatternOperation(operation: "switch" | JobKind, rows: PatternR
     for (const row of targets) {
       const args = operation === "mirror"
         ? ["mirror", row.repoId]
-        : [operation, row.repoId, row.unitPath, row.patternProfile];
+        : [operation === "rebuildIndex" ? "index" : operation, row.repoId, row.unitPath, row.patternProfile];
       if (operation === "switch" && prepare) args.push("--prepare");
+      if (operation === "rebuildIndex") args.push("--rebuild");
       args.push("--json");
       const output = await runCli(args, STATUS_TIMEOUT_MS);
       if (operation === "switch") {
@@ -1306,6 +1325,32 @@ async function registerWorkspace(): Promise<void> {
   if (!selected?.[0]) return;
   try {
     await runCli(["workspace", "add", selected[0].fsPath]);
+    invalidateStatus();
+    await refreshAll();
+  } catch (error) {
+    await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function reloadWorkspace(file: string): Promise<void> {
+  try {
+    await runCli(["workspace", "reload", file]);
+    invalidateStatus();
+    await refreshAll();
+  } catch (error) {
+    await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function removeWorkspace(file: string): Promise<void> {
+  const choice = await vscode.window.showWarningMessage(
+    vscode.l10n.t("Unregister {0}? Repository data will not be deleted.", file),
+    { modal: true },
+    vscode.l10n.t("Unregister")
+  );
+  if (!choice) return;
+  try {
+    await runCli(["workspace", "remove", file]);
     invalidateStatus();
     await refreshAll();
   } catch (error) {
@@ -1375,7 +1420,7 @@ async function switchPattern(): Promise<void> {
   if (selected) await runPatternOperation("switch", [selected], true);
 }
 
-async function operateCurrentPattern(kind: JobKind): Promise<void> {
+async function operateCurrentPattern(kind: PatternOperation): Promise<void> {
   const current = editorRepository();
   if (!current) {
     await vscode.window.showInformationMessage(vscode.l10n.t("The active file is not in a registered repository."));
@@ -1526,6 +1571,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand(`${ROOT}.build`, () => operateCurrentPattern("build")),
     vscode.commands.registerCommand(`${ROOT}.makeDatabase`, () => operateCurrentPattern("db")),
     vscode.commands.registerCommand(`${ROOT}.makeIndex`, () => operateCurrentPattern("index")),
+    vscode.commands.registerCommand(`${ROOT}.rebuildIndex`, () => operateCurrentPattern("rebuildIndex")),
     vscode.commands.registerCommand(`${ROOT}.cancelJob`, chooseJobToCancel),
     vscode.commands.registerCommand(`${ROOT}.followJobLog`, followJobLogCommand),
     vscode.commands.registerCommand(`${ROOT}.prepareWorkspace`, prepareWorkspace),

@@ -287,11 +287,13 @@ impl Server {
     /// Before an answer: when the pattern has gaps fix removes by itself, start it in the
     /// background (at most once a minute per pattern), so that a forgotten `fix` misses nothing.
     fn fix_before_answer(&mut self, target: &Target) -> bool {
-        const AUTOMATIC: [&str; 6] = [
+        const AUTOMATIC: [&str; 8] = [
             "db_stale",
             "index_stale",
             "unindexed",
             "index_old_database",
+            "index_old_clangd",
+            "index_unreadable",
             "mirror_stale",
             "mirror_missing",
         ];

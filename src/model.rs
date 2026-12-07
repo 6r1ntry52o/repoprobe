@@ -49,6 +49,8 @@ impl Default for WorkspaceList {
 pub struct RegisteredWorkspace {
     pub file: String,
     pub added_at: String,
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
