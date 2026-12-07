@@ -174,6 +174,14 @@ pub fn left(kind: &str, count: usize, check: Option<&CheckResult>) -> Left {
             "ai",
             "run repoprobe prepare: it fixes workspace settings, including overriding a user --compile-commands-dir, and keeps a copy of what it changes",
         ),
+        "clangd_path_missing" => (
+            "ai",
+            "run repoprobe prepare: it removes a clangd.path that does not name an executable",
+        ),
+        "entry_missing" => (
+            "ai",
+            "run repoprobe install --only bin: it replaces the broken stable mixenc entry",
+        ),
         "db_stale" => (
             "human",
             "lazymsbuild still reports the project stale after a new database: open the project file",
@@ -543,10 +551,8 @@ fn fix_pattern(
         );
     }
     let mut after_kinds = after.gaps.kinds.clone();
-    if active && clangd_wrong(root, id) {
-        after_kinds
-            .entry("clangd_wrong_database".to_string())
-            .or_insert(1);
+    if active && let Some(kind) = clangd_wrong(root, id) {
+        after_kinds.entry(kind).or_insert(1);
     }
     let fixed = before
         .gaps
@@ -580,17 +586,23 @@ fn fix_pattern(
 }
 
 /// The editor's clangd read another database at the last status (its manifest).
-fn clangd_wrong(root: &Path, id: &str) -> bool {
+fn clangd_wrong(root: &Path, id: &str) -> Option<String> {
     read_json::<serde_json::Value>(&root.join("repos").join(id).join("manifest.json"))
         .ok()
         .and_then(|value| {
-            value
-                .get("clangd")?
-                .get("state")?
-                .as_str()
-                .map(|state| state == "wrong")
+            let clangd = value.get("clangd")?;
+            if clangd.get("state")?.as_str()? != "wrong" {
+                return None;
+            }
+            Some(
+                match clangd.get("reason").and_then(serde_json::Value::as_str) {
+                    Some("clangd_path_missing") => "clangd_path_missing",
+                    Some("entry_missing") => "entry_missing",
+                    _ => "clangd_wrong_database",
+                }
+                .to_string(),
+            )
         })
-        .unwrap_or(false)
 }
 
 /// One fix of a repository at a time: a second one waits for the first (a checkout right after

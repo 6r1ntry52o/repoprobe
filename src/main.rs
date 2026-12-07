@@ -54,6 +54,8 @@ enum Command {
     Mirror(MirrorArgs),
     /// Make every repository of a workspace analysable with clangd, in one call.
     Prepare(PrepareArgs),
+    /// Repair a broken workspace, clangd settings and the stable bin without database work.
+    Repair(RepairArgs),
     /// Run the automatic remedies (database, mirror, index) and report what is left.
     Fix(FixArgs),
     /// Install, remove or show the git hooks that run fix after a checkout, merge or rebase.
@@ -289,6 +291,18 @@ struct FixArgs {
 }
 
 #[derive(Debug, Args)]
+struct RepairArgs {
+    /// The .code-workspace to repair (default: every registered workspace).
+    #[arg(long, value_name = "FILE")]
+    workspace: Option<PathBuf>,
+    /// Report the repairs without writing.
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct InstallArgs {
     /// Install the VS Code extension from this VSIX.
     #[arg(long, value_name = "FILE")]
@@ -378,6 +392,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Index(args) => operation_command(&root, jobs::JobKindArg::Index, args),
         Command::Mirror(args) => mirror_command(&root, args),
         Command::Prepare(args) => prepare_command(&root, args),
+        Command::Repair(args) => repair_command(&root, args),
         Command::Fix(args) => fix_command(&root, args),
         Command::Hooks { command } => hooks_command(&root, command),
         Command::Install(args) => install_command(&root, args),
@@ -632,6 +647,7 @@ fn fix_command(root: &Path, args: FixArgs) -> Result<()> {
             &root.join("logs").join(format!("fix-{name}.log")),
         );
     }
+
     let options = repoprobe::fix::Options {
         workspace: args.workspace,
         repo: args.repo,
@@ -649,6 +665,24 @@ fn fix_command(root: &Path, args: FixArgs) -> Result<()> {
     }
     if report.remaining > 0 && options.trigger == "manual" && !report.dry_run {
         std::process::exit(3);
+    }
+    Ok(())
+}
+
+fn repair_command(root: &Path, args: RepairArgs) -> Result<()> {
+    let report = repoprobe::repair::run(
+        root,
+        &repoprobe::repair::Options {
+            workspace: args.workspace,
+            dry_run: args.dry_run,
+            settings: true,
+            all_workspaces: true,
+        },
+    )?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", repoprobe::repair::text(&report));
     }
     Ok(())
 }

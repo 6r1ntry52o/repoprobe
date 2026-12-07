@@ -42,6 +42,8 @@ struct EditorClangd {
     path: PathBuf,
     arguments: Vec<String>,
     entry: bool,
+    missing: bool,
+    named_entry: bool,
 }
 
 pub fn check_repository(
@@ -82,6 +84,18 @@ pub fn check_repository(
     };
     result.clangd = Some(display_path(&editor.path));
     result.arguments = editor.arguments.clone();
+    if editor.missing {
+        result.state = "wrong".to_string();
+        result.reason = Some(
+            if editor.named_entry {
+                "entry_missing"
+            } else {
+                "clangd_path_missing"
+            }
+            .to_string(),
+        );
+        return Ok(result);
+    }
 
     let mirror_needed = repo.mirror.as_ref().is_some_and(|mirror| mirror.needed);
     let (cwd, check_file, expected, state_when_equal) = if mirror_needed {
@@ -236,10 +250,20 @@ fn apply_to_gaps(gaps: &mut crate::index::GapSummary, clangd: &ClangdDatabaseSta
     if !gaps.checked.iter().any(|layer| layer == "clangd") {
         gaps.checked.push("clangd".to_string());
     }
+    for kind in [
+        "clangd_wrong_database",
+        "clangd_path_missing",
+        "entry_missing",
+    ] {
+        gaps.kinds.remove(kind);
+    }
     if active && clangd.state == "wrong" {
-        gaps.kinds.insert("clangd_wrong_database".to_string(), 1);
-    } else {
-        gaps.kinds.remove("clangd_wrong_database");
+        let kind = match clangd.reason.as_deref() {
+            Some("clangd_path_missing") => "clangd_path_missing",
+            Some("entry_missing") => "entry_missing",
+            _ => "clangd_wrong_database",
+        };
+        gaps.kinds.insert(kind.to_string(), 1);
     }
     gaps.total = gaps.kinds.values().sum();
 }
@@ -375,19 +399,30 @@ fn editor_clangd(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let path = path
-        .map(PathBuf::from)
+    let configured = path
+        .map(|path| PathBuf::from(expand_argument(path, workspace)))
         .or_else(|| fallback.map(|value| PathBuf::from(&value.path)))?;
-    let entry = is_mixenc(&path) && arguments.first().is_some_and(|arg| arg == "clangd");
-    let actual_path = if entry {
-        fallback.map(|value| PathBuf::from(&value.path))?
+    let named_entry = is_mixenc(&configured);
+    let entry = named_entry && arguments.first().is_some_and(|arg| arg == "clangd");
+    let resolved = if named_entry {
+        configured.clone()
     } else {
-        resolve_executable(path)
+        resolve_executable(configured.clone())
+    };
+    let missing = !resolved.is_file();
+    let actual_path = if entry {
+        fallback
+            .map(|value| PathBuf::from(&value.path))
+            .unwrap_or_else(|| resolved.clone())
+    } else {
+        resolved
     };
     Some(EditorClangd {
         path: actual_path,
         entry,
         arguments,
+        missing,
+        named_entry,
     })
 }
 
@@ -430,7 +465,13 @@ fn expand_argument(value: &str, workspace: &EditorWorkspace) -> String {
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .unwrap_or_default();
-    value.replace("${userHome}", &display_path(&home))
+    value = value.replace("${userHome}", &display_path(&home));
+    regex::Regex::new(r"\$\{env:([^}]+)\}")
+        .expect("valid regex")
+        .replace_all(&value, |captures: &regex::Captures<'_>| {
+            std::env::var(&captures[1]).unwrap_or_default()
+        })
+        .into_owned()
 }
 
 fn remove_entry_options(arguments: Vec<String>) -> Vec<String> {
@@ -771,6 +812,31 @@ mod tests {
                 .unwrap()
                 .entry
         );
+    }
+
+    #[test]
+    fn reports_missing_editor_paths_as_distinct_reasons() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = EditorWorkspace {
+            file: temp.path().join("entry.code-workspace"),
+            first_folder: temp.path().join("repo"),
+            folders: Vec::new(),
+            settings: serde_json::json!({ "clangd.path": "missing-clangd.exe" }),
+        };
+        let missing = editor_clangd(&base, &serde_json::Value::Null, None).unwrap();
+        assert!(missing.missing);
+        assert!(!missing.named_entry);
+
+        let entry = EditorWorkspace {
+            settings: serde_json::json!({
+                "clangd.path": "mixenc.exe",
+                "clangd.arguments": ["clangd"]
+            }),
+            ..base
+        };
+        let missing_entry = editor_clangd(&entry, &serde_json::Value::Null, None).unwrap();
+        assert!(missing_entry.missing);
+        assert!(missing_entry.named_entry);
     }
 
     #[test]

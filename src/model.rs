@@ -107,6 +107,16 @@ pub struct WorkspaceStatus {
     pub name: String,
     pub notes: Vec<String>,
     pub folders: Vec<WorkspaceFolder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<WorkspaceError>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct WorkspaceError {
+    pub message: String,
+    pub line: usize,
+    pub column: usize,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

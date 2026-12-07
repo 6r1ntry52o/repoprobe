@@ -141,6 +141,15 @@ struct Plan {
 }
 
 pub fn run(root: &Path, options: &Options) -> Result<Report> {
+    let repaired = crate::repair::run(
+        root,
+        &crate::repair::Options {
+            workspace: options.workspace.clone(),
+            dry_run: options.dry_run,
+            settings: options.settings,
+            all_workspaces: false,
+        },
+    )?;
     let workspace = match &options.workspace {
         Some(file) => {
             let file = absolute(file)?;
@@ -279,7 +288,7 @@ pub fn run(root: &Path, options: &Options) -> Result<Report> {
         }
     }
 
-    let mut settings = Vec::new();
+    let mut settings = repaired.settings;
     if options.settings && !options.dry_run {
         let fresh = build_status(root, workspace.as_deref(), false)?;
         let prepared: Vec<&RepoStatus> = fresh
@@ -918,6 +927,8 @@ fn report_repo(
         next.push(match reason {
             "other_database" => "clangd reads another compile_commands.json: run repoprobe prepare (it removes --compile-commands-dir from workspace and user arguments by overriding the latter in the workspace, unless --no-settings) and restart clangd".to_string(),
             "not_entry" => "files clangd cannot read as they are need the mixenc entry: clangd.path = mixenc.exe and clangd.arguments starting with \"clangd\" (prepare does this unless --no-settings)".to_string(),
+            "clangd_path_missing" => "clangd.path does not name an executable: run repoprobe prepare to remove it and use vscode-clangd's default".to_string(),
+            "entry_missing" => "the stable mixenc entry is missing: run repoprobe install --only bin, then reload the VS Code window".to_string(),
             "no_mirror" => format!("the mirror is missing: repoprobe mirror {} --wait", plan.id),
             reason => format!("clangd does not read this pattern's database ({reason})"),
         });
@@ -1050,50 +1061,173 @@ fn editor_workspaces(workspaces: &[WorkspaceStatus], repos: &[&RepoStatus]) -> V
 /// extension is updated: `<home>\bin`, a junction to the extension's `bin` folder. Outside an
 /// extension (a development build), the folder of this executable.
 pub fn stable_bin() -> Result<PathBuf> {
+    Ok(stable_bin_change(false)?.path)
+}
+
+#[derive(Clone, Debug)]
+pub struct StableBinChange {
+    pub path: PathBuf,
+    pub updated: bool,
+    pub detail: Option<String>,
+}
+
+pub fn stable_bin_change(dry_run: bool) -> Result<StableBinChange> {
     let exe = std::env::current_exe().context("cannot find repoprobe's own path")?;
     let dir = exe
         .parent()
         .context("repoprobe has no folder")?
         .to_path_buf();
-    if !in_vscode_extension(&dir) {
-        return Ok(dir);
-    }
     let link = home_dir()?.join("bin");
+    ensure_stable_bin_at(&link, &dir, dry_run)
+}
+
+pub(crate) fn ensure_stable_bin_at(
+    link: &Path,
+    dir: &Path,
+    dry_run: bool,
+) -> Result<StableBinChange> {
     let same = |a: &Path, b: &Path| match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => paths_equal(&a, &b),
         _ => false,
     };
-    if same(&link, &dir) {
-        return Ok(link);
+    // A folder without the tools (a development build without mixenc) is never linked.
+    if !stable_target_complete(dir) {
+        return Ok(StableBinChange {
+            path: if stable_target_complete(link) {
+                link.to_path_buf()
+            } else {
+                dir.to_path_buf()
+            },
+            updated: false,
+            detail: None,
+        });
     }
-    match fs::symlink_metadata(&link) {
-        // Only a link is replaced, never a real folder.
+    if same(link, dir) && stable_target_complete(link) {
+        return Ok(StableBinChange {
+            path: link.to_path_buf(),
+            updated: false,
+            detail: None,
+        });
+    }
+    let mut reason = None;
+    match fs::symlink_metadata(link) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            fs::remove_dir(&link)
-                .or_else(|_| fs::remove_file(&link))
-                .with_context(|| format!("cannot replace {}", link.display()))?;
+            let previous = fs::read_link(link).ok();
+            let complete = stable_target_complete(link);
+            let newer = complete
+                && executable_version(dir)
+                    .zip(executable_version(link))
+                    .is_some_and(|(current, previous)| {
+                        // Only a newer one: two installs of one version (the extension and
+                        // a copy elsewhere) must not take the link back and forth.
+                        compare_versions(&current, &previous).is_gt()
+                    });
+            if complete && !newer {
+                return Ok(StableBinChange {
+                    path: link.to_path_buf(),
+                    updated: false,
+                    detail: None,
+                });
+            }
+            reason = Some(if complete {
+                "newer repoprobe".to_string()
+            } else {
+                format!(
+                    "切れていた: {}",
+                    previous
+                        .as_deref()
+                        .map(display_path)
+                        .unwrap_or_else(|| display_path(link))
+                )
+            });
+            if !dry_run {
+                fs::remove_dir(link)
+                    .or_else(|_| fs::remove_file(link))
+                    .with_context(|| format!("cannot replace {}", link.display()))?;
+            }
         }
-        Ok(_) => return Ok(dir),
-        Err(_) => {}
+        Ok(_) => {
+            return Ok(StableBinChange {
+                path: dir.to_path_buf(),
+                updated: false,
+                detail: Some("the stable path is a real folder, left unchanged".to_string()),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", link.display()));
+        }
+    }
+    if dry_run {
+        return Ok(StableBinChange {
+            path: link.to_path_buf(),
+            updated: true,
+            detail: reason,
+        });
     }
     if let Some(parent) = link.parent() {
         fs::create_dir_all(parent)?;
     }
-    let made = make_junction(&link, &dir);
-    if made && same(&link, &dir) {
-        Ok(link)
+    let made = make_junction(link, dir);
+    if made && same(link, dir) {
+        Ok(StableBinChange {
+            path: link.to_path_buf(),
+            updated: true,
+            detail: reason,
+        })
     } else {
-        Ok(dir)
+        Ok(StableBinChange {
+            path: dir.to_path_buf(),
+            updated: false,
+            detail: Some("could not create the stable folder".to_string()),
+        })
     }
 }
 
-fn in_vscode_extension(dir: &Path) -> bool {
-    let text = dir.to_string_lossy().to_lowercase().replace('/', "\\");
-    text.contains("\\extensions\\") && text.contains("repoprobe")
+fn stable_target_complete(link: &Path) -> bool {
+    link.join(if cfg!(windows) {
+        "repoprobe.exe"
+    } else {
+        "repoprobe"
+    })
+    .is_file()
+        && link
+            .join(if cfg!(windows) {
+                "mixenc.exe"
+            } else {
+                "mixenc"
+            })
+            .is_file()
+}
+
+fn executable_version(folder: &Path) -> Option<String> {
+    let exe = folder.join(if cfg!(windows) {
+        "repoprobe.exe"
+    } else {
+        "repoprobe"
+    });
+    command(&exe)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_string())
+}
+
+fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    let parts = |text: &str| {
+        text.split(|character: char| !character.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| part.parse::<u64>().ok())
+            .take(3)
+            .collect::<Vec<_>>()
+    };
+    parts(left).cmp(&parts(right))
 }
 
 #[cfg(windows)]
-fn make_junction(link: &Path, target: &Path) -> bool {
+pub(crate) fn make_junction(link: &Path, target: &Path) -> bool {
     command("cmd")
         .arg("/C")
         .arg("mklink")
@@ -1107,7 +1241,7 @@ fn make_junction(link: &Path, target: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn make_junction(link: &Path, target: &Path) -> bool {
+pub(crate) fn make_junction(link: &Path, target: &Path) -> bool {
     std::os::unix::fs::symlink(target, link).is_ok()
 }
 
@@ -1124,7 +1258,7 @@ fn tool_reference(bin: &Path, name: &str) -> String {
     display_path(&bin.join(name))
 }
 
-fn backup(root: &Path, file: &Path) -> Result<PathBuf> {
+pub(crate) fn backup(root: &Path, file: &Path) -> Result<PathBuf> {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let folder = root.join("backups").join(stamp);
     fs::create_dir_all(&folder)?;
@@ -1156,7 +1290,16 @@ pub fn fix_workspace_settings(
     entry_needed: bool,
     bin: &Path,
 ) -> Result<Option<SettingsChange>> {
-    fix_workspace_settings_with_user(root, file, entry_needed, bin, &user_settings())
+    fix_workspace_settings_with_user(root, file, entry_needed, bin, &user_settings(), false)
+}
+
+pub fn plan_workspace_settings(
+    root: &Path,
+    file: &Path,
+    entry_needed: bool,
+    bin: &Path,
+) -> Result<Option<SettingsChange>> {
+    fix_workspace_settings_with_user(root, file, entry_needed, bin, &user_settings(), true)
 }
 
 fn fix_workspace_settings_with_user(
@@ -1165,6 +1308,7 @@ fn fix_workspace_settings_with_user(
     entry_needed: bool,
     bin: &Path,
     user: &Value,
+    dry_run: bool,
 ) -> Result<Option<SettingsChange>> {
     let text =
         fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
@@ -1175,6 +1319,25 @@ fn fix_workspace_settings_with_user(
         .with_context(|| format!("{} is not a JSON object", file.display()))?;
     let mut changes = Vec::new();
     let settings_prop = object.get("settings");
+    let workspace_path = serde_json_jsonc(&text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("folders")?
+                .as_array()?
+                .first()?
+                .get("path")?
+                .as_str()
+                .map(PathBuf::from)
+        })
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                file.parent().unwrap_or_else(|| Path::new("")).join(path)
+            }
+        })
+        .unwrap_or_else(|| file.parent().unwrap_or_else(|| Path::new("")).to_path_buf());
     let arguments_node = settings_prop
         .as_ref()
         .and_then(|prop| prop.object_value())
@@ -1217,6 +1380,14 @@ fn fix_workspace_settings_with_user(
             .and_then(|literal| literal.decoded_value().ok());
         let wanted = tool_reference(bin, "mixenc.exe");
         if current_path.as_deref() != Some(wanted.as_str()) {
+            if let Some(current) = &current_path
+                && !is_mixenc_path(Path::new(current))
+                && executable_exists(current, &workspace_path)
+            {
+                changes.push(format!(
+                    "元の clangd.path は {current}。入口は MIXENC_CLANGD・設定・PATH・vscode-clangd・Mason の順に clangd を探す"
+                ));
+            }
             match settings.get("clangd.path") {
                 Some(prop) => prop.set_value(CstInputValue::String(wanted.clone())),
                 None => {
@@ -1277,6 +1448,37 @@ fn fix_workspace_settings_with_user(
         }
     }
 
+    if !entry_needed
+        && let Some(settings) = settings_prop.as_ref().and_then(|prop| prop.object_value())
+        && let Some(property) = settings.get("clangd.path")
+        && let Some(path) = property
+            .value()
+            .and_then(|value| value.as_string_lit())
+            .and_then(|literal| literal.decoded_value().ok())
+        && !executable_exists(&path, &workspace_path)
+    {
+        property.remove();
+        if is_mixenc_path(Path::new(&path))
+            && let Some(arguments) = arguments_node
+                .as_ref()
+                .map(|arguments| arguments.elements())
+                .and_then(|elements| elements.first().cloned())
+            && arguments
+                .as_string_lit()
+                .and_then(|literal| literal.decoded_value().ok())
+                .as_deref()
+                == Some("clangd")
+        {
+            arguments.remove();
+            changes.push(
+                "clangd.arguments: 先頭の \"clangd\" を消した（入口を使わないため）".to_string(),
+            );
+        }
+        changes.push(format!(
+            "存在しない clangd.path を消した: {path} (vscode-clangd の既定に戻す)"
+        ));
+    }
+
     if !entry_needed && arguments_node.is_none() {
         let user_arguments: Vec<&str> = user
             .get("clangd.arguments")
@@ -1315,7 +1517,6 @@ fn fix_workspace_settings_with_user(
     if changes.is_empty() {
         return Ok(None);
     }
-    let backup = backup(root, file)?;
     let updated = parsed.to_string();
     // The result must still be a workspace (the same folders).
     let check = serde_json_jsonc(&updated)
@@ -1326,15 +1527,22 @@ fn fix_workspace_settings_with_user(
             file.display()
         );
     }
-    write_text(file, &updated)?;
+    let backup = if dry_run {
+        None
+    } else {
+        Some(backup(root, file)?)
+    };
+    if !dry_run {
+        write_text(file, &updated)?;
+    }
     Ok(Some(SettingsChange {
         file: display_path(file),
-        backup: Some(display_path(&backup)),
+        backup: backup.as_deref().map(display_path),
         changes,
     }))
 }
 
-fn serde_json_jsonc(text: &str) -> Result<Value> {
+pub(crate) fn serde_json_jsonc(text: &str) -> Result<Value> {
     let parsed = jsonc_parser::parse_to_ast(
         text,
         &jsonc_parser::CollectOptions::default(),
@@ -1344,7 +1552,7 @@ fn serde_json_jsonc(text: &str) -> Result<Value> {
     Ok(parsed.value.map(Value::from).unwrap_or(Value::Null))
 }
 
-fn write_text(file: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_text(file: &Path, text: &str) -> Result<()> {
     let temp = file.with_extension(format!(
         "{}.repoprobe-tmp",
         file.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
@@ -1359,6 +1567,45 @@ fn user_settings() -> Value {
         .and_then(|path| fs::read_to_string(path).ok())
         .and_then(|text| serde_json_jsonc(&text).ok())
         .unwrap_or_default()
+}
+
+fn is_mixenc_path(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("mixenc"))
+}
+
+fn executable_exists(value: &str, workspace_folder: &Path) -> bool {
+    let mut expanded = value.replace("${workspaceFolder}", &display_path(workspace_folder));
+    expanded = expanded.replace(
+        "${userHome}",
+        &display_path(
+            &std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+                .unwrap_or_default(),
+        ),
+    );
+    let environment = regex::Regex::new(r"\$\{env:([^}]+)\}").expect("valid regex");
+    expanded = environment
+        .replace_all(&expanded, |captures: &regex::Captures<'_>| {
+            std::env::var(&captures[1]).unwrap_or_default()
+        })
+        .into_owned();
+    let path = PathBuf::from(&expanded);
+    if path
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        return path.is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|directory| {
+            ["", ".exe", ".cmd", ".bat"]
+                .iter()
+                .any(|extension| directory.join(format!("{expanded}{extension}")).is_file())
+        })
+    })
 }
 
 fn copilot_home() -> Option<PathBuf> {
@@ -1568,7 +1815,7 @@ mod tests {
             ]
         });
         let change =
-            fix_workspace_settings_with_user(temp.path(), &file, false, temp.path(), &user)
+            fix_workspace_settings_with_user(temp.path(), &file, false, temp.path(), &user, false)
                 .unwrap()
                 .unwrap();
         assert!(
@@ -1639,6 +1886,53 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn replaces_a_missing_editor_clangd_with_the_default() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("missing.code-workspace");
+        fs::write(
+            &file,
+            r#"{
+  "folders": [{"path": "repo"}],
+  "settings": {
+    "clangd.path": "C:\\does-not-exist\\mixenc.exe",
+    "clangd.arguments": ["clangd", "--background-index"]
+  }
+}"#,
+        )
+        .unwrap();
+        let change = fix_workspace_settings(temp.path(), &file, false, temp.path())
+            .unwrap()
+            .unwrap();
+        assert!(
+            change
+                .changes
+                .iter()
+                .any(|line| line.contains("存在しない clangd.path"))
+        );
+        let value = serde_json_jsonc(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(value["settings"].get("clangd.path").is_none());
+        assert_eq!(
+            value["settings"]["clangd.arguments"],
+            serde_json::json!(["--background-index"])
+        );
+    }
+
+    #[test]
+    fn dry_run_settings_do_not_write() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("dry.code-workspace");
+        let original = r#"{
+  "folders": [{"path": "repo"}],
+  "settings": {"clangd.path": "C:\\missing\\clangd.exe"}
+}"#;
+        fs::write(&file, original).unwrap();
+        plan_workspace_settings(temp.path(), &file, false, temp.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
     }
 
     #[test]

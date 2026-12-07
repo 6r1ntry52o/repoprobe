@@ -9,7 +9,9 @@ import {
   checkArgs,
   checkText,
   ensureStableBin,
+  installArgs,
   prepareArgs,
+  repairArgs,
   repoprobeHome,
   reportText
 } from "./agent";
@@ -77,9 +79,15 @@ interface WebviewAction {
   repoId?: string;
   unitPath?: string;
   patternProfile?: string;
+  line?: number;
+  column?: number;
   rows?: Array<{ repoId: string; unitPath: string; patternProfile: string }>;
   jobId?: string;
 }
+
+const INSTALL_STATE_KEY = "repoprobe.installState";
+// Match the explicit "Install for Agents and Git" command, including its current default parts.
+const AGENT_INSTALL_PARTS: string[] = [];
 
 let cachedStrings: WebviewStrings | undefined;
 
@@ -94,6 +102,9 @@ function makeStrings(): WebviewStrings {
     workspaces: vscode.l10n.t("Workspaces"),
     currentRepository: vscode.l10n.t("This Window's Repositories"),
     register: vscode.l10n.t("Register"),
+    prepare: vscode.l10n.t("Prepare"),
+    repair: vscode.l10n.t("Repair"),
+    openFile: vscode.l10n.t("Open file"),
     refresh: vscode.l10n.t("Refresh"),
     name: vscode.l10n.t("Name"),
     file: vscode.l10n.t("File"),
@@ -349,8 +360,7 @@ async function afterPrepare(report: PrepareReport | undefined): Promise<void> {
   await refreshAll();
 }
 
-async function prepareWorkspace(): Promise<void> {
-  const file = currentWorkspaceFile();
+async function prepareWorkspace(file = currentWorkspaceFile()): Promise<void> {
   if (!file) {
     await vscode.window.showInformationMessage(vscode.l10n.t("Open the repositories as a VS Code workspace (.code-workspace) first."));
     return;
@@ -374,6 +384,25 @@ async function prepareWorkspace(): Promise<void> {
   if (choice === details) output().show();
   if (choice === open) await openPanel("management", file);
   await offerClangdExtension();
+}
+
+async function repairWorkspace(file: string): Promise<void> {
+  try {
+    const preview = await runCli(repairArgs(file, true), 120_000);
+    output().appendLine(`> repoprobe repair preview\n${preview}`);
+    const choice = await vscode.window.showWarningMessage(
+      vscode.l10n.t("Repair {0} with the changes shown in the preview?", file),
+      { modal: true, detail: preview },
+      vscode.l10n.t("Repair")
+    );
+    if (!choice) return;
+    await runCli(repairArgs(file, false), 120_000);
+    invalidateStatus();
+    await refreshAll();
+    await vscode.window.showInformationMessage(vscode.l10n.t("The workspace was repaired."));
+  } catch (error) {
+    await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
+  }
 }
 
 function registerAgentTools(context: vscode.ExtensionContext): void {
@@ -422,6 +451,31 @@ function registerAgentTools(context: vscode.ExtensionContext): void {
           text = checkText(JSON.parse(await runCli(checkArgs(options.input), STATUS_TIMEOUT_MS)));
         } catch (error) {
           text = `repoprobe check failed: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(text)]);
+      }
+    }),
+    vscode.lm.registerTool<{ workspaceFile?: string; dryRun?: boolean }>("repoprobe_repair", {
+      prepareInvocation(options) {
+        const workspace = options.input.workspaceFile?.trim() || currentWorkspaceFile();
+        return {
+          invocationMessage: vscode.l10n.t("repoprobe: repairing {0}", workspace ?? ".code-workspace"),
+          confirmationMessages: {
+            title: vscode.l10n.t("Repair the workspace?"),
+            message: vscode.l10n.t("repoprobe repairs stored workspace and repository settings{0}.", options.input.dryRun ? " in dry-run mode" : "")
+          }
+        };
+      },
+      async invoke(options) {
+        const workspace = options.input.workspaceFile?.trim() || currentWorkspaceFile();
+        let text: string;
+        try {
+          if (!workspace) throw new Error("No .code-workspace is open.");
+          text = await runCli(repairArgs(workspace, options.input.dryRun === true), 120_000);
+          invalidateStatus();
+          await refreshAll();
+        } catch (error) {
+          text = `repoprobe repair failed: ${error instanceof Error ? error.message : String(error)}`;
         }
         return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(text)]);
       }
@@ -1036,6 +1090,19 @@ async function handleWebviewMessage(message: WebviewAction): Promise<void> {
     case "removeWorkspace":
       if (message.file) await removeWorkspace(message.file);
       break;
+    case "prepareWorkspace":
+      if (message.file) await prepareWorkspace(message.file);
+      break;
+    case "repairWorkspace":
+      if (message.file) await repairWorkspace(message.file);
+      break;
+    case "fixClangd":
+      if (message.file) {
+        const reason = message.path;
+        if (reason === "clangd_path_missing") await prepareWorkspace(message.file);
+        else if (reason === "entry_missing") await installOnlyBin();
+      }
+      break;
     case "openWorkspace":
       if (message.file) await openPanel("management", message.file);
       break;
@@ -1081,7 +1148,12 @@ async function handleWebviewMessage(message: WebviewAction): Promise<void> {
         const uri = vscode.Uri.file(message.path);
         try {
           const document = await vscode.workspace.openTextDocument(uri);
-          await vscode.window.showTextDocument(document, { preview: true });
+          const editor = await vscode.window.showTextDocument(document, { preview: true });
+          if (message.line && message.column) {
+            const position = new vscode.Position(Math.max(0, message.line - 1), Math.max(0, message.column - 1));
+            editor.selection = new vscode.Selection(position, position);
+            editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenter);
+          }
         } catch {
           await vscode.commands.executeCommand("revealInExplorer", uri);
         }
@@ -1494,6 +1566,64 @@ async function installForAgents(): Promise<void> {
   if (choice === show) channel.show(true);
 }
 
+async function runInstallParts(parts: string[], timeoutMs: number): Promise<InstallReport> {
+  const configured = vscode.workspace.getConfiguration(ROOT).get<string>("path", "");
+  const cli = resolveCli(configured, extensionContext.extensionPath);
+  const args = installArgs(parts);
+  output().appendLine(`> repoprobe ${args.join(" ")}`);
+  const result = await runProcess(cli.path, args, {
+    env: cliEnvironment(extensionContext.extensionPath, cli.bundled),
+    timeoutMs
+  });
+  if (result.timedOut) throw new Error(vscode.l10n.t("repoprobe did not finish within {0} seconds.", Math.round(timeoutMs / 1000)));
+  if (!result.stdout.trim()) {
+    throw new Error(result.stderr.trim() || `exit ${String(result.code)}`);
+  }
+  const report = JSON.parse(result.stdout) as InstallReport;
+  for (const item of report.items) {
+    output().appendLine(`${item.part}\t${item.state}\t${item.target}${item.detail ? `\t${item.detail}` : ""}`);
+  }
+  for (const line of report.next) output().appendLine(`next\t${line}`);
+  if (report.items.some((item) => item.state === "failed")) {
+    throw new Error(report.items.filter((item) => item.state === "failed").map((item) => item.detail || item.part).join("; "));
+  }
+  return report;
+}
+
+async function installOnlyBin(): Promise<void> {
+  try {
+    await runInstallParts(["bin"], 120_000);
+    await vscode.window.showInformationMessage(vscode.l10n.t("repoprobe's binaries were installed."));
+  } catch (error) {
+    output().appendLine(error instanceof Error ? error.message : String(error));
+    await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Installs the same extension-managed agent integration once for each extension version. */
+function ensureInstalledOnce(context: vscode.ExtensionContext): void {
+  const version = String(context.extension.packageJSON.version);
+  const saved = context.globalState.get<{ version: string; state: "ok" | "failed" }>(INSTALL_STATE_KEY);
+  if (saved?.version === version && saved.state === "ok") return;
+  void (async () => {
+    try {
+      const home = repoprobeHome();
+      if (process.platform === "win32" && home) ensureStableBin(home, bundledBin(context.extensionPath));
+      await runInstallParts(AGENT_INSTALL_PARTS, 120_000);
+      await context.globalState.update(INSTALL_STATE_KEY, { version, state: "ok" });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      output().appendLine(`repoprobe automatic install failed: ${detail}`);
+      await context.globalState.update(INSTALL_STATE_KEY, { version, state: "failed" });
+      const choice = await vscode.window.showErrorMessage(
+        vscode.l10n.t("Could not prepare repoprobe's components."),
+        vscode.l10n.t("Details")
+      );
+      if (choice) output().show(true);
+    }
+  })();
+}
+
 /**
  * The automatic upkeep when a registered workspace opens: `repoprobe fix` in the background
  * (database, mirror, index; it returns at once and its jobs show in the jobs bar).
@@ -1585,6 +1715,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
   exposeBundledTools(context);
   registerAgentTools(context);
+  ensureInstalledOnce(context);
   // A view that is already open when the extension starts gets no visibility change.
   void refreshAll();
   void suggestRegisterCurrent();

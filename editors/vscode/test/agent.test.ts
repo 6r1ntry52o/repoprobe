@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { PrepareReport, checkArgs, checkText, prepareArgs, reportText } from "../src/agent";
+import { PrepareReport, checkArgs, checkText, ensureStableBin, installArgs, prepareArgs, repairArgs, reportText } from "../src/agent";
 
 const report = JSON.parse(readFileSync(join(process.cwd(), "test", "fixtures", "prepare.json"), "utf8")) as PrepareReport;
 
@@ -13,6 +13,33 @@ test("prepare arguments name the open workspace unless the tool input names one"
     ["prepare", "App", "--workspace", "D:\\b.code-workspace", "--all-patterns", "--build", "never", "--dry-run", "--json"]
   );
   assert.throws(() => prepareArgs({}, undefined, false), /No \.code-workspace is open/);
+});
+
+test("repair and install arguments select the workspace and extension parts", () => {
+  assert.deepEqual(repairArgs("C:\\w\\a.code-workspace", true), ["repair", "--workspace", "C:\\w\\a.code-workspace", "--dry-run", "--json"]);
+  assert.deepEqual(repairArgs("C:\\w\\a.code-workspace", false), ["repair", "--workspace", "C:\\w\\a.code-workspace", "--json"]);
+  assert.deepEqual(installArgs(["hooks", "skill", "mcp"]), ["install", "--only", "hooks,skill,mcp", "--json"]);
+  assert.deepEqual(installArgs([]), ["install", "--json"]);
+});
+
+test("stable bin replaces a broken junction", { skip: process.platform !== "win32" }, () => {
+  const root = join(process.cwd(), "test-stable-bin");
+  const home = join(root, "home");
+  const oldBin = join(root, "old-bin");
+  const bundled = join(root, "bundled-bin");
+  rmSync(root, { recursive: true, force: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(oldBin, { recursive: true });
+  mkdirSync(bundled, { recursive: true });
+  writeFileSync(join(bundled, "repoprobe.exe"), "");
+  symlinkSync(oldBin, join(home, "bin"), "junction");
+  rmSync(oldBin, { recursive: true });
+  try {
+    assert.equal(ensureStableBin(home, bundled), join(home, "bin"));
+    assert.equal(ensureStableBin(home, bundled), join(home, "bin"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("check arguments keep unit and profile together", () => {

@@ -245,6 +245,34 @@ fn fake_clangd_reports_correct_wrong_and_no_database_and_is_cached() {
 }
 
 #[test]
+fn status_distinguishes_missing_clangd_path_and_missing_entry() {
+    let fixture = Fixture::new("correct");
+    let write_settings = |path: &str, arguments: Value| {
+        fs::write(
+            &fixture.workspace,
+            serde_json::to_vec(&serde_json::json!({
+                "folders": [{"name": "Repo", "path": fixture.repo}],
+                "settings": {
+                    "clangd.path": path,
+                    "clangd.arguments": arguments
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    write_settings("C:\\missing\\clangd.exe", serde_json::json!([]));
+    let status = fixture.status(false);
+    assert_eq!(
+        status["repos"][0]["clangd"]["reason"],
+        "clangd_path_missing"
+    );
+    write_settings("C:\\missing\\mixenc.exe", serde_json::json!(["clangd"]));
+    let status = fixture.status(false);
+    assert_eq!(status["repos"][0]["clangd"]["reason"], "entry_missing");
+}
+
+#[test]
 fn real_clangd_detects_a_workspace_database_for_the_other_repository() {
     let Some(real_clangd) = std::env::var_os("REPOPROBE_CLANGD").map(PathBuf::from) else {
         eprintln!("skipped: REPOPROBE_CLANGD is not set");

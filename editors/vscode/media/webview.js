@@ -48,6 +48,19 @@
     return element;
   }
 
+  function workspaceError(error, workspace) {
+    if (!error) return null;
+    const area = node("div", "workspace-error");
+    area.setAttribute("role", "alert");
+    area.append(node("span", "", `.code-workspace が読めません: ${number(error.line)} 行 ${number(error.column)} 列 — ${error.text || error.message}`));
+    area.append(button(`[${label("openFile")}]`, () => post("openPath", {
+      path: workspace.file,
+      line: error.line,
+      column: error.column
+    }), "link-button"));
+    return area;
+  }
+
   function toolbar(title, actions) {
     const element = node("header", "toolbar");
     element.append(title);
@@ -142,8 +155,12 @@
       if (workspace.notes?.length) {
         file.append(node("div", "workspace-notes", workspace.notes.join("・")));
       }
+      const error = workspaceError(workspace.error, workspace);
+      if (error) file.append(error);
       const actions = node("td", "workspace-actions");
       actions.append(
+        button(label("repair"), () => post("repairWorkspace", { file: workspace.file }), "secondary"),
+        button(label("prepare"), () => post("prepareWorkspace", { file: workspace.file })),
         button(label("reloadWorkspace"), () => post("reloadWorkspace", { file: workspace.file }), "secondary"),
         button(label("removeWorkspace"), () => post("removeWorkspace", { file: workspace.file }), "danger")
       );
@@ -263,6 +280,8 @@
     fragment.append(titlebar);
     const notices = noticeArea();
     fragment.append(notices);
+    const workspaceErrorNotice = workspaceError(model.workspace.error, model.workspace);
+    if (workspaceErrorNotice) fragment.append(workspaceErrorNotice);
     if (model.workspace.notes?.length) {
       fragment.append(node("div", "workspace-notes notice", model.workspace.notes.join("・")));
     }
@@ -816,6 +835,8 @@
   }
 
   const CLANGD_REASONS = {
+    clangd_path_missing: "設定した clangd のパスが見つからない",
+    entry_missing: "mixenc の入口がまだ無い",
     not_entry: "入口でない（UTF-8 でないリポは mixenc の入口で読む）",
     no_database: "DB なし",
     other_database: "別の DB",
@@ -866,6 +887,11 @@
         grid.append(errors);
       }
       section.append(grid);
+      if (clangd.reason === "clangd_path_missing") {
+        section.append(button("準備する", () => post("fixClangd", { file: state.data.model.workspace.file, path: clangd.reason })));
+      } else if (clangd.reason === "entry_missing") {
+        section.append(button("部品を入れ直す", () => post("fixClangd", { file: state.data.model.workspace.file, path: clangd.reason }), "secondary"));
+      }
       cell.append(section);
     }
   }

@@ -203,11 +203,19 @@ export interface WorkspaceFolder {
   repo: string | null;
 }
 
+export interface WorkspaceError {
+  message: string;
+  line: number;
+  column: number;
+  text: string;
+}
+
 export interface WorkspaceStatus {
   file: string;
   name: string;
   notes: string[];
   folders: WorkspaceFolder[];
+  error?: WorkspaceError | null;
 }
 
 export interface Orphan {
@@ -241,6 +249,7 @@ export interface WorkspaceListRow {
   complete: boolean;
   gapCount: number;
   notes: string[];
+  error?: WorkspaceError | null;
 }
 
 export interface Cell {
@@ -454,7 +463,8 @@ export function workspaceList(status: Status, currentFile?: string): WorkspaceLi
         moved,
         complete: targetPatterns > 0 && gapRows === 0,
         gapCount: gapRows,
-        notes: [...(workspace.notes ?? [])]
+        notes: [...(workspace.notes ?? [])],
+        error: workspace.error ?? null
       };
     })
     .sort((left, right) => Number(right.current) - Number(left.current));
@@ -641,6 +651,8 @@ const GAP_KINDS: GapKindDefinition[] = [
   { kind: "index_old_database", layer: "index", name: "索引の後に DB が変わった", action: "索引を更新" },
   { kind: "index_old_clangd", layer: "index", name: "索引を作った clangd が古い", action: "索引を作り直す" },
   { kind: "index_unreadable", layer: "index", name: "索引が読めない", action: "索引を作り直す" },
+  { kind: "clangd_path_missing", layer: "clangd", name: "clangd が無い", action: "prepare で存在しない clangd.path を消し、vscode-clangd の既定を使う" },
+  { kind: "entry_missing", layer: "clangd", name: "clangd の入口が無い", action: "repoprobe install --only bin で安定の置き場を直す" },
   { kind: "clangd_wrong_database", layer: "clangd", name: "clangd の DB が違う", action: "prepare で窓とユーザーの clangd の設定を直す（`--compile-commands-dir` を上書き・UTF-8 でないリポは mixenc の入口）" },
   { kind: "include_not_found", layer: "read", name: "include が見つからない", action: "生成物ならビルド・ほかはパスを確かめる" },
   { kind: "clang_unreadable", layer: "read", name: "clang が読めない書き方", action: "clang では読めない（C++/CLI・#import）" },
@@ -871,7 +883,9 @@ function clangdDatabaseCell(repo: RepoStatus, representative: boolean): Cell {
       return { text: "✓ 入口・0", mark: "good", title: title || "mixenc の写し DB・問題 0 件" };
     case "wrong":
       return {
-        text: clangd.reason === "not_entry" ? "✕ 入口でない" :
+        text: clangd.reason === "clangd_path_missing" ? "✕ clangd が無い" :
+          clangd.reason === "entry_missing" ? "✕ 入口なし" :
+          clangd.reason === "not_entry" ? "✕ 入口でない" :
           clangd.reason === "no_database" ? "✕ DB なし" :
           clangd.reason === "other_database" ? "✕ 別の DB" :
           clangd.reason === "no_mirror" ? "✕ 写しなし" : "✕ 違う",

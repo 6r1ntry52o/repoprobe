@@ -170,6 +170,7 @@ impl Server {
             "status" => self.status(args),
             "check" => self.check(args),
             "fix" => self.fix(args),
+            "repair" => self.repair(args),
             "prepare" => self.prepare(args),
             "switch" => self.switch(args),
             "build" => self.build(args),
@@ -522,6 +523,7 @@ impl Server {
         if let Some(repo) = string(args, "repository").or_else(|| string(args, "path")) {
             cli.push(resolve_repo(&self.root, &repo)?.id);
         }
+
         if let Some(workspace) = string(args, "workspace") {
             cli.extend(["--workspace".to_string(), workspace]);
         }
@@ -541,6 +543,42 @@ impl Server {
         self.long("prepare", cli, args, |stdout| {
             let report: Value = serde_json::from_slice(stdout)?;
             Ok(prepare_text(&report))
+        })
+    }
+
+    fn repair(&mut self, args: &Value) -> Result<String> {
+        let mut cli = vec!["repair".to_string(), "--json".to_string()];
+        if let Some(workspace) = string(args, "workspace") {
+            cli.extend(["--workspace".to_string(), workspace]);
+        }
+        if args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            cli.push("--dry-run".to_string());
+        }
+        self.long("repair", cli, args, |stdout| {
+            let report: Value = serde_json::from_slice(stdout)?;
+            Ok(report
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    Some(format!(
+                        "{}: {}",
+                        item.get("part")?.as_str()?,
+                        item.get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or_else(|| item
+                                .get("state")
+                                .and_then(Value::as_str)
+                                .unwrap_or("-"))
+                    ))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
         })
     }
 
@@ -1351,6 +1389,14 @@ fn tools() -> Value {
                           "all_patterns": { "type": "boolean", "description": "Every target pattern with a database." },
                           "wait_seconds": { "type": "integer", "description": WAIT } })
             ),
+            &[]
+        ),
+        tool(
+            "repair",
+            "Repair a broken .code-workspace, editor clangd settings and the stable bin without database, build or index work.",
+            json!({ "workspace": { "type": "string", "description": "The .code-workspace file." },
+                    "dry_run": { "type": "boolean", "description": "Show repairs without writing." },
+                    "wait_seconds": { "type": "integer", "description": WAIT } }),
             &[]
         ),
         tool(

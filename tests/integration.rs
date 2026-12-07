@@ -19,6 +19,63 @@ fn native(path: &Path) -> String {
 }
 
 #[test]
+fn repair_dry_run_and_prepare_repair_the_supported_workspace_damage() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let workspace = temp.path().join("broken.code-workspace");
+    fs::create_dir_all(&repo).unwrap();
+    let broken = || {
+        format!(
+            r#"{{
+  "folders": [{{"path": {:?}}}],
+  "settings": {{
+    "files.autoGuessEncoding": true,
+    C:\work\repo
+    "clangd.arguments": []
+  }}
+}}"#,
+            repo
+        )
+    };
+    fs::write(&workspace, broken()).unwrap();
+    let run = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_repoprobe"))
+            .env("REPOPROBE_HOME", &home)
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+
+    let preview = run(&[
+        "repair",
+        "--workspace",
+        &native(&workspace),
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(preview.status.success());
+    assert!(
+        fs::read_to_string(&workspace)
+            .unwrap()
+            .contains(r"C:\work\repo")
+    );
+
+    fs::write(&workspace, broken()).unwrap();
+    let _ = run(&[
+        "prepare",
+        "--workspace",
+        &native(&workspace),
+        "--build",
+        "never",
+    ]);
+    let repaired = fs::read_to_string(&workspace).unwrap();
+    assert!(!repaired.contains(r"C:\work\repo"));
+    let value: Value = serde_json::from_str(&repaired).expect("prepare left invalid JSONC");
+    assert!(value["folders"].is_array());
+}
+
+#[test]
 fn messy_fixture_matches_expected_ledger_contract() {
     let lazy = match std::env::var_os("REPOPROBE_LAZYMSBUILD") {
         Some(path) => PathBuf::from(path),

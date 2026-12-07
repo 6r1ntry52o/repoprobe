@@ -41,6 +41,20 @@ test("workspace rows aggregate policies and mark the current workspace", () => {
   assert.deepEqual(rows[0]?.notes, []);
 });
 
+test("workspace status keeps structured read errors and remains backward compatible", () => {
+  const copy = structuredClone(status);
+  copy.workspaces[0]!.error = {
+    message: "invalid JSON",
+    line: 7,
+    column: 12,
+    text: "余分なカンマ"
+  };
+  const parsed = parseStatus(JSON.stringify(copy));
+  assert.deepEqual(parsed.workspaces[0]?.error, copy.workspaces[0]?.error);
+  assert.deepEqual(workspaceList(parsed)[0]?.error, copy.workspaces[0]?.error);
+  assert.equal(parseStatus(JSON.stringify(status)).workspaces[0]?.error, undefined);
+});
+
 test("management model preserves order, blanks repeated left values, and marks cells", () => {
   const model = managementModel(status, "C:\\src\\ws\\一番.code-workspace");
   // Hidden.sln is a hidden unit whose Debug|x64 was set back to target: the pattern's own policy
@@ -145,6 +159,11 @@ test("mirror and clangd database cells visualize repository-level results", () =
   repo.clangd.state = "none";
   rows = managementModel(copy, copy.workspaces[0]!.file).rows;
   assert.equal(rows[0]?.cells[13]?.text, "");
+
+  repo.clangd = { ...repo.clangd, state: "wrong", reason: "clangd_path_missing" };
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[13]?.text, "✕ clangd が無い");
+  repo.clangd.reason = "entry_missing";
+  assert.equal(managementModel(copy, copy.workspaces[0]!.file).rows[0]?.cells[13]?.text, "✕ 入口なし");
 
   for (const unit of repo.units) for (const pattern of unit.patterns) pattern.active = false;
   rows = managementModel(copy, copy.workspaces[0]!.file).rows;
@@ -471,7 +490,8 @@ test("orders all 3c gap kinds in layer order and keeps unknown ids last", () => 
     "mirror_missing", "mirror_stale", "reading_estimated", "build_reading_mismatch",
     "db_missing", "db_stale", "coverage_short", "unbuildable_project", "missing_generated",
     "db_build_drift", "outside_workspace", "index_stale", "unindexed", "index_unsavable",
-    "index_old_database", "index_old_clangd", "index_unreadable", "clangd_wrong_database", "include_not_found",
+    "index_old_database", "index_old_clangd", "index_unreadable", "clangd_path_missing", "entry_missing",
+    "clangd_wrong_database", "include_not_found",
     "clang_unreadable", "parse_errors"
   ]);
   assert.deepEqual(definitions.slice(0, 4).map((item) => item.layer), ["mirror", "mirror", "mirror", "mirror"]);

@@ -1,4 +1,4 @@
-use crate::model::{WorkspaceFolder, WorkspaceStatus};
+use crate::model::{WorkspaceError, WorkspaceFolder, WorkspaceStatus};
 use crate::storage::{
     absolute, display_path, path_key, paths_equal, register_repo, relative_display,
     save_repo_settings,
@@ -96,9 +96,32 @@ pub fn parse_workspace(file: &Path) -> Result<(WorkspaceStatus, Vec<PathBuf>)> {
             name,
             notes,
             folders: status_folders,
+            error: None,
         },
         paths,
     ))
+}
+
+pub fn workspace_error(file: &Path, message: &str) -> Option<WorkspaceError> {
+    if !message.contains("invalid JSONC") {
+        return None;
+    }
+    let line_pattern = regex::Regex::new(r"line\s+(\d+)\s+column\s+(\d+)").expect("valid regex");
+    let captures = line_pattern.captures(message)?;
+    let line: usize = captures.get(1)?.as_str().parse().ok()?;
+    let column: usize = captures.get(2)?.as_str().parse().ok()?;
+    let text = fs::read_to_string(file)
+        .ok()?
+        .lines()
+        .nth(line.saturating_sub(1))
+        .unwrap_or_default()
+        .to_string();
+    Some(WorkspaceError {
+        message: message.to_string(),
+        line,
+        column,
+        text,
+    })
 }
 
 pub fn workspace_fingerprint(file: &Path) -> String {
@@ -257,6 +280,21 @@ mod tests {
         assert_eq!(workspace.folders[1].name, "");
         assert_eq!(path_key(&paths[0]), path_key(&relative));
         assert_eq!(path_key(&paths[1]), path_key(&absolute));
+    }
+
+    #[test]
+    fn extracts_a_jsonc_error_location_and_line() {
+        let temp = tempdir().unwrap();
+        let file = temp.path().join("broken.code-workspace");
+        fs::write(
+            &file,
+            "{\n  \"folders\": [],\n  bad path\n  \"settings\": {}\n}",
+        )
+        .unwrap();
+        let message = parse_workspace(&file).unwrap_err().to_string();
+        let error = workspace_error(&file, &message).expect("structured JSONC error");
+        assert_eq!(error.line, 3);
+        assert_eq!(error.text, "  bad path");
     }
 
     #[test]

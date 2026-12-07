@@ -22,6 +22,8 @@
   "tool.status.userDescription": "Whether clangd can analyse each repository, without running anything",
   "tool.check.displayName": "repoprobe: gaps",
   "tool.check.userDescription": "The files clangd may answer incompletely about, by kind",
+  "tool.repair.displayName": "repoprobe: repair settings",
+  "tool.repair.userDescription": "Preview or repair stored workspace and repository settings",
   "command.installForAgents": "Install for Agents and Git (MCP Server, Skill, Hooks)",
   "command.followJobLog": "Follow Job Log"
 }

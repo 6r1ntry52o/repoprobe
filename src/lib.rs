@@ -13,6 +13,7 @@ pub mod model;
 pub mod prepare;
 mod process;
 pub mod refresh;
+pub mod repair;
 pub mod status;
 pub mod storage;
 pub mod trace;

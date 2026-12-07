@@ -204,6 +204,7 @@ repoprobe check REPO_ID Demo.sln "Debug|x64" --json
 | `✕ 別の DB` | `clangd.arguments` などで別の DB を読んでいます |
 | `✕ DB なし` | clangd がコンパイル DB を見つけませんでした |
 | `✕ 入口でない` | 写しが必要なのに mixenc の入口を使っていません |
+| `✕ clangd が無い` | `clangd.path` の先、または mixenc の入口がありません |
 | `? 不明` | clangd の起動または判定に失敗しました |
 | `- 未判定` | 今のパターンに検査できる DB または翻訳単位がありません |
 
@@ -214,7 +215,14 @@ repoprobe check REPO_ID Demo.sln "Debug|x64" --json
 | `other_database` | clangd が別の `compile_commands.json` を読みました | `prepare`（窓とユーザーの `--compile-commands-dir` を外す） |
 | `no_database` | clangd が DB を見つけませんでした | `prepare`（DB と切り替え） |
 | `not_entry` | 写しが必要なのに mixenc の入口を使っていません | `prepare`（`clangd.path` を入口に） |
+| `clangd_path_missing` | `clangd.path` が実在する実行ファイルを指していません | `prepare`（その設定を消し、vscode-clangd の既定に戻す） |
+| `entry_missing` | `clangd.path` が指す mixenc の入口がありません | `repoprobe install --only bin`（安定の置き場を張り替え、窓を読み込み直す） |
 | `no_mirror` | 写しが無いか、検査するファイルが写しにありません | `repoprobe mirror REPO --wait` |
+
+`.code-workspace` の JSONC を読めないときは、一覧と管理画面の赤い行に行・列とその行の中身、
+［ファイルを開く］、［直す］、［準備する］を出します。`repoprobe repair --workspace FILE`
+は `settings` の中の「プロパティの間にはみ出した 1 行」だけを安全に消し、ほかの壊れは書き換えずに
+位置を返して止まります。DB・ビルド・索引をしません。`--dry-run` で先に確認できます。
 
 ## 7. よくある状態
 

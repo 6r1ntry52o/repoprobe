@@ -101,6 +101,7 @@ repoprobe db|build|index REPO UNIT CONFIGURATION|PLATFORM [--wait] [--json]
 repoprobe mirror REPO [--rebuild] [--wait] [--json]
 repoprobe prepare [REPO] [--workspace FILE.code-workspace] [--unit UNIT --profile PROFILE]
                   [--all-patterns] [--build auto|always|never] [--no-settings] [--dry-run] [--json]
+repoprobe repair [--workspace FILE.code-workspace] [--dry-run] [--json]
 repoprobe fix [--repo REPO | --workspace FILE.code-workspace] [--unit UNIT --profile PROFILE]
               [--all-patterns] [--detach] [--trigger NAME] [--dry-run] [--json]
 repoprobe hooks install|uninstall|status [REPO...] [--json]
@@ -114,6 +115,11 @@ repoprobe orphans [--delete ID]
 `REPO` may be a stored ID, an exact repository path, or an unambiguous folder name.
 `repoprobe root --set` only changes the root pointer; it does not move existing data.
 Workspace removal and orphan cleanup never delete repository settings.
+
+`repair` fixes only the local entry points and settings: the stable binary junction, the one
+repairable JSONC line in a workspace's `settings` object, and a missing or obsolete
+`clangd.path`. It does not build, update databases or run the index; `prepare` performs the same
+repairs first and then prepares the repositories.
 
 `fix` runs the automatic remedies for the pattern each repository's editor reads: the
 database again when lazymsbuild reports it stale or a translation unit is gone, the mirror when
@@ -149,7 +155,7 @@ names each job's repository, unit and pattern with its progress; **Follow log** 
 **Follow Job Log**) shows a job's log in a terminal as it is written — for a build, the log
 lazymsbuild writes. **Make This Workspace Analysable**
 runs `repoprobe prepare` for the window's `.code-workspace`. For AI agents it contributes the
-language model tools `repoprobe_prepare`, `repoprobe_status` and `repoprobe_check`, and puts the
+language model tools `repoprobe_prepare`, `repoprobe_repair`, `repoprobe_status` and `repoprobe_check`, and puts the
 bundled tools on the `PATH` of VS Code's terminals. The packaged Windows extension is
 self-contained: it bundles `repoprobe.exe`, `lazymsbuild.exe`, its logger, and `mixenc.exe`.
 The sibling executables are available to the repoprobe process through its `PATH`; set

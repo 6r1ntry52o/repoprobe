@@ -360,6 +360,7 @@ pub fn workspace_statuses(
                             .to_string(),
                         notes: vec![error.to_string()],
                         folders: Vec::new(),
+                        error: crate::workspace::workspace_error(&file, &error.to_string()),
                     });
                     continue;
                 }
@@ -382,6 +383,7 @@ pub fn workspace_statuses(
                         .to_string(),
                     notes: vec![error.to_string()],
                     folders: Vec::new(),
+                    error: crate::workspace::workspace_error(&file, &error.to_string()),
                 });
             }
         }

@@ -109,13 +109,18 @@ pub fn run(root: &Path, options: &Options) -> Result<Report> {
     }
     let wanted =
         |part: &str| options.only.is_empty() || options.only.iter().any(|item| item == part);
-    let bin = if options.dry_run || options.remove {
+    let bin_change = if options.remove {
+        None
+    } else {
+        Some(crate::prepare::stable_bin_change(options.dry_run)?)
+    };
+    let bin = if let Some(change) = &bin_change {
+        change.path.clone()
+    } else {
         std::env::current_exe()?
             .parent()
             .context("repoprobe has no folder")?
             .to_path_buf()
-    } else {
-        crate::prepare::stable_bin()?
     };
     let mut report = Report {
         remove: options.remove,
@@ -131,14 +136,25 @@ pub fn run(root: &Path, options: &Options) -> Result<Report> {
             display_path(&bin),
             if options.remove {
                 "skipped"
+            } else if bin_change.as_ref().is_some_and(|change| change.updated) {
+                if options.dry_run {
+                    "planned"
+                } else {
+                    "updated"
+                }
             } else {
                 "unchanged"
             },
-            Some(if options.remove {
-                "the stable folder goes with the VS Code extension".to_string()
-            } else {
-                "lazymsbuild and mixenc are the ones next to repoprobe".to_string()
-            }),
+            bin_change
+                .as_ref()
+                .and_then(|change| change.detail.clone())
+                .or_else(|| {
+                    Some(if options.remove {
+                        "the stable folder goes with the VS Code extension".to_string()
+                    } else {
+                        "lazymsbuild and mixenc are the ones next to repoprobe".to_string()
+                    })
+                }),
         ));
     }
     if wanted("vscode") {

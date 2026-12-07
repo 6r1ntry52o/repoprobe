@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, rmdirSync, symlinkSync, unlinkSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 
 // What AI agents get from the extension: the inputs of its language model tools, the arguments
@@ -15,6 +16,22 @@ export interface CheckInput {
   repository: string;
   unit?: string;
   profile?: string;
+}
+
+export function repairArgs(workspaceFile: string, dryRun: boolean): string[] {
+  const workspace = workspaceFile.trim();
+  if (!workspace) throw new Error("workspace is required");
+  const args = ["repair", "--workspace", workspace];
+  if (dryRun) args.push("--dry-run");
+  args.push("--json");
+  return args;
+}
+
+export function installArgs(parts: string[]): string[] {
+  const args = ["install"];
+  if (parts.length > 0) args.push("--only", parts.join(","));
+  args.push("--json");
+  return args;
 }
 
 export interface PrepareStep {
@@ -178,7 +195,6 @@ export function checkText(check: CheckJson, limit = 20): string {
 export function ensureStableBin(home: string, bundledBin: string): string {
   const link = join(home, "bin");
   try {
-    if (existsSync(link) && realpathSync(link).toLowerCase() === realpathSync(bundledBin).toLowerCase()) return link;
     let stat;
     try {
       stat = lstatSync(link);
@@ -186,11 +202,40 @@ export function ensureStableBin(home: string, bundledBin: string): string {
       stat = undefined;
     }
     if (stat) {
+      try {
+        if (realpathSync(link).toLowerCase() === realpathSync(bundledBin).toLowerCase()) return link;
+      } catch {
+        // A broken junction must not prevent replacing it with the current extension's bin.
+      }
       if (!stat.isSymbolicLink()) return bundledBin;
+      const target = join(link, "repoprobe.exe");
+      const targetMixenc = join(link, "mixenc.exe");
+      if (existsSync(target) && existsSync(targetMixenc)) {
+        const current = executableVersion(join(bundledBin, "repoprobe.exe"));
+        const installed = executableVersion(target);
+        if (current && installed && compareVersions(current, installed) < 0) return link;
+      }
       try {
         unlinkSync(link);
       } catch {
         rmdirSync(link);
+      }
+
+      function executableVersion(path: string): number[] | undefined {
+        try {
+          return String(execFileSync(path, ["--version"], { timeout: 3_000, windowsHide: true }))
+            .match(/\d+/g)?.slice(0, 3).map(Number);
+        } catch {
+          return undefined;
+        }
+      }
+
+      function compareVersions(left: number[], right: number[]): number {
+        for (let index = 0; index < 3; index++) {
+          const difference = (left[index] ?? 0) - (right[index] ?? 0);
+          if (difference !== 0) return difference;
+        }
+        return 0;
       }
     }
     mkdirSync(dirname(link), { recursive: true });
