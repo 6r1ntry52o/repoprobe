@@ -1,6 +1,5 @@
 import { execFile, spawn } from "node:child_process";
 import { delimiter } from "node:path";
-import { promisify } from "node:util";
 import * as vscode from "vscode";
 import {
   CheckInput,
@@ -36,9 +35,9 @@ import {
   uncheckedText,
   workspaceList
 } from "./logic";
+import { ProcessResult, runProcess } from "./run";
 import { bundledBin, cliEnvironment, resolveCli } from "./toolchain";
 
-const execFileAsync = promisify(execFile);
 const ROOT = "repoprobe";
 let status: Status | undefined;
 let statusError: string | undefined;
@@ -161,42 +160,46 @@ function currentWorkspaceFile(): string | undefined {
   return vscode.workspace.workspaceFile?.scheme === "file" ? vscode.workspace.workspaceFile.fsPath : undefined;
 }
 
-async function runCli(args: string[]): Promise<string> {
+/**
+ * Runs the CLI and returns its stdout. It returns when repoprobe exits, even if a process it
+ * started still holds the output (that used to leave the views on "No status" for good), and at
+ * the timeout it ends the whole process tree.
+ */
+async function runCli(args: string[], timeoutMs = 60_000): Promise<string> {
   if (!vscode.workspace.isTrusted) {
     throw new Error(vscode.l10n.t("repoprobe will not run in an untrusted workspace."));
   }
+  const configured = vscode.workspace.getConfiguration(ROOT).get<string>("path", "");
+  const cli = resolveCli(configured, extensionContext.extensionPath);
+  let result: ProcessResult;
   try {
-    const configured = vscode.workspace.getConfiguration(ROOT).get<string>("path", "");
-    const cli = resolveCli(configured, extensionContext.extensionPath);
-    const result = await execFileAsync(cli.path, args, {
+    result = await runProcess(cli.path, args, {
       env: cliEnvironment(extensionContext.extensionPath, cli.bundled),
-      timeout: 60_000,
-      windowsHide: true,
-      maxBuffer: 16 * 1024 * 1024
+      timeoutMs
     });
-    return result.stdout;
   } catch (error) {
-    const failure = error as Error & { stdout?: string; stderr?: string; code?: string | number; killed?: boolean };
-    const detail = failure.stderr?.trim();
-    if (failure.killed === true) {
-      throw new Error(vscode.l10n.t("repoprobe did not finish within 60 seconds."));
-    }
-    if (failure.stdout?.trim()) {
-      let message: string | undefined;
-      try {
-        const value = JSON.parse(failure.stdout) as { message?: unknown; error?: unknown };
-        message = typeof value.message === "string" ? value.message
-          : typeof value.error === "string" ? value.error : undefined;
-      } catch {
-        // A non-JSON error goes through the stderr/message path below.
-      }
-      if (message) throw new Error(message);
-    }
-    if (detail) {
-      throw new Error(`${vscode.l10n.t("repoprobe failed.")}\n${detail}`);
-    }
-    throw new Error(`${vscode.l10n.t("Could not run repoprobe.")} ${failure.message}`);
+    throw new Error(`${vscode.l10n.t("Could not run repoprobe.")} ${error instanceof Error ? error.message : String(error)}`);
   }
+  if (result.timedOut) {
+    throw new Error(vscode.l10n.t("repoprobe did not finish within {0} seconds.", Math.round(timeoutMs / 1000)));
+  }
+  if (result.code === 0) return result.stdout;
+  if (result.stdout.trim()) {
+    let message: string | undefined;
+    try {
+      const value = JSON.parse(result.stdout) as { message?: unknown; error?: unknown };
+      message = typeof value.message === "string" ? value.message
+        : typeof value.error === "string" ? value.error : undefined;
+    } catch {
+      // A non-JSON error goes through the stderr path below.
+    }
+    if (message) throw new Error(message);
+  }
+  const detail = result.stderr.trim();
+  if (detail) {
+    throw new Error(`${vscode.l10n.t("repoprobe failed.")}\n${detail}`);
+  }
+  throw new Error(`${vscode.l10n.t("Could not run repoprobe.")} exit ${String(result.code)}`);
 }
 
 interface PrepareRun {
@@ -258,6 +261,14 @@ function runPrepare(args: string[], token: vscode.CancellationToken | undefined,
     child.on("error", (error) => {
       cancellation?.dispose();
       resolvePromise({ report: undefined, error: `${vscode.l10n.t("Could not run repoprobe.")} ${error.message}` });
+    });
+    // A build's processes (MSBuild nodes) may keep the output open after prepare exits: read a
+    // moment longer, then let go, so that "close" comes.
+    child.on("exit", () => {
+      setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 1_500);
     });
     child.on("close", (code) => {
       cancellation?.dispose();
@@ -474,30 +485,76 @@ function parseJob(text: string): Job {
   return value;
 }
 
-async function loadStatus(): Promise<Status> {
-  if (refreshInFlight) return refreshInFlight;
+/** A first status of a large workspace reads every repository: it may take minutes. */
+const STATUS_TIMEOUT_MS = 300_000;
+let statusGeneration = 0;
+let statusLoadingSince: number | undefined;
+let loadingTimer: ReturnType<typeof setInterval> | undefined;
+
+/**
+ * Reads `repoprobe status`. A load in progress is shared, unless `force` (registering, the refresh
+ * button) asks for a new one or it has run past its timeout; only the newest load's result counts.
+ */
+async function loadStatus(force = false): Promise<Status> {
+  const recent = statusLoadingSince !== undefined && Date.now() - statusLoadingSince < STATUS_TIMEOUT_MS + 5_000;
+  if (refreshInFlight && recent && !force) return refreshInFlight;
+  const generation = ++statusGeneration;
   statusError = undefined;
-  refreshInFlight = (async () => {
-    const text = await runCli(["status", "--json"]);
+  statusLoadingSince = Date.now();
+  showLoading();
+  const run = (async () => {
+    const text = await runCli(["status", "--json"], STATUS_TIMEOUT_MS);
     try {
-      status = parseStatus(text);
-      jobs = status.jobs ?? jobs;
-      scheduleJobPolling();
-      return status;
+      return parseStatus(text);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`${vscode.l10n.t("Could not read the JSON response.")}\n${message}`);
     }
   })();
+  refreshInFlight = run;
   try {
-    return await refreshInFlight;
+    const loaded = await run;
+    if (generation === statusGeneration) {
+      status = loaded;
+      jobs = loaded.jobs ?? jobs;
+      scheduleJobPolling();
+    }
+    return loaded;
   } catch (error) {
-    status = undefined;
-    statusError = error instanceof Error ? error.message : String(error);
+    if (generation === statusGeneration) {
+      status = undefined;
+      statusError = error instanceof Error ? error.message : String(error);
+    }
     throw error;
   } finally {
-    refreshInFlight = undefined;
+    if (generation === statusGeneration) {
+      refreshInFlight = undefined;
+      statusLoadingSince = undefined;
+    }
   }
+}
+
+/** While the first status loads, the views say so (with the seconds so far) instead of "No status". */
+function showLoading(): void {
+  workspacesProvider.refresh();
+  currentProvider.refresh();
+  if (loadingTimer) return;
+  loadingTimer = setInterval(() => {
+    if (statusLoadingSince === undefined) {
+      clearInterval(loadingTimer);
+      loadingTimer = undefined;
+    }
+    workspacesProvider.refresh();
+    currentProvider.refresh();
+  }, 5_000);
+}
+
+function noStatusText(): string {
+  if (statusError) return statusError;
+  if (statusLoadingSince !== undefined) {
+    return vscode.l10n.t("Reading the status… ({0} s)", Math.round((Date.now() - statusLoadingSince) / 1000));
+  }
+  return vscode.l10n.t("No status");
 }
 
 class WorkspacesProvider implements vscode.TreeDataProvider<TreeItem> {
@@ -509,7 +566,7 @@ class WorkspacesProvider implements vscode.TreeDataProvider<TreeItem> {
 
   async getChildren(element?: TreeItem): Promise<TreeItem[]> {
     if (element) return [];
-    if (!status) return [new TreeItem(statusError ?? vscode.l10n.t("No status"), { description: "", command: "repoprobe.refresh" })];
+    if (!status) return [new TreeItem(noStatusText(), { description: "", command: "repoprobe.refresh" })];
     return workspaceList(status, currentWorkspaceFile()).map((row) =>
       new TreeItem(`${row.current ? "▶ " : ""}${row.name}`, {
         description: row.file,
@@ -534,7 +591,7 @@ class CurrentProvider implements vscode.TreeDataProvider<TreeItem> {
 
   async getChildren(element?: TreeItem): Promise<TreeItem[]> {
     if (element) return [];
-    if (!status) return [new TreeItem(statusError ?? vscode.l10n.t("No status"), { command: "repoprobe.refresh" })];
+    if (!status) return [new TreeItem(noStatusText(), { command: "repoprobe.refresh" })];
     return currentRepoRows(status, currentWorkspaceFile()).map((row) =>
       new TreeItem(row.name, {
         description: row.pattern,
@@ -566,16 +623,16 @@ class TreeItem extends vscode.TreeItem {
 const workspacesProvider = new WorkspacesProvider();
 const currentProvider = new CurrentProvider();
 
-async function loadAndIgnoreError(): Promise<void> {
+async function loadAndIgnoreError(force = false): Promise<void> {
   try {
-    await loadStatus();
+    await loadStatus(force);
   } catch {
     // The error is retained by loadStatus and rendered in the tree or panel.
   }
 }
 
-async function refreshAll(): Promise<void> {
-  await loadAndIgnoreError();
+async function refreshAll(force = false): Promise<void> {
+  await loadAndIgnoreError(force);
   workspacesProvider.refresh();
   currentProvider.refresh();
   await updateStatusBar();
@@ -928,7 +985,7 @@ async function registerWorkspace(): Promise<void> {
   if (!selected?.[0]) return;
   try {
     await runCli(["workspace", "add", selected[0].fsPath]);
-    await refreshAll();
+    await refreshAll(true);
   } catch (error) {
     await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
   }
@@ -1044,18 +1101,16 @@ async function installForAgents(): Promise<void> {
   channel.appendLine("> repoprobe install --json");
   let stdout = "";
   try {
-    stdout = (await execFileAsync(cli.path, ["install", "--json"], {
-      env: cliEnvironment(extensionContext.extensionPath, cli.bundled),
-      timeout: 120_000,
-      windowsHide: true
-    })).stdout;
-  } catch (error) {
     // Exit code 3 when an item failed: the report is still on stdout.
-    stdout = (error as { stdout?: string }).stdout ?? "";
-    if (!stdout.trim()) {
-      await vscode.window.showErrorMessage(`${vscode.l10n.t("Could not run repoprobe.")} ${(error as Error).message}`);
-      return;
-    }
+    const result = await runProcess(cli.path, ["install", "--json"], {
+      env: cliEnvironment(extensionContext.extensionPath, cli.bundled),
+      timeoutMs: 120_000
+    });
+    stdout = result.stdout;
+    if (!stdout.trim()) throw new Error(result.timedOut ? "timed out" : result.stderr.trim() || `exit ${String(result.code)}`);
+  } catch (error) {
+    await vscode.window.showErrorMessage(`${vscode.l10n.t("Could not run repoprobe.")} ${(error as Error).message}`);
+    return;
   }
   const report = JSON.parse(stdout) as InstallReport;
   for (const item of report.items) {
@@ -1109,7 +1164,7 @@ async function suggestRegisterCurrent(): Promise<void> {
   if (choice === registerLabel) {
     try {
       await runCli(["workspace", "add", file]);
-      await refreshAll();
+      await refreshAll(true);
     } catch (error) {
       await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
     }
@@ -1138,7 +1193,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     }),
     vscode.commands.registerCommand(`${ROOT}.registerWorkspace`, registerWorkspace),
-    vscode.commands.registerCommand(`${ROOT}.refresh`, refreshAll),
+    vscode.commands.registerCommand(`${ROOT}.refresh`, () => refreshAll(true)),
     vscode.commands.registerCommand(`${ROOT}.switchPattern`, switchPattern),
     vscode.commands.registerCommand(`${ROOT}.build`, () => operateCurrentPattern("build")),
     vscode.commands.registerCommand(`${ROOT}.makeDatabase`, () => operateCurrentPattern("db")),

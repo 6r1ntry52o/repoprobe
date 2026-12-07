@@ -308,6 +308,7 @@ struct CancelArgs {
 }
 
 fn main() {
+    jobs::disinherit_std_handles();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {

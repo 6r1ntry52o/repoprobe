@@ -560,8 +560,12 @@ pub fn spawn_detached(args: &[std::ffi::OsString], log: &Path) -> Result<()> {
     }
 }
 
+/// Makes this process's stdin, stdout and stderr not inheritable, so that the processes it starts
+/// (lazymsbuild, MSBuild and its worker nodes, clangd) never hold the caller's pipes: a caller
+/// that waits for the output to close (an editor, a script) is not kept waiting by a process that
+/// outlives repoprobe. A child given `Stdio::inherit()` still gets its own inheritable copy.
 #[cfg(windows)]
-fn disinherit_std_handles() {
+pub fn disinherit_std_handles() {
     #[link(name = "Kernel32")]
     unsafe extern "system" {
         fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
@@ -576,6 +580,9 @@ fn disinherit_std_handles() {
         }
     }
 }
+
+#[cfg(not(windows))]
+pub fn disinherit_std_handles() {}
 
 pub fn wait_job(root: &Path, id: &str, created: bool) -> Result<WaitOutcome> {
     let callback = cancel_file(root, id).clone();
