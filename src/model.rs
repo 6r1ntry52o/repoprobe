@@ -185,6 +185,10 @@ pub struct IndexSummary {
 pub struct IndexMarker {
     pub format_version: u32,
     pub database_modified_ns: u128,
+    /// For an index of the mirror's database: the time of the database it was made from (the
+    /// pattern's database in lazymsbuild). A newer one makes the index stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_database_modified_ns: Option<u128>,
     pub finished_at: String,
     pub files: usize,
     pub clangd: IndexMarkerClangd,
@@ -280,6 +284,22 @@ pub struct RepoStatus {
     pub clangd: Option<ClangdDatabaseStatus>,
     #[serde(default, skip_serializing, skip_deserializing)]
     pub(crate) mirror_root: Option<PathBuf>,
+    /// When this repository was read (the time of the result a `previous` status shows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<String>,
+    /// Set when the status shows the previous result instead of reading the repository again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<PreviousResult>,
+}
+
+/// Why a status shows a repository's previous result: `job` (a job of the repository is queued or
+/// running: its files change until it ends) or `reading` (reading it again took longer than the
+/// status waits; repoprobe goes on reading it in the background and the next status has it).
+/// `read_at` is absent when the repository was never read (the entry has no units yet).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviousResult {
+    pub reason: String,
+    pub read_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

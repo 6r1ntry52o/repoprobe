@@ -30,6 +30,7 @@ import {
   managementModel,
   parseStatus,
   patternQuickPickItems,
+  previousRepos,
   repositoryForPath,
   statusBarText,
   uncheckedText,
@@ -393,7 +394,7 @@ function registerAgentTools(context: vscode.ExtensionContext): void {
       async invoke(options) {
         let text: string;
         try {
-          text = checkText(JSON.parse(await runCli(checkArgs(options.input))));
+          text = checkText(JSON.parse(await runCli(checkArgs(options.input), STATUS_TIMEOUT_MS)));
         } catch (error) {
           text = `repoprobe check failed: ${error instanceof Error ? error.message : String(error)}`;
         }
@@ -518,6 +519,7 @@ async function loadStatus(force = false): Promise<Status> {
       status = loaded;
       jobs = loaded.jobs ?? jobs;
       scheduleJobPolling();
+      schedulePreviousReload();
     }
     return loaded;
   } catch (error) {
@@ -532,6 +534,33 @@ async function loadStatus(force = false): Promise<Status> {
       statusLoadingSince = undefined;
     }
   }
+}
+
+let previousReloadTimer: ReturnType<typeof setTimeout> | undefined;
+
+/**
+ * A repository read again in the background shows its previous result: read the status again
+ * shortly (the background read takes as long as it takes; each status returns within its wait).
+ * One with a job is read again when the jobs end (job polling), or shortly when the job had
+ * already ended by the time the status was read.
+ */
+function schedulePreviousReload(): void {
+  if (previousReloadTimer || !status) return;
+  const { job, reading } = previousRepos(status);
+  if (reading.length === 0 && (job.length === 0 || activeJobList().length > 0)) return;
+  previousReloadTimer = setTimeout(() => {
+    previousReloadTimer = undefined;
+    void refreshAll();
+  }, 5_000);
+}
+
+function previousNotice(): string | undefined {
+  if (!status) return undefined;
+  const { job, reading } = previousRepos(status);
+  const parts: string[] = [];
+  if (reading.length > 0) parts.push(vscode.l10n.t("Showing the previous result of {0}: reading it again in the background.", reading.join(", ")));
+  if (job.length > 0) parts.push(vscode.l10n.t("Showing the result before the job of {0}: read again when the job ends.", job.join(", ")));
+  return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
 /** While the first status loads, the views say so (with the seconds so far) instead of "No status". */
@@ -680,6 +709,7 @@ async function postPanelState(): Promise<void> {
     strings: strings(),
     data: panelData(),
     error: statusError,
+    notice: previousNotice(),
     loading: refreshInFlight !== undefined
   });
 }
@@ -772,7 +802,7 @@ async function checkDetails(repoId: string, unitPath?: string, patternProfile?: 
     const args = unitPath && patternProfile
       ? ["check", repoId, unitPath, patternProfile, "--json"]
       : ["check", repoId, "--json"];
-    const output = await runCli(args);
+    const output = await runCli(args, STATUS_TIMEOUT_MS);
     const value = JSON.parse(output) as unknown;
     const repoPath = status?.repos.find((repo) => repo.id === repoId)?.path;
     await currentPanel?.webview.postMessage({
@@ -945,7 +975,7 @@ async function runPatternOperation(operation: "switch" | JobKind, rows: PatternR
         : [operation, row.repoId, row.unitPath, row.patternProfile];
       if (operation === "switch" && prepare) args.push("--prepare");
       args.push("--json");
-      const output = await runCli(args);
+      const output = await runCli(args, STATUS_TIMEOUT_MS);
       if (operation === "switch") {
         const result = JSON.parse(output) as { published?: boolean; message?: string; jobs?: Job[] };
         if (result.published === false && result.message && !informedSwitchMessages.has(row.repoId)) {

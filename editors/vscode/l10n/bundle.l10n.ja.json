@@ -107,5 +107,7 @@
   "repoprobe install: {0} failed. See the output (repoprobe).": "repoprobe install: {0} 件が失敗しました。出力（repoprobe）を見てください。",
   "Show Output": "出力を表示",
   "repoprobe did not finish within {0} seconds.": "repoprobe が {0} 秒以内に終わりませんでした。",
-  "Reading the status… ({0} s)": "状態を読んでいます…（{0} 秒）"
+  "Reading the status… ({0} s)": "状態を読んでいます…（{0} 秒）",
+  "Showing the previous result of {0}: reading it again in the background.": "{0} は前回の結果を表示しています（裏で読み直し中・数秒ごとに更新）。",
+  "Showing the result before the job of {0}: read again when the job ends.": "{0} は仕事の前の結果を表示しています（仕事が終わると読み直します）。"
 }

@@ -195,7 +195,15 @@ throw "unexpected arguments: $joined"
             .join("include-directives.json");
         fs::remove_file(&directive_cache).unwrap();
         let third = json(invoke(&["status", "--json"]));
-        assert_eq!(first["repos"][0], third["repos"][0]);
+        // The same result, read at another time.
+        let without_time = |mut repo: serde_json::Value| {
+            repo.as_object_mut().unwrap().remove("read_at");
+            repo
+        };
+        assert_eq!(
+            without_time(first["repos"][0].clone()),
+            without_time(third["repos"][0].clone())
+        );
         assert!(
             !directive_cache.exists(),
             "an identical short-check must not rescan includes"

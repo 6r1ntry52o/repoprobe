@@ -26,7 +26,9 @@ clangd per pattern. Without the server, the same work is `repoprobe <command> --
 ## Steps
 
 1. `status`. Not analysable (no database or index, clangd reads another database) → `prepare`
-   with the `.code-workspace` (it may say "still running": call it again).
+   with the `.code-workspace` (it may say "still running": call it again). A repository marked
+   "previous result" is shown as it was (a job of it runs, or it is read again in the
+   background): call `status` again later before trusting its numbers.
 2. Gaps → `fix`. For what it leaves: `who: ai` is yours (`build`, `prepare`, or for a file's
    encoding: `mirror_readings` to compare, then `set_reading` with a reason); `who: human` goes
    to the person, one line each with its `how`.

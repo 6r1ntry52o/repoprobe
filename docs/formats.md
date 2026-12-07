@@ -117,6 +117,14 @@ A repository appears once, even if referenced by several workspaces:
 | `skipped_units` | Unit `{path, reason}` pairs omitted by skip globs |
 | `units` | Non-skipped `.sln` and `.slnx` ledgers |
 | `clangd` | Result of checking one existing translation unit with the editor's clangd launch configuration |
+| `read_at` | When the repository was read (the time of the result shown) |
+| `previous` | Absent when the repository was read for this status; otherwise `{reason, read_at}`: the status shows the previous result. `reason` is `job` (a job of the repository is queued or running: its files change until it ends; the editor's pattern is still current) or `reading` (it was not read within the wait and is read again in the background; `read_at` is `null` and `units` empty when it was never read) |
+
+A status waits at most `--wait-seconds` (default 20, or `REPOPROBE_STATUS_WAIT`; `0` = as long as
+it takes, which `--refresh` also implies) for repositories that must be read again, each in its
+own thread; the next status after the background read has the new result. While a repository is
+read, `repos\<ID>\cache\refresh.lock` keeps a second reader out. `REPOPROBE_TRACE=1` writes how
+long each step took to stderr.
 
 `files.all` counts Git-tracked and untracked non-ignored files. Git-ignored files are
 reported separately by `files.ignored` and are excluded from the class counts, unit

@@ -118,21 +118,46 @@ def location(path, repo, registered):
     return "other"
 
 
-def independent_view(db_path, index_dir, repo, registered):
+def index_place(home, repo, unit, profile, db_path):
+    """Where clangd's index of the pattern is (12-07): for a repository with a mirror, beside the
+    mirror's database of the pattern (mixenc's .mixenc/db/<solution stem>-<hash>/<profile>), whose
+    shards name mirror paths (the pairs map them to the originals); else beside the database."""
+    config = pathlib.Path(home) / "settings" / f"{repo['id']}.mixenc.json"
+    if config.is_file():
+        mirror = pathlib.Path(json.loads(config.read_text(encoding="utf-8"))["mirror"]) / pathlib.Path(repo["path"]).name
+        stem = "".join(c for c in pathlib.Path(unit).stem if c.isalnum() or c in "-_.")[:12]
+        found = sorted(mirror.glob(f".mixenc/db/{stem}-*/{profile.replace('|', '_')}/compile_commands.json"),
+                       key=lambda p: p.stat().st_mtime)
+        if found:
+            roots = json.loads((mirror / ".mixenc" / "repo.json").read_text(encoding="utf-8"))["roots"]
+            pairs = sorted(((r["mirror"], r["source"]) for r in roots), key=lambda pair: -len(pair[0]))
+            return found[-1], pairs
+    return pathlib.Path(db_path), []
+
+
+def to_original(path, pairs):
+    for mirror, source in pairs:
+        if key(path) == key(mirror) or key(path).startswith(key(mirror) + "\\"):
+            return source + key(path)[len(key(mirror)):]
+    return path
+
+
+def independent_view(db_path, index_dir, repo, registered, pairs=()):
     entries = json.loads(pathlib.Path(db_path).read_text(encoding="utf-8"))
     tus = {}
     for e in entries:
         directory = pathlib.Path(e.get("directory") or repo)
         f = pathlib.Path(e["file"])
         f = f if f.is_absolute() else directory / f
+        f = to_original(str(f), pairs)
         tus[key(f)] = str(f)
     selfs, edges, errors = {}, collections.defaultdict(set), 0
     for shard in pathlib.Path(index_dir).glob("*.idx"):
         _, nodes = read_shard(shard)
         for uri, flags, digest, incs in nodes:
-            p = key(uri_path(uri))
+            p = key(to_original(uri_path(uri), pairs))
             for inc in incs:
-                edges[p].add(key(uri_path(inc)))
+                edges[p].add(key(to_original(uri_path(inc), pairs)))
             if digest != b"\0" * 8:
                 selfs[p] = (flags, shard)
                 if flags & 1 and flags & 2:
@@ -185,6 +210,8 @@ def main():
     env = dict(os.environ)
     env.update({
         "REPOPROBE_HOME": str(sb / "repoprobe-home"),
+        # The oracle compares the state now: a status waits for every repository (0.3.3).
+        "REPOPROBE_STATUS_WAIT": "0",
         "LAZYMSBUILD_STATE_DIR": str(sb / "lmb-state"),
         "LAZYMSBUILD_CONFIG_DIR": str(sb / "lmb-config"),
         "LAZYMSBUILD_CLANGD_CONFIG": str(sb / "clangd-config" / "config.yaml"),
@@ -246,9 +273,19 @@ def main():
         _, status = run_json("status", "--json")
         warm = time.time() - t0
         p = pattern(status)
-        db_path = p["db"]["path"]
-        index_dir = pathlib.Path(db_path).parent / ".cache" / "clangd" / "index"
-        view = independent_view(db_path, index_dir, repo_b["path"], registered)
+        index_db, pairs = index_place(env["REPOPROBE_HOME"], repo_b, UNIT, PROFILE, p["db"]["path"])
+        index_dir = index_db.parent / ".cache" / "clangd" / "index"
+        check("the index of a repository that needs the mirror is the mirror's (12-07)",
+              not (next(r for r in status["repos"] if r["id"] == repo_b["id"]).get("mirror") or {}).get("needed")
+              or bool(pairs), f"{index_db}")
+        view = independent_view(index_db, index_dir, repo_b["path"], registered, pairs)
+
+        def follow(changed):
+            """A repository with a mirror: clangd reads the mirror, which follows a change when
+            mirrored again (the mirror layer counts it until then)."""
+            if pairs:
+                r = run("mirror", repo_b["id"], "--wait", "--json", timeout=1800)
+                check(f"mirror again after {changed}", r.returncode == 0, r.stderr.strip()[:300])
         ix = p["index"]
         for field in ("analysed", "translation_units", "headers", "inside", "registered", "other", "too_long", "had_errors"):
             check(f"index.{field} equals the independent count ({view[field]})", ix.get(field) == view[field], f"repoprobe {ix.get(field)}")
@@ -271,6 +308,7 @@ def main():
         original = pathlib.Path(header).read_bytes()
         restore[header] = original
         pathlib.Path(header).write_bytes(original + b"// changed by stage3a.py\r\n")
+        follow("changing a header")
         _, status = run_json("status", "--json")
         ix = pattern(status)["index"]
         check("one changed header makes exactly one stale file", ix["stale"] == 1 and ix["matched"] == view["analysed"] - view["too_long"] - 1,
@@ -282,6 +320,7 @@ def main():
         # Same bytes again, newer time: a content comparison says matched.
         pathlib.Path(header).write_bytes(original)
         os.utime(header, None)
+        follow("restoring it")
         _, status = run_json("status", "--json")
         ix = pattern(status)["index"]
         check("restoring the bytes (newer time) matches again: a content hash, not a time", ix["stale"] == 0, f"stale {ix['stale']}")

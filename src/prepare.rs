@@ -192,7 +192,21 @@ pub fn run(root: &Path, options: &Options) -> Result<Report> {
     }
 
     progress("reading the workspace");
-    let status = build_status(root, workspace.as_deref(), true)?;
+    // Only looking (`--dry-run`, the editors' "status" tool): answer within the status wait
+    // (12-07: reading every repository again from scratch did not answer on a large workspace,
+    // above all while a job ran). Preparing reads everything again.
+    let status = if options.dry_run {
+        let read = crate::status::build_status_within(
+            root,
+            workspace.as_deref(),
+            false,
+            crate::refresh::wait_from(None),
+        )?;
+        crate::refresh::continue_reading(root, &read.abandoned);
+        read.status
+    } else {
+        build_status(root, workspace.as_deref(), true)?
+    };
     let tools = tools(root, &status)?;
     let mut skipped = Vec::new();
     let mut plans = Vec::new();
@@ -682,11 +696,15 @@ fn prepare_repo(
     // 5. The index (clangd's background index of this pattern).
     if let Some(database) = find_pattern(&status, &plan.id, &plan.unit, &plan.profile)
         .and_then(|(_, pattern)| pattern.db.clone())
+        && crate::status::pattern_index_is_stale(
+            root,
+            &plan.id,
+            &plan.unit,
+            &plan.profile,
+            Path::new(&database.path),
+        )?
     {
-        let cache = root.join("repos").join(&plan.id).join("cache");
-        if crate::status::index_is_stale(Path::new(&database.path), &cache)? {
-            steps.push(run_job(root, JobKindArg::Index, plan, &label, false));
-        }
+        steps.push(run_job(root, JobKindArg::Index, plan, &label, false));
     }
 
     // 6. The databases of the other target patterns (no index: that is made when one is used).
@@ -794,16 +812,22 @@ fn report_repo(
     let (repo, pattern) = find_pattern(status, &plan.id, &plan.unit, &plan.profile)
         .with_context(|| format!("{} {} {} disappeared", plan.name, plan.unit, plan.profile))?;
     let db_entries = pattern.db.as_ref().map_or(0, |database| database.entries);
-    let check = if db_entries > 0 {
-        Some(check_pattern(root, &plan.id, &plan.unit, &plan.profile)?)
+    // A previous result (a job runs, or the repository is read again in the background): its
+    // gaps as the status has them, without reading the repository again here.
+    let summary = if db_entries > 0 && repo.previous.is_some() {
+        pattern
+            .gaps
+            .clone()
+            .and_then(|value| serde_json::from_value::<crate::index::GapSummary>(value).ok())
+    } else if db_entries > 0 {
+        Some(check_pattern(root, &plan.id, &plan.unit, &plan.profile)?.gaps)
     } else {
         None
     };
-    let gaps: BTreeMap<String, usize> = check
+    let gaps: BTreeMap<String, usize> = summary
         .as_ref()
-        .map(|check| {
-            check
-                .gaps
+        .map(|summary| {
+            summary
                 .kinds
                 .iter()
                 .filter(|(_, count)| **count > 0)
@@ -812,9 +836,9 @@ fn report_repo(
         })
         .unwrap_or_default();
     let gaps_total = gaps.values().sum();
-    let unchecked = check
+    let unchecked = summary
         .as_ref()
-        .map(|check| check.gaps.unchecked_kinds.clone())
+        .map(|summary| summary.unchecked_kinds.clone())
         .unwrap_or_default();
     let clangd = repo.clangd.as_ref();
     let clangd_state = clangd.map(|clangd| clangd.state.clone());
@@ -839,6 +863,17 @@ fn report_repo(
         stale: mirror.stale,
     });
     let mut next = Vec::new();
+    if let Some(previous) = &repo.previous {
+        next.push(format!(
+            "this is the previous result (read at {}): {}",
+            previous.read_at.as_deref().unwrap_or("never"),
+            if previous.reason == "job" {
+                "a job of this repository is running; ask again when it ends"
+            } else {
+                "the repository is being read again in the background; ask again shortly"
+            }
+        ));
+    }
     for step in &failed_steps {
         next.push(format!(
             "{} failed: {}",
@@ -1570,6 +1605,8 @@ mod tests {
             mirror: None,
             clangd: None,
             mirror_root: None,
+            read_at: None,
+            previous: None,
         };
         let (unit, profile, chosen) = choose_pattern(&repo, None).unwrap().unwrap();
         assert_eq!(

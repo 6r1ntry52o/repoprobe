@@ -12,8 +12,10 @@ pub mod mirror;
 pub mod model;
 pub mod prepare;
 mod process;
+pub mod refresh;
 pub mod status;
 pub mod storage;
+pub mod trace;
 pub mod workspace;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

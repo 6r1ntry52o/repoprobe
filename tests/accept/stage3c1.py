@@ -115,6 +115,8 @@ def main():
     env = dict(os.environ)
     env.update({
         "REPOPROBE_HOME": str(sb / "repoprobe-home"),
+        # The oracle compares the state now: a status waits for every repository (0.3.3).
+        "REPOPROBE_STATUS_WAIT": "0",
         "LAZYMSBUILD_STATE_DIR": str(sb / "lmb-state"),
         "LAZYMSBUILD_CONFIG_DIR": str(sb / "lmb-config"),
         "LAZYMSBUILD_CLANGD_CONFIG": str(sb / "clangd-config" / "config.yaml"),

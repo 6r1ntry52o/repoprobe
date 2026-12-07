@@ -50,6 +50,11 @@
       loading.setAttribute("role", "status");
       fragment.append(loading);
     }
+    if (state.notice) {
+      const notice = node("div", "notice previous", state.notice);
+      notice.setAttribute("role", "status");
+      fragment.append(notice);
+    }
     if (state.error) {
       const error = node("div", "notice error", state.error);
       error.setAttribute("role", "alert");

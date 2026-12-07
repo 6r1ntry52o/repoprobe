@@ -13,7 +13,7 @@ use crate::index::CheckResult;
 use crate::install::{Item, Options};
 use crate::model::{Policy, RepoSettings, RepoStatus};
 use crate::process::command;
-use crate::status::{check_pattern, repo_status};
+use crate::status::check_pattern;
 use crate::storage::*;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -211,7 +211,7 @@ impl Server {
         };
         let settings = resolve_repo(&self.root, &repo_arg)
             .map_err(|error| anyhow!("{error:#}\n{}", self.candidates()))?;
-        let status = repo_status(&self.root, &settings, false)?;
+        let status = crate::status::repo_status_now(&self.root, &settings)?;
         // "XX.sln Release|x64" in unit alone: the unit and the profile.
         let (unit_arg, profile_arg) = match (string(args, "unit"), string(args, "profile")) {
             (Some(unit), None) if unit.contains('|') && unit.contains(char::is_whitespace) => {
@@ -401,7 +401,13 @@ impl Server {
             Some(repo) => Some(resolve_repo(&self.root, &repo)?.id),
             None => None,
         };
-        let status = crate::status::build_status(&self.root, workspace.as_deref(), false)?;
+        // At most the wait (default 20 s, or REPOPROBE_STATUS_WAIT): a repository with a job, or
+        // not read in time, shows its previous result; this server goes on reading it and a later
+        // call has it.
+        let wait = crate::refresh::wait_from(args.get("wait_seconds").and_then(Value::as_u64));
+        let status =
+            crate::status::build_status_within(&self.root, workspace.as_deref(), false, wait)?
+                .status;
         let mut out = format!("repoprobe {} · root {}\n", crate::VERSION, status.root);
         let (clangds, sessions) = ai_clangds(&self.root);
         if clangds > 0 {
@@ -1095,6 +1101,17 @@ fn items_of(check: &CheckResult, kind: &str, repo: &Path) -> Vec<String> {
 
 fn repo_lines(repo: &RepoStatus) -> String {
     let mut out = format!("  {} — {}", name_of(&repo.path), repo.path);
+    if let Some(previous) = &repo.previous {
+        let why = if previous.reason == "job" {
+            "a job of this repository is queued or running; call status again after it"
+        } else {
+            "it is being read again in the background; call status again shortly"
+        };
+        match previous.read_at.as_deref() {
+            Some(at) => out.push_str(&format!(" · previous result (read at {at}): {why}")),
+            None => return format!("{out}\n    not read yet: {why}\n"),
+        }
+    }
     if let Some(error) = &repo.error {
         return format!("{out}\n    cannot read: {error}\n");
     }
@@ -1311,7 +1328,8 @@ fn tools() -> Value {
             "status",
             "The registered workspaces' repositories and patterns: database, index, gaps (complete or not), the mirror and the editor's clangd. Start here.",
             json!({ "workspace": { "type": "string", "description": "Only this .code-workspace." },
-                     "repository": { "type": "string", "description": REPO } }),
+                     "repository": { "type": "string", "description": REPO },
+                     "wait_seconds": { "type": "integer", "description": "How long to wait for repositories that must be read again (default 20): a repository with a job, or not read in time, shows its previous result." } }),
             &[]
         ),
         tool(

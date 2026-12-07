@@ -1247,6 +1247,25 @@ fn describe_progress(progress: &IndexProgress, elapsed: Duration) -> String {
     }
 }
 
+/// Where clangd reads a pattern: its database folder and the folder clangd starts in (for a
+/// repository that needs the mirror, the mirror's). The index job indexes the same place.
+pub fn reading_place(root: &Path, target: &Target) -> Result<(PathBuf, PathBuf)> {
+    let map = PathMap::of(root, target)?;
+    let database = target
+        .database
+        .clone()
+        .context("the pattern has no compilation database")?;
+    let folder = if map.mirrored() {
+        mirror_database_dir(root, &map, target, &database)?
+    } else {
+        database
+            .parent()
+            .context("database has no folder")?
+            .to_path_buf()
+    };
+    Ok((folder, map.search_root()))
+}
+
 /// The mirror's database of the pattern (mixenc keeps one per lazymsbuild configuration).
 fn mirror_database_dir(
     root: &Path,

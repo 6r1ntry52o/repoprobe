@@ -357,12 +357,24 @@ pub fn analyse(
     repo: &Path,
     translation_units: &[PathBuf],
     classify: impl Fn(&Path) -> String,
+    mirror_pairs: &[(PathBuf, PathBuf)],
 ) -> Result<Option<Analysis>> {
     let folder = database.parent().context("database has no parent")?;
     let index_dir = folder.join(".cache/clangd/index");
-    let (shards, unreadable_shards) = read_shards(&index_dir, cache_dir)?;
+    let (mut shards, unreadable_shards) = read_shards(&index_dir, cache_dir)?;
     if shards.is_empty() {
         return Ok(None);
+    }
+    // An index of the mirror names mirror paths: the layers speak of the originals, and a file's
+    // digest is of what clangd read (its mirror, where there is one).
+    let paths = MirrorPaths(mirror_pairs);
+    if !mirror_pairs.is_empty() {
+        for shard in &mut shards {
+            shard.path = paths.original(&shard.path);
+            for include in &mut shard.includes {
+                *include = paths.original(include);
+            }
+        }
     }
 
     let mut by_path: HashMap<String, IndexedFile> = HashMap::new();
@@ -488,13 +500,21 @@ pub fn analyse(
             continue;
         };
         // A file that cannot be read now (in use, no permission) is not known to match: stale.
-        let metadata = fs::metadata(path);
+        // A removed original is missing even while its mirror is still there.
+        let read = paths.read_from(path);
+        let metadata = fs::metadata(path).and_then(|metadata| {
+            if read.as_path() == path.as_path() {
+                Ok(metadata)
+            } else {
+                fs::metadata(&read)
+            }
+        });
         let (is_match, reason) = match metadata {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, Some("missing")),
             Err(_) => (false, Some("unreadable")),
             Ok(metadata) => {
                 if indexed.version == XXH3_VERSION {
-                    match cached_file_digest(path, &metadata, &mut digest_cache, &mut digest_dirty)
+                    match cached_file_digest(&read, &metadata, &mut digest_cache, &mut digest_dirty)
                     {
                         Ok(digest) => (digest == indexed.digest, Some("changed")),
                         Err(_) => (false, Some("unreadable")),
@@ -569,6 +589,52 @@ pub fn analyse(
         unindexed_files,
         unsavable_files,
     }))
+}
+
+/// (mirror, original) folder pairs, longest mirror first.
+struct MirrorPaths<'a>(&'a [(PathBuf, PathBuf)]);
+
+impl MirrorPaths<'_> {
+    fn original(&self, path: &Path) -> PathBuf {
+        for (mirror, source) in self.0 {
+            if let Ok(rest) = strip_folder(path, mirror) {
+                return source.join(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+
+    /// The file clangd read for an original: its mirror when it has one.
+    fn read_from(&self, original: &Path) -> PathBuf {
+        for (mirror, source) in self.0 {
+            if let Ok(rest) = strip_folder(original, source) {
+                let at = mirror.join(rest);
+                if at.is_file() {
+                    return at;
+                }
+            }
+        }
+        original.to_path_buf()
+    }
+}
+
+/// `path` relative to `folder`, comparing as Windows does (case and separators).
+fn strip_folder(path: &Path, folder: &Path) -> std::result::Result<PathBuf, ()> {
+    let key = path_key(path);
+    let folder_key = path_key(folder);
+    if key == folder_key {
+        return Ok(PathBuf::new());
+    }
+    let under = key.len() > folder_key.len()
+        && key.starts_with(&folder_key)
+        && matches!(key.as_bytes()[folder_key.len()], b'\\' | b'/');
+    if !under {
+        return Err(());
+    }
+    // The rest of the path as written (the key is lower-cased): skip the folder's components.
+    let shown = PathBuf::from(display_path(path));
+    let depth = PathBuf::from(display_path(folder)).components().count();
+    Ok(shown.components().skip(depth).collect())
 }
 
 /// The shards of one index folder and the number that could not be read (skipped, not fatal).
@@ -938,6 +1004,7 @@ mod tests {
             &repo,
             &[main.clone(), other.clone()],
             |_| "other".to_string(),
+            &[],
         )
         .unwrap()
         .unwrap();
@@ -1035,6 +1102,7 @@ mod tests {
                 }
                 .to_string()
             },
+            &[],
         )
         .unwrap()
         .unwrap();
@@ -1062,6 +1130,7 @@ mod tests {
             &repo,
             &[generated],
             |_| "other".to_string(),
+            &[],
         );
         assert!(analysis.unwrap().is_none());
     }
@@ -1085,6 +1154,7 @@ mod tests {
                 &repo,
                 std::slice::from_ref(&main),
                 |_| "other".to_string(),
+                &[],
             )
             .unwrap()
             .unwrap()
@@ -1121,6 +1191,7 @@ mod tests {
             &repo,
             std::slice::from_ref(&main),
             |_| "other".to_string(),
+            &[],
         )
         .unwrap()
         .unwrap();

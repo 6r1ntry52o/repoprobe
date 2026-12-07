@@ -3,7 +3,7 @@ use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use repoprobe::jobs;
 use repoprobe::model::Policy;
-use repoprobe::status::{build_status, delete_orphan, discover_units, find_orphans};
+use repoprobe::status::{delete_orphan, discover_units, find_orphans};
 use repoprobe::storage::*;
 use repoprobe::workspace::{move_repo_setting, parse_workspace};
 use std::path::{Path, PathBuf};
@@ -72,6 +72,13 @@ enum Command {
     /// Run a queued job (internal).
     #[command(hide = true)]
     JobWorker { job_id: String },
+    /// Read repositories a status left half read (internal).
+    #[command(hide = true)]
+    RefreshRepos {
+        #[arg(long)]
+        after: Option<u32>,
+        ids: Vec<String>,
+    },
     /// List orphaned repository data.
     Orphans {
         #[arg(long, value_name = "ID")]
@@ -159,8 +166,14 @@ struct StatusArgs {
     workspace: Option<PathBuf>,
     #[arg(long)]
     json: bool,
+    /// Read every repository again from scratch (waits as long as it takes).
     #[arg(long)]
     refresh: bool,
+    /// Seconds to wait for repositories that must be read again (default 20, or
+    /// REPOPROBE_STATUS_WAIT; 0 = as long as it takes). A repository with a job, or not read in
+    /// time, shows its previous result ("previous") and is read again in the background.
+    #[arg(long, value_name = "SECONDS")]
+    wait_seconds: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -369,6 +382,9 @@ fn run(cli: Cli) -> Result<()> {
         Command::Mcp => repoprobe::mcp::serve(&root),
         Command::Jobs(args) => jobs_command(&root, args),
         Command::Cancel(args) => cancel_command(&root, args),
+        Command::RefreshRepos { after, ids } => {
+            repoprobe::refresh::refresh_repos(&root, after, &ids)
+        }
         Command::JobWorker { job_id } => {
             let cancelled = jobs::run_worker(&root, &job_id)?;
             if cancelled {
@@ -911,11 +927,20 @@ fn ack_command(root: &Path, repo: &str) -> Result<()> {
 
 fn status_command(root: &Path, args: StatusArgs) -> Result<()> {
     let workspace = args.workspace.as_deref().map(absolute).transpose()?;
-    let status = build_status(root, workspace.as_deref(), args.refresh)?;
+    let wait = if args.refresh && args.wait_seconds.is_none() {
+        None
+    } else {
+        repoprobe::refresh::wait_from(args.wait_seconds)
+    };
+    let read =
+        repoprobe::status::build_status_within(root, workspace.as_deref(), args.refresh, wait)?;
+    let status = read.status;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&status)?);
+        repoprobe::refresh::continue_reading(root, &read.abandoned);
         return Ok(());
     }
+    repoprobe::refresh::continue_reading(root, &read.abandoned);
     println!("root\t{}", status.root);
     for workspace in status.workspaces {
         println!("\nworkspace\t{}\t{}", workspace.name, workspace.file);
@@ -925,6 +950,17 @@ fn status_command(root: &Path, args: StatusArgs) -> Result<()> {
     }
     for repo in status.repos {
         println!("\n{}\t{}\t{}", repo.id, repo.kind, repo.path);
+        if let Some(previous) = &repo.previous {
+            println!(
+                "  previous\t{} (read at {})",
+                if previous.reason == "job" {
+                    "a job is running: the result before it"
+                } else {
+                    "being read again in the background: the last result"
+                },
+                previous.read_at.as_deref().unwrap_or("never")
+            );
+        }
         if let Some(error) = repo.error {
             println!("  error\t{error}");
         }

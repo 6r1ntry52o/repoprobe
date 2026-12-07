@@ -174,6 +174,16 @@ export interface RepoStatus {
   units: UnitStatus[];
   mirror?: MirrorSummary | null;
   clangd?: ClangdDatabaseSummary | null;
+  read_at?: string | null;
+  /** The status shows the previous result: `job` (a job of it runs) or `reading` (read again in the background). */
+  previous?: { reason: string; read_at: string | null } | null;
+}
+
+/** The repositories whose previous result the status shows, by reason. */
+export function previousRepos(status: Status): { job: string[]; reading: string[] } {
+  const name = (repo: RepoStatus): string => repo.path.split(/[\\/]/).filter(Boolean).pop() ?? repo.id;
+  const of = (reason: string): string[] => status.repos.filter((repo) => repo.previous?.reason === reason).map(name);
+  return { job: of("job"), reading: of("reading") };
 }
 
 export interface WorkspaceFolder {

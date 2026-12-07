@@ -126,7 +126,13 @@ opens, and a database or build job that a person asked for all run it in the bac
 plugin files; `hooks uninstall REPO` takes one repository's hooks out for good.
 
 `status --json` is the public machine-readable contract used by integrations. See
-[`docs/formats.md`](docs/formats.md).
+[`docs/formats.md`](docs/formats.md). It answers within `--wait-seconds` (default 20): a
+repository with a job, or not read again in time, shows its previous result (`previous`) and is
+read again in the background.
+
+For a repository that needs the mirror, the index job indexes the mirror's database of the
+pattern from the mirror's folder (where the editor's clangd through mixenc and the agents' clangd
+read), and the index layer reads that index, naming the originals.
 日本語の導入手順は [`docs/setup-ja.md`](docs/setup-ja.md) を参照してください。
 AI agents use the MCP server `repoprobe mcp` (registered by `repoprobe install` for Claude
 Code, Copilot CLI and VS Code), the extension's language model tools in VS Code, or the CLI and

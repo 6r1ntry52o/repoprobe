@@ -529,6 +529,75 @@ fn hash_optional_path(hasher: &mut sha2::Sha256, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The mirror root of a repository that has a mirror config (repoprobe writes one only when the
+/// repository needs the mirror): `<mirror>` of the config joined with the repository's folder name.
+pub fn mirror_repo_root(root: &Path, id: &str, repo: &Path) -> Option<PathBuf> {
+    let config = config_path(root, id);
+    if !config.is_file() {
+        return None;
+    }
+    fallback_mirror_root(&config, repo).map(PathBuf::from)
+}
+
+/// The mirror's database folder of a pattern: mixenc keeps one per configuration at
+/// `<mirror>\.mixenc\db\<solution stem>-<hash>\<profile>` (the editor's synced one and `profile-db`
+/// alike); the newest when two solutions share the stem.
+pub fn pattern_database_dir(mirror_repo: &Path, unit: &str, profile: &str) -> Option<PathBuf> {
+    let profile_dir = profile.replace('|', "_");
+    let stem: String = Path::new(unit)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(12)
+        .collect();
+    let base = mirror_repo.join(".mixenc").join("db");
+    let mut found: Vec<PathBuf> = fs::read_dir(&base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(&format!("{stem}-")))
+        })
+        .map(|path| path.join(&profile_dir))
+        .filter(|path| path.join("compile_commands.json").is_file())
+        .collect();
+    found.sort_by_key(|path| {
+        fs::metadata(path.join("compile_commands.json"))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    });
+    found.pop()
+}
+
+/// The (mirror, original) folder pairs of a repository's mirror (`.mixenc\repo.json`: the repository
+/// and the outside folders it reads), longest mirror first.
+pub fn mirror_pairs(mirror_repo: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let value: serde_json::Value =
+        read_json(&mirror_repo.join(".mixenc").join("repo.json")).unwrap_or_default();
+    let mut pairs: Vec<(PathBuf, PathBuf)> = value["roots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|root| {
+            Some((
+                PathBuf::from(root["mirror"].as_str()?),
+                PathBuf::from(root["source"].as_str()?),
+            ))
+        })
+        .collect();
+    if pairs.is_empty()
+        && let (Some(mirror), Some(source)) = (value["mirror"].as_str(), value["source"].as_str())
+    {
+        pairs.push((PathBuf::from(mirror), PathBuf::from(source)));
+    }
+    pairs.sort_by_key(|(mirror, _)| std::cmp::Reverse(mirror.as_os_str().len()));
+    pairs
+}
+
 pub(crate) fn fallback_mirror_root(config: &Path, repo: &Path) -> Option<String> {
     let value: serde_json::Value = read_json(config).ok()?;
     let root = value.get("mirror")?.as_str()?;

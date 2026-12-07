@@ -464,10 +464,10 @@ fn index_stale(
     database: &Path,
     root: &Path,
     repo: &str,
-    _unit: &str,
-    _profile: &str,
+    unit: &str,
+    profile: &str,
 ) -> Result<bool> {
-    crate::status::index_is_stale(database, &root.join("repos").join(repo).join("cache"))
+    crate::status::pattern_index_is_stale(root, repo, unit, profile, database)
 }
 
 pub fn spawn_worker(_root: &Path, id: &str) -> Result<()> {
@@ -827,6 +827,25 @@ fn is_first_for_repo(root: &Path, candidate: &Job) -> Result<bool> {
     }))
 }
 
+/// The repositories with a queued or running job.
+pub fn busy_repos(root: &Path) -> std::collections::BTreeSet<String> {
+    list_jobs(root, false)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|job| {
+            matches!(
+                job.state,
+                crate::model::JobState::Queued | crate::model::JobState::Running
+            )
+        })
+        .map(|job| job.repo)
+        .collect()
+}
+
+pub fn repo_busy(root: &Path, repo: &str) -> bool {
+    busy_repos(root).contains(repo)
+}
+
 pub fn list_jobs(root: &Path, all: bool) -> Result<Vec<Job>> {
     cleanup_old_jobs(root)?;
     let mut jobs = load_jobs(root, all)?;
@@ -1156,15 +1175,99 @@ fn execute_job(root: &Path, job: &Job) -> Result<Value> {
     }
 }
 
+/// The database clangd indexes for a job and the folder it starts in: the pattern's database in
+/// the repository, or — when the repository needs the mirror — the mirror's database of the
+/// pattern (mixenc writes it for a pattern the editor does not read) and the mirror's folder.
+fn index_reading_place(
+    root: &Path,
+    job: &Job,
+    target: &ResolvedTarget,
+) -> Result<(PathBuf, PathBuf)> {
+    let settings = crate::storage::resolve_setting(root, &job.repo)?;
+    let status = crate::status::repo_status_now(root, &settings)?;
+    let mirror_needed = status.mirror.as_ref().is_some_and(|mirror| mirror.needed);
+    if !mirror_needed {
+        return Ok((target.database.clone(), PathBuf::from(&job.repo_path)));
+    }
+    let active = status
+        .units
+        .iter()
+        .filter(|unit| unit.path.replace('\\', "/") == job.unit.replace('\\', "/"))
+        .flat_map(|unit| &unit.patterns)
+        .any(|pattern| pattern.profile == job.profile && pattern.active);
+    let analysis_target = crate::mcp::Target {
+        settings,
+        unit: job.unit.clone(),
+        profile: job.profile.clone(),
+        active,
+        database: Some(target.database.clone()),
+        indexed: false,
+        mirror_needed,
+    };
+    // Not mirrored yet: mirror first (indexing the originals would misread them).
+    let (folder, workdir) = match crate::analysis::reading_place(root, &analysis_target) {
+        Ok(place) => place,
+        Err(first) => {
+            append_log(
+                root,
+                &job.id,
+                &format!(
+                    "the repository needs the mirror and has none to index ({first:#}): mirroring first\n"
+                ),
+            )?;
+            update_job_progress(root, &mut job.clone(), "mirroring first".to_string())?;
+            execute_mirror_job(root, job).context("mirroring before the index failed")?;
+            crate::analysis::reading_place(root, &analysis_target)
+                .context("the mirror has no database of this pattern")?
+        }
+    };
+    // The editor's pattern: the mirror's database follows the pattern's only when mirrored again.
+    let modified = |path: &Path| {
+        fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    };
+    let mirror_database = folder.join("compile_commands.json");
+    if modified(&target.database) > modified(&mirror_database) {
+        append_log(
+            root,
+            &job.id,
+            "the pattern's database changed after the mirror's: mirroring first\n",
+        )?;
+        update_job_progress(root, &mut job.clone(), "mirroring first".to_string())?;
+        execute_mirror_job(root, job).context("mirroring before the index failed")?;
+        let (folder, workdir) = crate::analysis::reading_place(root, &analysis_target)?;
+        return Ok((folder.join("compile_commands.json"), workdir));
+    }
+    Ok((mirror_database, workdir))
+}
+
 fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
     let target = resolve_target(root, &job.repo, &job.unit, &job.profile)?;
     if !target.database_exists || target.database_entries == 0 {
         bail!("the pattern has no compilation database (the database job failed or was cancelled)");
     }
-    let database_modified_ns = system_time_ns(fs::metadata(&target.database)?.modified()?);
-    let database_folder = target.database.parent().context("database has no parent")?;
+    // Where clangd reads the pattern: for a repository that needs the mirror, the mirror's
+    // database of the pattern and the mirror's folder (12-07: the job gave clangd the originals,
+    // so the index was of files clangd misreads and was not where the editor's clangd reads).
+    let (database, workdir) = index_reading_place(root, job, &target)?;
+    let database_modified_ns = system_time_ns(fs::metadata(&database)?.modified()?);
+    let source_database_modified_ns = (database != target.database)
+        .then(|| fs::metadata(&target.database).and_then(|metadata| metadata.modified()))
+        .transpose()?
+        .map(system_time_ns);
+    let database_folder = database.parent().context("database has no parent")?;
     let clangd = find_clangd(root)?
         .context("clangd was not found; configure settings.clangd or REPOPROBE_CLANGD")?;
+    append_log(
+        root,
+        &job.id,
+        &format!(
+            "index {} in {}\n",
+            display_path(&database),
+            display_path(&workdir)
+        ),
+    )?;
     // Until this job succeeds the index is not this database's: a cancelled or failed run leaves
     // partial shards that must read as stale, not as an index the editor's clangd built.
     let marker_path = database_folder.join(".cache/clangd/repoprobe-index.json");
@@ -1173,6 +1276,7 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
         &IndexMarker {
             format_version: FORMAT_VERSION,
             database_modified_ns: 0,
+            source_database_modified_ns: None,
             finished_at: String::new(),
             files: 0,
             clangd: IndexMarkerClangd {
@@ -1181,9 +1285,8 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
             },
         },
     )?;
-    let database: Vec<Value> =
-        read_json(&target.database).context("cannot read compile_commands.json")?;
-    let source = database
+    let entries: Vec<Value> = read_json(&database).context("cannot read compile_commands.json")?;
+    let source = entries
         .iter()
         .filter_map(|entry| {
             entry
@@ -1221,7 +1324,7 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
                     .max(1)
             ),
         ])
-        .current_dir(&job.repo_path)
+        .current_dir(&workdir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1264,7 +1367,7 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
             line.clear();
         }
     });
-    let root_uri = file_uri(Path::new(&job.repo_path));
+    let root_uri = file_uri(&workdir);
     write_message(
         &mut stdin,
         &json!({
@@ -1434,6 +1537,7 @@ fn execute_index_job(root: &Path, job: &Job) -> Result<Value> {
         &IndexMarker {
             format_version: FORMAT_VERSION,
             database_modified_ns,
+            source_database_modified_ns,
             finished_at,
             files,
             clangd: IndexMarkerClangd {

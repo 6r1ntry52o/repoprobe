@@ -161,7 +161,85 @@ struct PatternContext<'a> {
     cache_dir: &'a Path,
     idl_stems: &'a BTreeSet<String>,
     prepared_layers: &'a BTreeMap<String, PreparedLayer>,
+    /// The mirror root when the repository has a mirror config (its patterns' index is beside the
+    /// mirror's database once there is one).
+    mirror_repo: Option<&'a Path>,
     refresh: bool,
+}
+
+/// Where a pattern's index is: beside the database clangd reads. For a repository whose mirror
+/// holds this pattern's database, the mirror's (the editor's clangd through mixenc, the agents'
+/// clangd and the index job all read it there; its shards name mirror paths, `pairs` maps them).
+pub(crate) struct IndexPlace {
+    pub database: PathBuf,
+    /// (mirror, original) folder pairs; empty when the index is beside the original database.
+    pub pairs: Vec<(PathBuf, PathBuf)>,
+    /// The pattern's database in lazymsbuild when `database` is the mirror's.
+    pub source: Option<PathBuf>,
+}
+
+/// The index summary at its place: an index of the mirror's database is also stale when the
+/// pattern's database changed after it (the mirror's follows it only when mirrored again).
+pub(crate) fn summarize_index_at(
+    place: &IndexPlace,
+    cache_dir: &Path,
+) -> Result<Option<IndexSummary>> {
+    let mut summary = summarize_index(&place.database, cache_dir)?;
+    if let (Some(summary), Some(source)) = (summary.as_mut(), place.source.as_ref()) {
+        let marker: Option<IndexMarker> = read_json(
+            &place
+                .database
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(".cache/clangd/repoprobe-index.json"),
+        )
+        .ok();
+        let made_from = marker.and_then(|marker| marker.source_database_modified_ns);
+        if made_from.is_some_and(|made_from| made_from != metadata_modified_ns(source)) {
+            summary.state = "stale".to_string();
+        }
+    }
+    Ok(summary)
+}
+
+pub(crate) fn index_place(
+    mirror_repo: Option<&Path>,
+    unit: &str,
+    profile: &str,
+    database: &Path,
+) -> IndexPlace {
+    if let Some(mirror_repo) = mirror_repo
+        && let Some(folder) = crate::mirror::pattern_database_dir(mirror_repo, unit, profile)
+    {
+        return IndexPlace {
+            database: folder.join("compile_commands.json"),
+            pairs: crate::mirror::mirror_pairs(mirror_repo),
+            source: Some(database.to_path_buf()),
+        };
+    }
+    IndexPlace {
+        database: database.to_path_buf(),
+        pairs: Vec::new(),
+        source: None,
+    }
+}
+
+/// Whether a pattern's index (wherever it is: see `index_place`) is missing or stale.
+pub(crate) fn pattern_index_is_stale(
+    root: &Path,
+    repo_id: &str,
+    unit: &str,
+    profile: &str,
+    database: &Path,
+) -> Result<bool> {
+    let settings = resolve_setting(root, repo_id)?;
+    let mirror_repo =
+        crate::mirror::mirror_repo_root(root, &settings.id, Path::new(&settings.path));
+    let place = index_place(mirror_repo.as_deref(), unit, profile, database);
+    Ok(
+        summarize_index_at(&place, &root.join("repos").join(&settings.id).join("cache"))?
+            .is_none_or(|summary| summary.state == "stale"),
+    )
 }
 
 static DATABASE_CACHE_LOCK: Mutex<()> = Mutex::new(());
@@ -286,6 +364,26 @@ pub fn workspace_statuses(
 }
 
 pub fn build_status(root: &Path, workspace: Option<&Path>, refresh: bool) -> Result<Status> {
+    build_status_within(root, workspace, refresh, None).map(|read| read.status)
+}
+
+/// A status and the repositories this process left half read when its wait ran out (their
+/// previous result is in the status; the caller hands them to `crate::refresh::continue_reading`).
+pub struct StatusRead {
+    pub status: Status,
+    pub abandoned: Vec<String>,
+}
+
+/// The status, waiting at most `wait` for repositories that must be read again (`None`: as long as
+/// it takes). With a wait, a repository with a queued or running job, one another repoprobe is
+/// reading, and one not read in time show their previous result (`previous` on the repository).
+pub fn build_status_within(
+    root: &Path,
+    workspace: Option<&Path>,
+    refresh: bool,
+    wait: Option<std::time::Duration>,
+) -> Result<StatusRead> {
+    let _span = crate::trace::span(|| "status".to_string());
     let settings = all_repo_settings(root)?;
     let workspaces = workspace_statuses(root, workspace, &settings)?;
     let workspace_ids: BTreeSet<_> = if workspace.is_some() {
@@ -301,61 +399,157 @@ pub fn build_status(root: &Path, workspace: Option<&Path>, refresh: bool) -> Res
             .filter_map(|folder| folder.repo.clone())
             .collect()
     };
-    let mut repos = settings
-        .par_iter()
+    let targets: Vec<RepoSettings> = settings
+        .iter()
         .filter(|setting| workspace_ids.contains(&setting.id))
-        .map(|setting| status_repo(root, setting, &settings, refresh))
-        .collect::<Result<Vec<_>>>()?;
-    repos.sort_by(|a, b| a.id.cmp(&b.id));
+        .cloned()
+        .collect();
     let clangd = crate::jobs::find_clangd(root)?;
-    for repo in &mut repos {
-        let mirror_config = repo
-            .mirror
-            .as_ref()
-            .and_then(|mirror| mirror.config.as_deref())
-            .map(PathBuf::from);
-        if repo.mirror_root.is_none()
-            && let Some(config) = mirror_config
-        {
-            repo.mirror_root = crate::mirror::fallback_mirror_root(&config, Path::new(&repo.path))
-                .map(PathBuf::from);
-        }
-        // A broken workspace file or an unreadable database must not stop the whole status.
-        let checked =
-            crate::clangd_database::check_repository(root, repo, &workspaces, clangd.as_ref())
-                .unwrap_or_else(|error| crate::model::ClangdDatabaseStatus {
-                    state: "unknown".to_string(),
-                    reason: Some(format!("check_failed: {error:#}")),
-                    ..Default::default()
-                });
-        repo.clangd = Some(checked);
-        crate::clangd_database::apply_gap(repo);
-    }
-    for repo in &repos {
-        if let Err(error) = write_json_atomic(
-            &root.join("repos").join(&repo.id).join("manifest.json"),
-            repo,
-        ) {
-            eprintln!("warning: cannot write manifest for {}: {error}", repo.id);
-        }
-    }
+    let (mut repos, abandoned) = match wait {
+        None => (
+            targets
+                .par_iter()
+                .map(|setting| {
+                    read_repo(
+                        root,
+                        setting,
+                        &settings,
+                        &workspaces,
+                        clangd.as_ref(),
+                        refresh,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Vec::new(),
+        ),
+        Some(wait) => crate::refresh::read_within(
+            root,
+            &targets,
+            &settings,
+            &workspaces,
+            clangd.as_ref(),
+            refresh,
+            wait,
+        )?,
+    };
+    repos.sort_by(|a, b| a.id.cmp(&b.id));
     let executable = lazymsbuild_executable();
-    Ok(Status {
-        format_version: FORMAT_VERSION,
-        root: display_path(&absolute(root)?),
-        generated_at: now_rfc3339(),
-        parts: Parts {
-            lazymsbuild: LazymsbuildPart {
-                path: display_path(&executable_path(&executable)),
-                version: lazymsbuild_version(),
+    Ok(StatusRead {
+        status: Status {
+            format_version: FORMAT_VERSION,
+            root: display_path(&absolute(root)?),
+            generated_at: now_rfc3339(),
+            parts: Parts {
+                lazymsbuild: LazymsbuildPart {
+                    path: display_path(&executable_path(&executable)),
+                    version: lazymsbuild_version(),
+                },
+                clangd,
             },
-            clangd,
+            workspaces,
+            repos,
+            orphans: find_orphans(root)?,
+            jobs: crate::jobs::list_jobs(root, false)?,
         },
-        workspaces,
-        repos,
-        orphans: find_orphans(root)?,
-        jobs: crate::jobs::list_jobs(root, false)?,
+        abandoned,
     })
+}
+
+/// Reads one repository again (its ledger, then which database the editor's clangd reads) and
+/// keeps the result as its manifest, the previous result of later statuses.
+pub(crate) fn read_repo(
+    root: &Path,
+    setting: &RepoSettings,
+    all_settings: &[RepoSettings],
+    workspaces: &[WorkspaceStatus],
+    clangd: Option<&crate::model::ClangdPart>,
+    refresh: bool,
+) -> Result<RepoStatus> {
+    let _span = crate::trace::span(|| format!("repo {}", setting.id));
+    let mut repo = status_repo(root, setting, all_settings, refresh)?;
+    let mirror_config = repo
+        .mirror
+        .as_ref()
+        .and_then(|mirror| mirror.config.as_deref())
+        .map(PathBuf::from);
+    if repo.mirror_root.is_none()
+        && let Some(config) = mirror_config
+    {
+        repo.mirror_root =
+            crate::mirror::fallback_mirror_root(&config, Path::new(&repo.path)).map(PathBuf::from);
+    }
+    {
+        // A broken workspace file or an unreadable database must not stop the whole status.
+        let _span = crate::trace::span(|| format!("  {} clangd database", repo.id));
+        let checked = crate::clangd_database::check_repository(root, &mut repo, workspaces, clangd)
+            .unwrap_or_else(|error| crate::model::ClangdDatabaseStatus {
+                state: "unknown".to_string(),
+                reason: Some(format!("check_failed: {error:#}")),
+                ..Default::default()
+            });
+        repo.clangd = Some(checked);
+    }
+    crate::clangd_database::apply_gap(&mut repo);
+    repo.read_at = Some(now_rfc3339());
+    repo.previous = None;
+    if let Err(error) = write_json_atomic(&manifest_path(root, &repo.id), &repo) {
+        eprintln!("warning: cannot write manifest for {}: {error}", repo.id);
+    }
+    Ok(repo)
+}
+
+fn manifest_path(root: &Path, id: &str) -> PathBuf {
+    root.join("repos").join(id).join("manifest.json")
+}
+
+/// The repository's last complete result (its manifest), if it was ever read.
+pub(crate) fn previous_repo(root: &Path, id: &str) -> Option<RepoStatus> {
+    let path = manifest_path(root, id);
+    let mut repo: RepoStatus = read_json(&path).ok()?;
+    if repo.id != id {
+        return None;
+    }
+    if repo.read_at.is_none() {
+        // Manifests before 0.3.3 have no time: the file's.
+        repo.read_at = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .map(system_time_rfc3339);
+    }
+    Some(repo)
+}
+
+/// The previous result with the editor's pattern (▶) as lazymsbuild says now: a switch must show
+/// while the jobs it queued run. Left as it was when lazymsbuild cannot say.
+pub(crate) fn previous_with_active(
+    root: &Path,
+    setting: &RepoSettings,
+    mut previous: RepoStatus,
+) -> RepoStatus {
+    let path = PathBuf::from(&setting.path);
+    if let Ok(discovered) = discover_files(&path)
+        && let Ok(lazy) = lazy_status(root, &path, setting, &discovered.files, false)
+    {
+        refresh_active_patterns(&mut previous, &lazy, &path);
+    }
+    previous
+}
+
+/// One repository for a question (check, the agents' tools): while a job of it is queued or
+/// running, its previous result (the job changes its files until it ends; reading them again
+/// each time would only repeat work), otherwise read now.
+pub fn repo_status_now(root: &Path, settings: &RepoSettings) -> Result<RepoStatus> {
+    if crate::jobs::repo_busy(root, &settings.id)
+        && let Some(previous) = previous_repo(root, &settings.id)
+    {
+        let mut repo = previous_with_active(root, settings, previous);
+        repo.previous = Some(PreviousResult {
+            reason: "job".to_string(),
+            read_at: repo.read_at.clone(),
+        });
+        return Ok(repo);
+    }
+    repo_status(root, settings, false)
 }
 
 pub fn discover_units(
@@ -381,7 +575,7 @@ pub fn check_pattern(
 ) -> Result<crate::index::CheckResult> {
     let settings = resolve_setting(root, repository)?;
     let unit_name = unit.replace('\\', "/");
-    let units = discover_units(root, &settings, false)?;
+    let units = repo_status_now(root, &settings)?.units;
     let pattern = units
         .iter()
         .find(|candidate| candidate.path.replace('\\', "/") == unit_name)
@@ -423,8 +617,11 @@ pub fn check_pattern(
         let cache_dir = root.join("repos").join(&settings.id).join("cache");
         let translation_units =
             database_translation_units(&database_path, Path::new(&settings.path))?;
+        let mirror_repo =
+            crate::mirror::mirror_repo_root(root, &settings.id, Path::new(&settings.path));
+        let place = index_place(mirror_repo.as_deref(), &unit_name, profile, &database_path);
         let analysis = crate::index::analyse(
-            &database_path,
+            &place.database,
             &cache_dir,
             Path::new(&settings.path),
             &translation_units,
@@ -437,6 +634,7 @@ pub fn check_pattern(
                     &sdk_env,
                 )
             },
+            &place.pairs,
         )?;
         let gaps = crate::index::gaps(
             true,
@@ -570,7 +768,7 @@ pub fn check_pattern(
 pub fn check_repository(root: &Path, repository: &str) -> Result<crate::index::RepoCheckResult> {
     let settings = resolve_setting(root, repository)?;
     let all_settings = all_repo_settings(root)?;
-    let status = status_repo(root, &settings, &all_settings, false)?;
+    let status = repo_status_now(root, &settings)?;
     let cache_dir = root.join("repos").join(&settings.id).join("cache");
     if let Ok(cache) = read_json::<ShortCheckCache>(&cache_dir.join("short-check.json"))
         && let Some(result) = cache.repository
@@ -1092,8 +1290,10 @@ fn compute_pattern(
         cache_dir,
         idl_stems,
         prepared_layers,
+        mirror_repo,
         refresh,
     } = context;
+    let _span = crate::trace::span(|| format!("    pattern {relative}|{}", profile.profile));
     let (policy, reason) = effective_policy(settings, relative, Some(&profile.profile));
     let database_path = Path::new(&profile.folder).join("compile_commands.json");
     let prepared = prepared_layers.get(&display_path(&database_path));
@@ -1138,7 +1338,8 @@ fn compute_pattern(
         .builds
         .get(&format!("{relative}|{}", profile.profile))
         .cloned();
-    let mut index = summarize_index(&database_path, cache_dir)?;
+    let place = index_place(mirror_repo, relative, &profile.profile, &database_path);
+    let mut index = summarize_index_at(&place, cache_dir)?;
     let mut index_analysis = None;
     if let Some(summary) = index.as_mut()
         && pattern_files.is_some()
@@ -1155,11 +1356,12 @@ fn compute_pattern(
         );
         let analysis = translation_units.and_then(|translation_units| {
             crate::index::analyse(
-                &database_path,
+                &place.database,
                 cache_dir,
                 repo,
                 &translation_units,
                 |file| classify_outside_with_sdk(file, repo, all_settings, global, &sdk_env),
+                &place.pairs,
             )
         });
         let analysis = match analysis {
@@ -1322,13 +1524,20 @@ fn status_repo(
     refresh: bool,
 ) -> Result<RepoStatus> {
     let path = PathBuf::from(&settings.path);
-    let discovered = discover_files(&path)?;
+    let id = &settings.id;
+    let discovered = {
+        let _span = crate::trace::span(|| format!("  {id} discover files"));
+        discover_files(&path)?
+    };
     let mut error = discovered.error.clone();
     let cache_dir = root.join("repos").join(&settings.id).join("cache");
     fs::create_dir_all(&cache_dir)?;
     let skip_globs = SkipGlobs::new(&settings.skip_folders)?;
-    let (classes, skipped_bytes) =
-        classify_files(&path, &discovered.files, &skip_globs, &cache_dir, refresh)?;
+    let (classes, skipped_bytes) = {
+        let _span =
+            crate::trace::span(|| format!("  {id} classify {} files", discovered.files.len()));
+        classify_files(&path, &discovered.files, &skip_globs, &cache_dir, refresh)?
+    };
     let mut files = FileCounts {
         all: discovered.files.len(),
         cpp: 0,
@@ -1365,6 +1574,7 @@ fn status_repo(
             }
         }
     }
+    let lazy_span = crate::trace::span(|| format!("  {id} lazymsbuild status"));
     let lazy = if unit_paths.is_empty() {
         None
     } else {
@@ -1376,6 +1586,8 @@ fn status_repo(
             }
         }
     };
+    drop(lazy_span);
+    let checks_span = crate::trace::span(|| format!("  {id} lazymsbuild check"));
     let (check_reports, failed_checks) = match &lazy {
         Some(status) => lazy_checks(
             root,
@@ -1388,6 +1600,8 @@ fn status_repo(
         ),
         None => (BTreeMap::new(), BTreeSet::new()),
     };
+    drop(checks_span);
+    let key_span = crate::trace::span(|| format!("  {id} short check key"));
     let short_cache_file = cache_dir.join("short-check.json");
     let old_short_cache: ShortCheckCache = read_json(&short_cache_file).unwrap_or_default();
     let global = global_settings(root)?;
@@ -1401,6 +1615,7 @@ fn status_repo(
         &cache_dir,
         &crate::mirror::config_path(root, &settings.id),
     );
+    drop(key_span);
     if !refresh
         && !short_key.is_empty()
         && old_short_cache.key == short_key
@@ -1431,7 +1646,13 @@ fn status_repo(
                 .map(str::to_ascii_lowercase)
         })
         .collect::<BTreeSet<_>>();
-    let prepared_layers = prepare_layer_scans(lazy.as_ref(), &path, settings, &global, &cache_dir)?;
+    crate::trace::note(|| format!("  {id} short check key changed: recompute"));
+    let mirror_repo = crate::mirror::mirror_repo_root(root, &settings.id, &path);
+    let prepared_layers = {
+        let _span = crate::trace::span(|| format!("  {id} prepare layer scans"));
+        prepare_layer_scans(lazy.as_ref(), &path, settings, &global, &cache_dir)?
+    };
+    let patterns_span = crate::trace::span(|| format!("  {id} patterns"));
     let mut units = Vec::new();
     let mut repository_analysed_files = BTreeSet::new();
     let mut mirror_inputs = BTreeMap::new();
@@ -1478,6 +1699,7 @@ fn status_repo(
                             cache_dir: &cache_dir,
                             idl_stems: &idl_stems,
                             prepared_layers: &prepared_layers,
+                            mirror_repo: mirror_repo.as_deref(),
                             refresh,
                         },
                     )
@@ -1508,6 +1730,8 @@ fn status_repo(
         }
     }
 
+    drop(patterns_span);
+    let _mirror_span = crate::trace::span(|| format!("  {id} mirror layer"));
     let mut mirror_candidates = classes
         .iter()
         .filter(|(file, class)| {
@@ -1614,6 +1838,8 @@ fn status_repo(
         mirror: Some(mirror_state.summary),
         clangd: None,
         mirror_root: mirror_state.mirror_root,
+        read_at: None,
+        previous: None,
     };
     let repository = assignment_to_repository_check(&status, &assignment, &settings.id);
     let dependencies: ShortCheckDependencies = short_dependencies.into();
@@ -1999,15 +2225,28 @@ fn short_check_key(
                 .join("builds.json"),
         )?;
         if let Some(lazy) = lazy {
-            for profile in lazy
-                .solutions
-                .iter()
-                .flat_map(|solution| solution.profiles.iter())
-            {
+            let mirror_repo = mixenc_config
+                .is_file()
+                .then(|| crate::mirror::fallback_mirror_root(mixenc_config, repo))
+                .flatten()
+                .map(PathBuf::from);
+            for (solution, profile) in lazy.solutions.iter().flat_map(|solution| {
+                solution
+                    .profiles
+                    .iter()
+                    .map(move |profile| (solution, profile))
+            }) {
                 let database = Path::new(&profile.folder).join("compile_commands.json");
                 hasher.update(display_path(&database));
                 hash_optional_file_fingerprint(&mut hasher, &database)?;
-                if let Some(summary) = summarize_index(&database, cache_dir)? {
+                let unit = if path_under(Path::new(&solution.path), repo) {
+                    slash_relative(repo, Path::new(&solution.path))
+                } else {
+                    solution.path.clone()
+                };
+                let place = index_place(mirror_repo.as_deref(), &unit, &profile.profile, &database);
+                hasher.update(display_path(&place.database));
+                if let Some(summary) = summarize_index_at(&place, cache_dir)? {
                     hasher.update(summary.files.to_le_bytes());
                     hasher.update(summary.at);
                     hasher.update(summary.state);
@@ -2016,7 +2255,8 @@ fn short_check_key(
                 }
                 hasher.update(
                     metadata_modified_ns(
-                        &database
+                        &place
+                            .database
                             .parent()
                             .unwrap_or(Path::new("."))
                             .join(".cache/clangd/repoprobe-index.json"),
@@ -3146,6 +3386,7 @@ fn summarize_index(database: &Path, cache_dir: &Path) -> Result<Option<IndexSumm
     }))
 }
 
+#[cfg(test)]
 pub(crate) fn index_is_stale(database: &Path, cache_dir: &Path) -> Result<bool> {
     Ok(summarize_index(database, cache_dir)?.is_none_or(|summary| summary.state == "stale"))
 }
@@ -3557,6 +3798,7 @@ mod tests {
         let marker = IndexMarker {
             format_version: FORMAT_VERSION,
             database_modified_ns: modified,
+            source_database_modified_ns: None,
             finished_at: now_rfc3339(),
             files: 1,
             clangd: IndexMarkerClangd {
@@ -4021,6 +4263,8 @@ mod tests {
             mirror: None,
             clangd: None,
             mirror_root: None,
+            read_at: None,
+            previous: None,
         };
         // The person switched to Release|x64 since the cache was written.
         let lazy = LazyStatus {
