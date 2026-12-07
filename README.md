@@ -137,7 +137,7 @@ opens, and a database or build job that a person asked for all run it in the bac
 `files` lists the files behind the mirror's counts in `status` (the screen opens the same list
 from each count). `readings` puts the lines that read differently side by side; `reading` records
 a reading in mixenc's overrides (`estimate` accepts each file's estimate) with its reason in
-`settingseadings.log`; `extra` mirrors files git does not list. Each change starts `fix` in
+`settings\readings.log`; `extra` mirrors files git does not list. Each change starts `fix` in
 the background, so the mirror and the index follow.
 `install` puts in the hooks of every registered repository, the agent skill
 (`skills/repoprobe/SKILL.md` into `~/.claude/skills` and `~/.copilot/skills`) and the Neovim
