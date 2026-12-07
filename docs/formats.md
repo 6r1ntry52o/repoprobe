@@ -537,9 +537,16 @@ are atomic. A job has this public shape:
   "progress":{"percentage":null,"done":null,"total":null,"message":"building"},
   "result":null,
   "error":null,
-  "log":"D:\\repoprobe\\run\\jobs\\20261205-221530-a1b2.log"
+  "log":"D:\\repoprobe\\run\\jobs\\20261205-221530-a1b2.log",
+  "live_log":"C:\\Users\\me\\AppData\\Local\\lazymsbuild\\sample-1a2b3c4d\\logs\\20261205-221530.log"
 }
 ```
+
+`live_log` (0.3.4) is the log a database or build job's lazymsbuild writes as the run goes
+(the job's own `log` gets lazymsbuild's output only when it ends). It is absent until the run
+has started writing (repoprobe looks for it four times a second until then), and for index and
+mirror jobs (an index job's own `log` gets clangd's lines as they come). The VS Code screen
+follows it, or the job's own `log`, in a terminal.
 
 Terminal states are `succeeded`, `failed`, and `cancelled`. Database/build results contain
 `state`, `exit_code`, `errors`, `warnings`, optional `entries`, up to five `notes`,

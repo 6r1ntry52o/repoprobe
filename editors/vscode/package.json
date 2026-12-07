@@ -2,7 +2,7 @@
   "name": "repoprobe",
   "displayName": "%extension.displayName%",
   "description": "%extension.description%",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "publisher": "6r1ntry52o",
   "license": "MIT OR Apache-2.0",
   "engines": {
@@ -74,6 +74,12 @@
         "command": "repoprobe.cancelJob",
         "title": "%command.cancelJob%",
         "category": "repoprobe"
+      },
+      {
+        "command": "repoprobe.followJobLog",
+        "title": "%command.followJobLog%",
+        "category": "repoprobe",
+        "icon": "$(output)"
       }
     ],
     "viewsContainers": {

@@ -18,6 +18,10 @@ async function main() {
       "        print!(\"{}\", env::var(\"REPOPROBE_STUB_JSON\").expect(\"REPOPROBE_STUB_JSON\"));",
       "        return;",
       "    }",
+      "    if args.get(1).map(String::as_str) == Some(\"jobs\") {",
+      "        print!(\"{}\", env::var(\"REPOPROBE_STUB_JOBS\").unwrap_or_else(|_| \"[]\".to_string()));",
+      "        return;",
+      "    }",
       "    if args.get(1).map(String::as_str) == Some(\"prepare\") && args.iter().any(|arg| arg == \"--json\") {",
       "        eprintln!(\"prepare: checking\");",
       "        print!(\"{}\", env::var(\"REPOPROBE_STUB_PREPARE\").expect(\"REPOPROBE_STUB_PREPARE\"));",
@@ -30,6 +34,15 @@ async function main() {
     execFileSync("rustc", [source, "-o", executable], { cwd: temporary, stdio: "inherit" });
     const json = readFileSync(resolve(__dirname, "fixtures", "status.json"), "utf8");
     const prepare = readFileSync(resolve(__dirname, "fixtures", "prepare.json"), "utf8");
+    // A running build whose lazymsbuild writes a log: the extension follows it in a terminal.
+    const liveLog = resolve(temporary, "build.log");
+    writeFileSync(liveLog, "1>Build started\n", "utf8");
+    const jobs = JSON.stringify([{
+      format_version: 1, id: "smoke-build", kind: "build", repo: "App-1a2b3c", unit: "App.sln", profile: "Debug|x64",
+      state: "running", created_at: "2026-12-07T10:00:00+09:00", started_at: "2026-12-07T10:00:01+09:00",
+      finished_at: null, progress: { percentage: null, message: "1>Build started" }, result: null, error: null,
+      log: resolve(temporary, "job.log"), live_log: liveLog
+    }]);
     const vscodeExecutablePath = await downloadAndUnzipVSCode("1.100.0");
     await runTests({
       vscodeExecutablePath,
@@ -40,7 +53,8 @@ async function main() {
         ...process.env,
         REPOPROBE_STUB: executable,
         REPOPROBE_STUB_JSON: json,
-        REPOPROBE_STUB_PREPARE: prepare
+        REPOPROBE_STUB_PREPARE: prepare,
+        REPOPROBE_STUB_JOBS: jobs
       }
     });
   } finally {

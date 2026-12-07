@@ -79,6 +79,8 @@ export interface Job {
   result?: Record<string, unknown> | null;
   error?: string | null;
   log?: string | null;
+  /** The log a running database or build job's lazymsbuild is writing (repoprobe 0.3.4). */
+  live_log?: string | null;
 }
 
 export interface PatternStatus {
@@ -179,11 +181,18 @@ export interface RepoStatus {
   previous?: { reason: string; read_at: string | null } | null;
 }
 
-/** The repositories whose previous result the status shows, by reason. */
-export function previousRepos(status: Status): { job: string[]; reading: string[] } {
+/**
+ * The repositories whose previous result the status shows, by reason. With `jobs`, a repository
+ * waiting for its job names the job (kind and pattern): "リポA（索引 Debug|x64）".
+ */
+export function previousRepos(status: Status, jobs?: Job[]): { job: string[]; reading: string[] } {
   const name = (repo: RepoStatus): string => repo.path.split(/[\\/]/).filter(Boolean).pop() ?? repo.id;
-  const of = (reason: string): string[] => status.repos.filter((repo) => repo.previous?.reason === reason).map(name);
-  return { job: of("job"), reading: of("reading") };
+  const of = (reason: string): RepoStatus[] => status.repos.filter((repo) => repo.previous?.reason === reason);
+  const withJob = (repo: RepoStatus): string => {
+    const job = jobs?.find((item) => item.repo === repo.id && isActiveJob(item));
+    return job ? `${name(repo)}（${jobKindName(job.kind)}${job.profile ? ` ${job.profile}` : ""}）` : name(repo);
+  };
+  return { job: of("job").map(withJob), reading: of("reading").map(name) };
 }
 
 export interface WorkspaceFolder {
@@ -236,6 +245,8 @@ export interface Cell {
   mark: "good" | "warning" | "bad" | "none" | "new" | "progress";
   title?: string;
   log?: string;
+  /** A running job's cell: clicking it follows the job's log as it is written. */
+  jobId?: string;
 }
 
 export interface ManagementRow {
@@ -246,6 +257,8 @@ export interface ManagementRow {
   unitPath: string;
   patternProfile: string;
   active: boolean;
+  /** The row that shows the repository's mirror and clangd database cells. */
+  representative: boolean;
   policy: Policy;
   new: boolean;
   cells: Cell[];
@@ -505,19 +518,39 @@ export function jobProgress(job: Job, now = Date.now()): string {
   return typeof percentage === "number" ? `${Math.max(0, Math.min(100, Math.round(percentage)))}%` : formatElapsed(elapsedSeconds(job, now));
 }
 
+export function isActiveJob(job: Job): boolean {
+  return job.state === "queued" || job.state === "running";
+}
+
+export function jobKindName(kind: JobKind): string {
+  return kind === "db" ? "DB" : kind === "build" ? "ビルド" : kind === "mirror" ? "写し" : "索引";
+}
+
 export function jobCell(job: Job, now = Date.now()): Cell {
   return {
     text: `… ${jobProgress(job, now)}`,
     mark: "progress",
-    title: job.progress?.message ?? undefined
+    title: job.progress?.message ?? undefined,
+    jobId: job.id
   } as Cell;
 }
 
 export interface JobBandRow {
   id: string;
+  repoId: string;
   repoName: string;
   unit: string;
+  /** The unit's file name (the full path is `unit`). */
+  unitName: string;
   profile: string;
+  /** The management row of the job's pattern (none for a repository's mirror job). */
+  rowKey: string | null;
+  /** 0–100 when the job reports it. */
+  percentage: number | null;
+  /** The running job's latest progress line (clangd's or lazymsbuild's). */
+  message: string;
+  /** A log to follow: the job's own, or the one its lazymsbuild is writing. */
+  hasLog: boolean;
   kind: JobKind;
   kindName: string;
   state: JobState;
@@ -536,13 +569,20 @@ export function jobBandRows(status: Status, jobs: Job[], now = Date.now()): JobB
     const result = job.state === "succeeded" ? `✓${warning ? ` ${warning}` : ""}`
       : job.state === "failed" ? `✕ ${failed}`
         : job.state === "cancelled" ? "✕ 中止" : "…";
+    const percentage = job.progress?.percentage;
     return {
       id: job.id,
+      repoId: job.repo,
       repoName: repos.get(job.repo) ?? job.repo,
       unit: job.unit,
+      unitName: job.unit ? basename(job.unit) : "",
       profile: job.profile,
+      rowKey: job.kind === "mirror" || !job.unit || !job.profile ? null : patternKey(job.repo, job.unit, job.profile),
+      percentage: typeof percentage === "number" ? Math.max(0, Math.min(100, Math.round(percentage))) : null,
+      message: isActiveJob(job) ? job.progress?.message ?? "" : "",
+      hasLog: Boolean(job.live_log || job.log),
       kind: job.kind,
-      kindName: job.kind === "db" ? "DB" : job.kind === "build" ? "ビルド" : job.kind === "mirror" ? "写し" : "索引",
+      kindName: jobKindName(job.kind),
       state: job.state,
       result,
       progress: jobProgress(job, now),
@@ -751,11 +791,13 @@ export function patternQuickPickItems(status: Status, repoId: string, jobs: Job[
 export function statusBarText(status: Status, repoId: string, jobs: Job[] = [], repositoryName?: string): string {
   const repo = status.repos.find((item) => item.id === repoId);
   if (!repo) return "";
-  const job = jobs.find((item) => item.repo === repoId && (item.state === "queued" || item.state === "running"));
+  const repoJobs = jobs.filter((item) => item.repo === repoId && isActiveJob(item));
+  // The running job first: its pattern is the one being worked on.
+  const job = repoJobs.find((item) => item.state === "running") ?? repoJobs[0];
   const name = repositoryName ?? basename(repo.path);
   if (job) {
-    const kind = job.kind === "db" ? "DB" : job.kind === "build" ? "ビルド" : job.kind === "mirror" ? "写し" : "索引";
-    return `$(sync~spin) ${name}  ${kind} ${jobProgress(job)}`;
+    const more = repoJobs.length > 1 ? `  +${repoJobs.length - 1}` : "";
+    return `$(sync~spin) ${name}  ${jobKindName(job.kind)}${job.profile ? ` ${job.profile}` : ""} ${jobProgress(job)}${more}`;
   }
   const active = repo.units.flatMap((unit) => unit.patterns.map((pattern) => ({ unit, pattern }))).find(({ pattern }) => pattern.active);
   if (!active) return `$(symbol-structure) ${name}  - 索引 無し`;
@@ -1023,29 +1065,15 @@ export function managementModel(
         const isRepresentative = representative?.unit === unit && representative.pattern === pattern;
         const cells = patternCells(repo, pattern, unit, isRepresentative, previous);
         cells[0] = { text: previous === undefined ? folder.name || basename(folder.path) : "", mark: "none" };
-        for (const [kind, column] of [["build", 5], ["db", 6], ["index", 9]] as const) {
-          const job = jobs.find((item) => item.repo === repo.id && item.unit === unit.path &&
-            item.profile === pattern.profile && item.kind === kind &&
-            (item.state === "queued" || item.state === "running"));
-          if (job) cells[column] = jobCell(job);
-        }
-        const mirrorJob = jobs.find((item) => item.repo === repo.id && item.kind === "mirror" &&
-          (item.state === "queued" || item.state === "running"));
-        if (isRepresentative && mirrorJob) {
-          cells[12] = {
-            text: mirrorJob.state === "queued" ? "… 待ち" : "… 写し中",
-            mark: "progress",
-            title: mirrorJob.progress?.message ?? undefined
-          };
-        }
         rows.push({
-          key: `${repo.id}\0${unit.path}\0${pattern.profile}`,
+          key: patternKey(repo.id, unit.path, pattern.profile),
           repoId: repo.id,
           isPattern: true,
           canMirror: repo.mirror?.needed === true,
           unitPath: unit.path,
           patternProfile: pattern.profile,
           active: pattern.active,
+          representative: isRepresentative,
           policy: pattern.policy,
           new: pattern.new,
           cells,
@@ -1106,6 +1134,7 @@ export function managementModel(
         unitPath: "",
         patternProfile: "",
         active: false,
+        representative: false,
         policy: "target",
         new: false,
         cells,
@@ -1128,7 +1157,91 @@ export function managementModel(
       if (complete.mark === "bad") gapCountTotal += 1;
     }
   }
+  for (const [key, entry] of Object.entries(jobOverlay(rows, jobs))) {
+    const row = rows.find((item) => item.key === key)!;
+    for (const [column, cell] of Object.entries(entry.cells)) row.cells[Number(column)] = cell;
+  }
   return { workspace, headings, rows, targetCount, patternCount, hiddenCount, filteredTargetCount, gapCount: gapCountTotal };
+}
+
+export function patternKey(repoId: string, unit: string, profile: string): string {
+  return `${repoId}\0${unit}\0${profile}`;
+}
+
+/** What running jobs change in a management row: cells by column, and which kinds run on it. */
+export interface JobOverlayEntry {
+  cells: Record<number, Cell>;
+  kinds: JobKind[];
+  /** A job of the row is running (not only queued). */
+  running: boolean;
+}
+
+export type JobOverlay = Record<string, JobOverlayEntry>;
+
+const JOB_COLUMNS: Record<Exclude<JobKind, "mirror">, number> = { build: 5, db: 6, index: 9 };
+const MIRROR_COLUMN = 12;
+
+/**
+ * The cells the queued and running jobs show over a management model, by row key: build, database
+ * and index on the job's pattern row, the mirror on the repository's representative row. The screen
+ * keeps the model and applies this on every jobs poll, so a poll redraws only these cells.
+ */
+export function jobOverlay(rows: ManagementRow[], jobs: Job[], now = Date.now()): JobOverlay {
+  const overlay: JobOverlay = {};
+  const active = jobs.filter(isActiveJob);
+  if (active.length === 0) return overlay;
+  const byPattern = new Map<string, Job[]>();
+  const mirrorByRepo = new Map<string, Job>();
+  for (const job of active) {
+    if (job.kind === "mirror") {
+      if (!mirrorByRepo.has(job.repo)) mirrorByRepo.set(job.repo, job);
+      continue;
+    }
+    const key = patternKey(job.repo, job.unit, job.profile);
+    const list = byPattern.get(key);
+    if (list) list.push(job);
+    else byPattern.set(key, [job]);
+  }
+  for (const row of rows) {
+    if (!row.isPattern) continue;
+    const entry: JobOverlayEntry = { cells: {}, kinds: [], running: false };
+    for (const job of byPattern.get(row.key) ?? []) {
+      const column = JOB_COLUMNS[job.kind as Exclude<JobKind, "mirror">];
+      if (entry.cells[column] === undefined) entry.cells[column] = jobCell(job, now);
+      entry.kinds.push(job.kind);
+      entry.running ||= job.state === "running";
+    }
+    const mirrorJob = row.representative ? mirrorByRepo.get(row.repoId) : undefined;
+    if (mirrorJob) {
+      entry.cells[MIRROR_COLUMN] = {
+        text: mirrorJob.state === "queued" ? "… 待ち" : "… 写し中",
+        mark: "progress",
+        title: mirrorJob.progress?.message ?? undefined,
+        jobId: mirrorJob.id
+      };
+      entry.kinds.push("mirror");
+      entry.running ||= mirrorJob.state === "running";
+    }
+    if (entry.kinds.length > 0) overlay[row.key] = entry;
+  }
+  return overlay;
+}
+
+/**
+ * Marks `unit`'s `profile` as the repository's active pattern (▶) in `status`, as a switch does:
+ * the screen shows a switch at once instead of after the next status (which may take long).
+ */
+export function setActivePattern(status: Status, repoId: string, unit: string, profile: string): boolean {
+  const repo = status.repos.find((item) => item.id === repoId);
+  if (!repo) return false;
+  let found = false;
+  for (const candidate of repo.units) {
+    for (const pattern of candidate.patterns) {
+      pattern.active = candidate.path === unit && pattern.profile === profile;
+      found ||= pattern.active;
+    }
+  }
+  return found;
 }
 
 export function unassignedCompleteness(unassigned: UnassignedSummary): Cell {

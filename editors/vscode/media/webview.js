@@ -3,17 +3,30 @@
 
   const vscode = acquireVsCodeApi();
   const app = document.getElementById("app");
+  /** The last whole state (screen, strings, data). */
   let state = null;
+  /** What changes with the jobs alone: notices, the jobs band, the cells running jobs change. */
+  let live = { error: undefined, notice: undefined, loading: false, jobs: [], overlay: {} };
   let showOrphans = false;
   let selected = new Set();
   let focused = 0;
   let anchor = null;
   let detailKey = null;
-  let checkResults = new Map();
+  const checkResults = new Map();
+  /** Rows with an operation sent and not yet answered (a switch shows "Switching…" on its row). */
+  const pending = new Map();
   const filters = { targetOnly: false, showHidden: false };
+  // The management screen's elements, kept so that a selection or a jobs poll changes only them.
+  let view = null;
+  // The list screen's notice area and reading indicator.
+  let listView = null;
+
   const post = (type, value = {}) => vscode.postMessage({ type, ...value });
   const label = (key) => state?.strings?.[key] ?? key;
   const number = (value) => Number(value).toLocaleString("en-US");
+  const NUMERIC_COLUMNS = new Set([7, 8, 10, 11]);
+  const TIME_COLUMNS = new Set([5, 6, 9]);
+  const FIXED_COLUMNS = 4;
 
   function node(tag, className, text) {
     const element = document.createElement(tag);
@@ -25,7 +38,7 @@
   function button(text, action, className = "") {
     const element = node("button", className, text);
     element.type = "button";
-    element.addEventListener("click", action);
+    if (action) element.addEventListener("click", action);
     return element;
   }
 
@@ -35,42 +48,79 @@
     return element;
   }
 
-  function header(title, actions) {
+  function toolbar(title, actions) {
     const element = node("header", "toolbar");
-    element.append(node("h1", "", title));
+    element.append(title);
     const controls = node("div", "toolbar-actions");
     actions.forEach((action) => controls.append(action));
     element.append(controls);
     return element;
   }
 
-  function notices(fragment) {
-    if (state.loading) {
-      const loading = node("div", "notice loading", label("loading"));
-      loading.setAttribute("role", "status");
-      fragment.append(loading);
-    }
-    if (state.notice) {
-      const notice = node("div", "notice previous", state.notice);
+  // --- Notices (status reading, previous results, errors): their own area, updated in place ---
+
+  function renderNotices(area) {
+    area.replaceChildren();
+    if (live.notice) {
+      const notice = node("div", "notice previous", live.notice);
       notice.setAttribute("role", "status");
-      fragment.append(notice);
+      area.append(notice);
     }
-    if (state.error) {
-      const error = node("div", "notice error", state.error);
+    if (live.error) {
+      const error = node("div", "notice error", live.error);
       error.setAttribute("role", "alert");
-      fragment.append(error);
+      area.append(error);
     }
   }
 
+  function renderLoading(element) {
+    element.textContent = live.loading ? label("loading") : "";
+  }
+
+  function noticeArea() {
+    const area = node("div", "notices");
+    renderNotices(area);
+    return area;
+  }
+
+  function loadingIndicator() {
+    const element = node("span", "loading-indicator");
+    element.setAttribute("role", "status");
+    renderLoading(element);
+    return element;
+  }
+
+  /** Keeps a scroller's position and the focused row across a whole redraw. */
+  function keepPlace(selector, draw) {
+    const scroller = app.querySelector(selector);
+    const top = scroller?.scrollTop ?? 0;
+    const left = scroller?.scrollLeft ?? 0;
+    const focusedKey = document.activeElement?.closest?.("tr[data-key]")?.dataset.key;
+    draw();
+    const next = app.querySelector(selector);
+    if (next) {
+      next.scrollTop = top;
+      next.scrollLeft = left;
+    }
+    if (focusedKey) view?.rowByKey.get(focusedKey)?.focus({ preventScroll: true });
+  }
+
+  // --- The workspace list ---
+
   function renderList() {
+    view = null;
     const data = state.data ?? {};
     const rows = data.workspaceRows ?? [];
     const fragment = document.createDocumentFragment();
-    fragment.append(header(label("workspaces"), [
+    const loading = loadingIndicator();
+    fragment.append(toolbar(node("h1", "", label("workspaces")), [
+      loading,
       button(`＋ ${label("register")}`, () => post("register")),
       button(label("refresh"), () => post("refresh"), "secondary")
     ]));
-    notices(fragment);
+    const notices = noticeArea();
+    fragment.append(notices);
+    const scroller = node("div", "screen-scroll");
     const table = node("table", "workspace-table");
     const heading = node("tr");
     ["", label("name"), label("file"), label("repositories"), label("patterns"), label("hidden"), label("complete"), label("lastChecked")]
@@ -97,41 +147,49 @@
         node("td", workspace.gapCount > 0 ? "mark-bad" : "", workspace.gapCount > 0 ? `✕ 漏れ ${number(workspace.gapCount)}` : "-"),
         node("td", "time", workspace.lastChecked)
       );
-      row.addEventListener("click", (event) => {
-        if (event.target.closest("button")) return;
-        focused = index;
-        post("openWorkspace", { file: workspace.file });
-      });
-      row.addEventListener("focus", () => {
-        table.querySelectorAll("tbody tr").forEach((item) => item.classList.remove("selected"));
-        row.classList.add("selected");
-        focused = index;
-      });
-      row.addEventListener("keydown", (event) => {
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          event.preventDefault();
-          focused = Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
-          body.querySelector(`[data-index="${focused}"]`)?.focus();
-        } else if (event.key === "Enter") {
-          event.preventDefault();
-          post("openWorkspace", { file: workspace.file });
-        }
-      });
       body.append(row);
     });
+    body.addEventListener("click", (event) => {
+      const row = event.target.closest("tr[data-index]");
+      if (!row || event.target.closest("button")) return;
+      focused = Number(row.dataset.index);
+      post("openWorkspace", { file: rows[focused].file });
+    });
+    body.addEventListener("focusin", (event) => {
+      const row = event.target.closest("tr[data-index]");
+      if (!row) return;
+      body.querySelectorAll("tr.selected").forEach((item) => item.classList.remove("selected"));
+      row.classList.add("selected");
+      focused = Number(row.dataset.index);
+    });
+    body.addEventListener("keydown", (event) => {
+      const row = event.target.closest("tr[data-index]");
+      if (!row) return;
+      const index = Number(row.dataset.index);
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        focused = Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
+        body.querySelector(`[data-index="${focused}"]`)?.focus();
+      } else if (event.key === "Enter" && !event.target.closest("button")) {
+        event.preventDefault();
+        post("openWorkspace", { file: rows[index].file });
+      }
+    });
     table.append(body);
-    fragment.append(table);
+    scroller.append(table);
     if (data.orphans?.length > 0) {
       const summary = node("section", "orphan-summary");
       summary.append(node("strong", "", `${label("orphans")} ${number(data.orphans.length)}（${data.orphanTotal}）`));
       summary.append(button(`[${label("view")}]`, () => {
         showOrphans = !showOrphans;
-        renderList();
+        keepPlace(".screen-scroll", renderList);
       }, "secondary"));
-      fragment.append(summary);
-      if (showOrphans) fragment.append(renderOrphanList(data.orphans));
+      scroller.append(summary);
+      if (showOrphans) scroller.append(renderOrphanList(data.orphans));
     }
+    fragment.append(scroller);
     app.replaceChildren(fragment);
+    listView = { notices, loading };
   }
 
   function renderOrphanList(orphans) {
@@ -157,41 +215,57 @@
     return section;
   }
 
+  // --- The management screen ---
+
   function renderManagement() {
     const model = state.data?.model;
     const fragment = document.createDocumentFragment();
+    const loading = loadingIndicator();
     if (!model) {
-      fragment.append(header(label("workspaces"), [button(label("refresh"), () => post("refresh"))]));
-      notices(fragment);
+      view = null;
+      fragment.append(toolbar(node("h1", "", label("workspaces")), [loading, button(label("refresh"), () => post("refresh"))]));
+      const notices = noticeArea();
+      fragment.append(notices);
       app.replaceChildren(fragment);
+      listView = { notices, loading };
       return;
     }
+    listView = null;
+    const rows = model.rows;
+    const rowIndex = new Map(rows.map((row, index) => [row.key, index]));
+    if (focused >= rows.length) focused = Math.max(0, rows.length - 1);
     const breadcrumb = button(label("workspaces"), () => post("back"), "link-button");
     const actions = node("div", "toolbar-actions");
-    const targets = operationRows(model.rows);
-    const switchButton = button(label("switch"), () => operate("switch", model.rows), "secondary");
-    switchButton.disabled = targets.length !== 1;
-    const buildButton = button(label("build"), () => operate("build", model.rows), "secondary");
-    const databaseButton = button(label("makeDatabase"), () => operate("db", model.rows), "secondary");
-    const indexButton = button(label("makeIndex"), () => operate("index", model.rows), "secondary");
-    const mirrorButton = button(label("mirrorNow"), () => operate("mirror", model.rows), "secondary");
-    for (const element of [buildButton, databaseButton, indexButton]) element.disabled = targets.length === 0;
-    mirrorButton.disabled = mirrorOperationRows(model.rows).length === 0;
+    const buttons = {
+      switch: button(label("switch"), () => operate("switch"), "secondary"),
+      build: button(label("build"), () => operate("build"), "secondary"),
+      db: button(label("makeDatabase"), () => operate("db"), "secondary"),
+      index: button(label("makeIndex"), () => operate("index"), "secondary"),
+      mirror: button(label("mirrorNow"), () => operate("mirror"), "secondary")
+    };
     actions.append(
-      breadcrumb, node("span", "", "＞"), switchButton, buildButton, databaseButton, indexButton, mirrorButton,
+      loading, breadcrumb, node("span", "", "＞"), buttons.switch, buttons.build, buttons.db, buttons.index, buttons.mirror,
       button(label("refresh"), () => post("refresh"), "secondary")
     );
     const titlebar = node("header", "toolbar");
     titlebar.append(node("h1", "", model.workspace.name), actions);
     fragment.append(titlebar);
-    notices(fragment);
-    const toolbar = node("div", "filter-bar");
+    const notices = noticeArea();
+    fragment.append(notices);
+    const filterBar = node("div", "filter-bar");
     const gapSummary = model.gapCount > 0 ? `漏れ ${number(model.gapCount)}・` : "";
-    toolbar.append(node("span", "summary", `${gapSummary}${label("target")} ${number(model.targetCount)}/${number(model.patternCount)}・${label("hidden")} ${number(model.hiddenCount)}`));
-    addFilter(toolbar, "targetOnly", label("targetOnly"));
-    addFilter(toolbar, "showHidden", label("showHidden"));
-    fragment.append(toolbar, renderTable(model), renderJobs(state.data?.jobs ?? []));
+    filterBar.append(node("span", "summary", `${gapSummary}${label("target")} ${number(model.targetCount)}/${number(model.patternCount)}・${label("hidden")} ${number(model.hiddenCount)}`));
+    addFilter(filterBar, "targetOnly", label("targetOnly"));
+    addFilter(filterBar, "showHidden", label("showHidden"));
+    fragment.append(filterBar);
+    view = { model, rows, rowIndex, rowByKey: new Map(), headingByRepo: new Map(), buttons, notices, loading, overlay: {} };
+    const table = renderTable(model);
+    fragment.append(table);
+    view.jobsBand = node("section", "jobs-band");
+    fragment.append(view.jobsBand);
     app.replaceChildren(fragment);
+    applyLive();
+    updateSelection();
   }
 
   function addFilter(container, key, text) {
@@ -219,74 +293,181 @@
     return line;
   }
 
+  const COLUMN_KEYS = ["repository", "buildUnit", "configuration", "platform", "target", "build", "database", "coverage", "analysedFiles", "index", "matchRate", "drift", "mirror", "clangdDatabase", "complete"];
+  const HELP_KEYS = ["repositoryHelp", "", "", "", "targetHelp", "buildHelp", "databaseHelp", "coverageHelp", "analysedFilesHelp", "indexHelp", "matchRateHelp", "driftHelp", "mirrorHelp", "clangdDatabaseHelp", "completeHelp"];
+
   function renderTable(model) {
     const scroller = node("div", "table-scroll");
     const table = node("table", "repository-table");
-    table.tabIndex = 0;
-    const columns = [label("repository"), label("buildUnit"), label("configuration"), label("platform"), label("target"), label("build"), label("database"), label("coverage"), label("analysedFiles"), label("index"), label("matchRate"), label("drift"), label("mirror"), label("clangdDatabase"), label("complete")];
-    const helps = [label("repositoryHelp"), "", "", "", label("targetHelp"), label("buildHelp"), label("databaseHelp"), label("coverageHelp"), label("analysedFilesHelp"), label("indexHelp"), label("matchRateHelp"), label("driftHelp"), label("mirrorHelp"), label("clangdDatabaseHelp"), label("completeHelp")];
+    table.tabIndex = -1;
     const headerRow = node("tr");
-    columns.forEach((value, index) => {
-      const th = node("th", index < 4 ? "fixed-column" : "", value);
-      th.title = helps[index] || value;
-      if ([7, 8, 10, 11].includes(index)) th.classList.add("numeric");
-      if ([5, 6, 9].includes(index)) th.classList.add("time");
-      if (index === 3) th.append(node("span", "more-columns", "›"));
-      if (index < 4) th.style.setProperty("--fixed-index", String(index));
+    COLUMN_KEYS.forEach((key, index) => {
+      const th = node("th", index < FIXED_COLUMNS ? `fixed-column fixed-${index}` : "", label(key));
+      th.title = (HELP_KEYS[index] && label(HELP_KEYS[index])) || label(key);
+      if (NUMERIC_COLUMNS.has(index)) th.classList.add("numeric");
+      if (TIME_COLUMNS.has(index)) th.classList.add("time");
+      if (index === FIXED_COLUMNS - 1) th.append(node("span", "more-columns", "›"));
       headerRow.append(th);
     });
     const thead = node("thead");
     thead.append(headerRow);
     table.append(thead);
     const body = node("tbody");
+    const rowsByRepo = new Map();
+    for (const row of model.rows) {
+      const list = rowsByRepo.get(row.repoId);
+      if (list) list.push(row);
+      else rowsByRepo.set(row.repoId, [row]);
+    }
     model.headings.forEach((heading) => {
       const headingRow = node("tr", "repo-heading-row");
+      headingRow.dataset.repo = heading.repoId;
       const headingCell = node("td");
-      headingCell.colSpan = columns.length;
+      headingCell.colSpan = COLUMN_KEYS.length;
       headingCell.append(renderRepoHeading(heading));
       headingRow.append(headingCell);
       body.append(headingRow);
-      model.rows.filter((row) => row.repoId === heading.repoId).forEach((rowModel) => appendPatternRow(body, rowModel, model.rows));
+      view.headingByRepo.set(heading.repoId, headingRow);
+      for (const rowModel of rowsByRepo.get(heading.repoId) ?? []) appendPatternRow(body, rowModel);
     });
+    body.addEventListener("click", tableClick);
+    body.addEventListener("contextmenu", tableContextMenu);
+    table.addEventListener("keydown", tableKeydown);
     table.append(body);
     scroller.append(table);
+    view.scroller = scroller;
+    view.thead = thead;
+    view.body = body;
     return scroller;
   }
 
-  function appendPatternRow(body, rowModel, rows) {
-    const index = rows.indexOf(rowModel);
-    const row = node("tr", selected.has(rowModel.key) ? "selected" : "");
-    row.tabIndex = index === focused ? 0 : -1;
+  function appendPatternRow(body, rowModel) {
+    const index = view.rowIndex.get(rowModel.key);
+    const row = node("tr");
+    row.dataset.key = rowModel.key;
     row.dataset.index = String(index);
+    row.tabIndex = index === focused ? 0 : -1;
     if (rowModel.active) row.classList.add("active-row");
     rowModel.cells.forEach((cell, cellIndex) => {
-      const td = node("td", `${cellIndex < 4 ? "fixed-column " : ""}mark-${cell.mark}`);
-      if (cellIndex < 4) td.style.setProperty("--fixed-index", String(cellIndex));
-      if (cellIndex === 0 && rowModel.active) td.append(node("span", "active-marker", "▶"));
-      if (cell.text) {
-        const prefix = cellIndex === 0 && rowModel.active ? " " : "";
-        if (cell.log) {
-          td.append(button(`${prefix}${cell.text}`, (event) => {
-            event.stopPropagation();
-            post("openLog", { path: cell.log });
-          }, "link-button"));
-        } else {
-          td.append(node("span", "", `${prefix}${cell.text}`));
-        }
-      }
-      if (cell.title) td.title = cell.title;
-      if ([7, 8, 10, 11].includes(cellIndex)) td.classList.add("numeric");
-      if ([5, 6, 9].includes(cellIndex)) td.classList.add("time");
+      const td = node("td");
+      fillCell(td, rowModel, cellIndex, cell);
       row.append(td);
     });
-    row.addEventListener("click", (event) => selectRow(event, rowModel.key, index, rows));
-    if (rowModel.isPattern) row.addEventListener("contextmenu", (event) => openContextMenu(event, rowModel, index, rows));
-    row.addEventListener("keydown", (event) => rowKeydown(event, rowModel, index, rows));
+    view.rowByKey.set(rowModel.key, row);
     body.append(row);
     if (detailKey === rowModel.key) body.append(detailRow(rowModel));
   }
 
-  function selectRow(event, key, index, rows) {
+  /** Draws one cell; a cell already showing the same thing is left alone. */
+  function fillCell(td, rowModel, cellIndex, cell) {
+    const signature = JSON.stringify(cell);
+    if (td.dataset.signature === signature) return;
+    // A running job's cell changes every second: only the text inside its fixed-size, contained box
+    // changes, so the browser does not lay the whole table out again (77 ms → about 1 ms at 1,200 rows).
+    const jobLink = cell.jobId ? td.querySelector(":scope > .job-link") : null;
+    if (jobLink && td.classList.contains(`mark-${cell.mark}`)) {
+      td.dataset.signature = signature;
+      jobLink.firstChild.textContent = cell.text;
+      jobLink.dataset.job = cell.jobId;
+      jobLink.title = `${cell.title ? `${cell.title}\n` : ""}${label("followLogHelp")}`;
+      return;
+    }
+    td.dataset.signature = signature;
+    td.className = `${cellIndex < FIXED_COLUMNS ? `fixed-column fixed-${cellIndex} ` : ""}mark-${cell.mark}`;
+    if (NUMERIC_COLUMNS.has(cellIndex)) td.classList.add("numeric");
+    if (TIME_COLUMNS.has(cellIndex)) td.classList.add("time");
+    td.replaceChildren();
+    const isActive = cellIndex === 0 && rowModel.active;
+    if (isActive) td.append(node("span", "active-marker", "▶"));
+    if (cell.text) {
+      const text = `${isActive ? " " : ""}${cell.text}`;
+      if (cell.jobId) {
+        const link = button(undefined, null, "link-button job-link");
+        link.append(node("span", "job-link-text", text));
+        link.dataset.job = cell.jobId;
+        link.title = `${cell.title ? `${cell.title}\n` : ""}${label("followLogHelp")}`;
+        td.append(link);
+      } else if (cell.log) {
+        const link = button(text, null, "link-button");
+        link.dataset.log = cell.log;
+        td.append(link);
+      } else {
+        td.append(node("span", "", text));
+      }
+    }
+    if (cell.title && !cell.jobId) td.title = cell.title;
+    else td.removeAttribute("title");
+  }
+
+  function tableClick(event) {
+    const jobLink = event.target.closest("[data-job]");
+    if (jobLink) {
+      event.stopPropagation();
+      post("followLog", { jobId: jobLink.dataset.job });
+      return;
+    }
+    const logLink = event.target.closest("[data-log]");
+    if (logLink) {
+      event.stopPropagation();
+      post("openLog", { path: logLink.dataset.log });
+      return;
+    }
+    const row = event.target.closest("tr[data-key]");
+    if (!row || event.target.closest(".detail-row")) return;
+    selectRow(event, Number(row.dataset.index));
+  }
+
+  function tableContextMenu(event) {
+    const row = event.target.closest("tr[data-key]");
+    if (!row) return;
+    const rowModel = view.rows[Number(row.dataset.index)];
+    if (rowModel.isPattern) openContextMenu(event, rowModel, Number(row.dataset.index));
+  }
+
+  function tableKeydown(event) {
+    const row = event.target.closest("tr[data-key]");
+    if (!row || event.target.closest("button, input")) return;
+    rowKeydown(event, view.rows[Number(row.dataset.index)], Number(row.dataset.index));
+  }
+
+  /** Puts the selection, focus and button states on the rows that are there (no redraw). */
+  function updateSelection() {
+    if (!view) return;
+    for (const [key, row] of view.rowByKey) {
+      row.classList.toggle("selected", selected.has(key));
+      const index = view.rowIndex.get(key);
+      row.tabIndex = index === focused ? 0 : -1;
+      const operation = pending.get(key);
+      row.classList.toggle("is-pending", operation !== undefined);
+    }
+    const rows = view.rows;
+    const targets = operationRows(rows);
+    view.buttons.switch.disabled = targets.length !== 1;
+    for (const name of ["build", "db", "index"]) view.buttons[name].disabled = targets.length === 0;
+    view.buttons.mirror.disabled = mirrorOperationRows(rows).length === 0;
+  }
+
+  /** Scrolls the table so that the row is fully in sight below the fixed header. */
+  function ensureVisible(row) {
+    const scroller = view?.scroller;
+    if (!scroller || !row) return;
+    const box = scroller.getBoundingClientRect();
+    const rect = row.getBoundingClientRect();
+    const head = view.thead.getBoundingClientRect().height;
+    if (rect.top < box.top + head) scroller.scrollTop -= box.top + head - rect.top;
+    else if (rect.bottom > box.bottom) scroller.scrollTop += rect.bottom - box.bottom;
+  }
+
+  function focusRow(index) {
+    const row = view?.rowByKey.get(view.rows[index]?.key);
+    if (!row) return;
+    row.focus({ preventScroll: true });
+    ensureVisible(row);
+  }
+
+  function selectRow(event, index) {
+    const rows = view.rows;
+    const key = rows[index].key;
     if (event.ctrlKey || event.metaKey) {
       if (selected.has(key)) selected.delete(key);
       else selected.add(key);
@@ -300,11 +481,12 @@
       anchor = index;
     }
     focused = index;
-    renderManagement();
-    document.querySelector(`.repository-table tbody tr[data-index="${index}"]`)?.focus();
+    updateSelection();
+    focusRow(index);
   }
 
-  function rowKeydown(event, rowModel, index, rows) {
+  function rowKeydown(event, rowModel, index) {
+    const rows = view.rows;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       focused = Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
@@ -315,33 +497,51 @@
         selected = new Set([rows[focused].key]);
         anchor = focused;
       }
-      renderManagement();
-      document.querySelector(`.repository-table tbody tr[data-index="${focused}"]`)?.focus();
+      updateSelection();
+      focusRow(focused);
     } else if (event.key === "Enter") {
       event.preventDefault();
       selected = new Set([rowModel.key]);
-      detailKey = rowModel.key;
-      renderManagement();
-      if (!checkResults.has(rowModel.key)) post("check", rowModel.detail.checkRef);
+      updateSelection();
+      openDetail(rowModel);
     } else if (event.key === "Escape") {
-      detailKey = null;
-      renderManagement();
+      closeDetail();
     } else if (event.key === "s" || event.key === "S") {
       event.preventDefault();
-      if (operationRows(rows).length === 1) operate("switch", rows);
+      if (operationRows(rows).length === 1) operate("switch");
     } else if (event.key === "b" || event.key === "B") {
       event.preventDefault();
-      operate("build", rows);
+      operate("build");
     } else if (event.key === "d" || event.key === "D") {
       event.preventDefault();
-      operate("db", rows);
+      operate("db");
     } else if (event.key === "i" || event.key === "I") {
       event.preventDefault();
-      operate("index", rows);
+      operate("index");
     } else if (event.key === "F5") {
       event.preventDefault();
       post("refresh");
     }
+  }
+
+  function openDetail(rowModel) {
+    closeDetail();
+    detailKey = rowModel.key;
+    const row = view.rowByKey.get(rowModel.key);
+    row?.after(detailRow(rowModel));
+    if (!checkResults.has(rowModel.key)) post("check", rowModel.detail.checkRef);
+  }
+
+  function closeDetail() {
+    detailKey = null;
+    view?.body.querySelector(".detail-row")?.remove();
+  }
+
+  function redrawDetail() {
+    if (!view || !detailKey) return;
+    const rowModel = view.rows[view.rowIndex.get(detailKey)];
+    const old = view.body.querySelector(".detail-row");
+    if (rowModel && old) old.replaceWith(detailRow(rowModel));
   }
 
   function operationRows(rows) {
@@ -361,9 +561,22 @@
     return [...repos.values()];
   }
 
-  function operate(operation, rows) {
-    let targets = operation === "mirror" ? mirrorOperationRows(rows) : operationRows(rows);
+  function operate(operation, only) {
+    if (!view) return;
+    const rows = view.rows;
+    let targets = only ?? (operation === "mirror" ? mirrorOperationRows(rows) : operationRows(rows));
     if (operation === "switch") targets = targets.slice(0, 1);
+    if (targets.length === 0) return;
+    for (const row of targets) pending.set(row.key, operation);
+    if (operation === "switch") {
+      const row = view.rowByKey.get(targets[0].key);
+      const cell = row?.children[2];
+      if (cell) {
+        cell.dataset.signature = "";
+        cell.replaceChildren(node("span", "mark-progress", label("switching")));
+      }
+    }
+    updateSelection();
     post("operation", { operation, rows: targets.map((row) => ({
       repoId: row.repoId,
       unitPath: row.unitPath,
@@ -371,12 +584,14 @@
     })) });
   }
 
-  function openContextMenu(event, rowModel, index, rows) {
+  function openContextMenu(event, rowModel, index) {
     event.preventDefault();
+    const rows = view.rows;
     if (!selected.has(rowModel.key)) {
       selected = new Set([rowModel.key]);
       anchor = index;
       focused = index;
+      updateSelection();
     }
     document.querySelector(".context-menu")?.remove();
     const menu = node("div", "context-menu");
@@ -391,7 +606,7 @@
     ].forEach(([operation, text]) => {
       const item = button(text, () => {
         menu.remove();
-        operate(operation, rows);
+        operate(operation);
       });
       if (operation === "switch" && operationRows(rows).length !== 1) item.disabled = true;
       if (operation === "mirror" && mirrorOperationRows(rows).length === 0) item.disabled = true;
@@ -402,30 +617,130 @@
     window.addEventListener("click", close, { once: true });
   }
 
-  function renderJobs(jobs) {
-    const section = node("section", "jobs-band");
-    if (jobs.length === 0) {
-      section.hidden = true;
-      return section;
+  // --- Jobs: the band, and the cells they change (applied on every poll without a redraw) ---
+
+  function applyLive() {
+    const target = view ?? listView;
+    if (target) {
+      renderNotices(target.notices);
+      renderLoading(target.loading);
     }
-    section.append(node("h2", "", label("jobs")));
-    for (const job of jobs) {
-      const row = node("div", `job-row job-${job.state}`);
-      const kindName = job.kindName ?? (job.kind === "db" ? "DB" : job.kind === "build" ? "ビルド" : "索引");
-      const summary = node("span", "job-summary", [job.repoName, job.unit, job.profile, kindName].filter(Boolean).join("・"));
-      const result = node(job.state === "queued" || job.state === "running" ? "span" : "button",
-        `job-result ${job.log ? "link-button" : ""}`,
-        job.state === "queued" || job.state === "running"
-          ? `… ${job.progress}・${job.elapsed}`
-          : `${job.result}・${job.elapsed}`);
-      result.title = job.detail;
-      if (job.log && job.state !== "queued" && job.state !== "running") result.addEventListener("click", () => post("openLog", { path: job.log }));
-      row.append(summary, result);
-      if (job.state === "queued" || job.state === "running") row.append(button(label("cancel"), () => post("cancelJob", { jobId: job.id }), "secondary"));
-      section.append(row);
-    }
-    return section;
+    if (!view) return;
+    applyOverlay(live.overlay ?? {});
+    renderJobs(live.jobs ?? []);
   }
+
+  function applyOverlay(overlay) {
+    const previous = view.overlay;
+    const keys = new Set([...Object.keys(previous), ...Object.keys(overlay)]);
+    for (const key of keys) {
+      const row = view.rowByKey.get(key);
+      const rowModel = view.rows[view.rowIndex.get(key)];
+      if (!row || !rowModel) continue;
+      const entry = overlay[key];
+      const columns = new Set([...Object.keys(previous[key]?.cells ?? {}), ...Object.keys(entry?.cells ?? {})]);
+      for (const column of columns) {
+        const index = Number(column);
+        if (index === 2 && pending.get(key) === "switch") continue;
+        fillCell(row.children[index], rowModel, index, entry?.cells?.[column] ?? rowModel.cells[index]);
+      }
+      row.classList.toggle("has-job", entry !== undefined);
+      row.classList.toggle("job-running", entry?.running === true);
+    }
+    view.overlay = overlay;
+  }
+
+  function renderJobs(jobs) {
+    const section = view.jobsBand;
+    section.replaceChildren();
+    section.hidden = jobs.length === 0;
+    if (jobs.length === 0) return;
+    const running = jobs.filter((job) => job.state === "running").length;
+    const waiting = jobs.filter((job) => job.state === "queued").length;
+    const counts = [running > 0 ? `${label("running")} ${number(running)}` : "", waiting > 0 ? `${label("waiting")} ${number(waiting)}` : ""]
+      .filter(Boolean).join("・");
+    section.append(node("h2", "", `${label("jobs")}${counts ? `（${counts}）` : ""}`));
+    const list = node("div", "job-list");
+    // Running first, then waiting, then the ones that ended (newest first).
+    const order = { running: 0, queued: 1 };
+    const sorted = [...jobs].sort((left, right) =>
+      (order[left.state] ?? 2) - (order[right.state] ?? 2) || right.id.localeCompare(left.id));
+    for (const job of sorted) list.append(jobRow(job));
+    section.append(list);
+  }
+
+  function jobRow(job) {
+    const running = job.state === "queued" || job.state === "running";
+    const row = node("div", `job-row job-${job.state}`);
+    row.append(node("span", `job-kind job-kind-${job.kind}`, job.kindName));
+    // Which repository and which pattern: the pattern (configuration|platform) is never cut off.
+    const target = node(job.rowKey || job.repoId ? "button" : "span", "job-target link-button");
+    target.type = "button";
+    target.append(node("span", "job-repo", job.repoName));
+    if (job.unitName) target.append(node("span", "job-unit", job.unitName));
+    if (job.profile) target.append(node("strong", "job-profile", job.profile));
+    target.title = [job.repoName, job.unit, job.profile].filter(Boolean).join("\n") + `\n${label("showRow")}`;
+    target.addEventListener("click", () => showJobRow(job));
+    row.append(target);
+    if (running) {
+      const progress = node("span", "job-progress");
+      if (job.state === "queued") {
+        progress.append(node("span", "muted", label("waiting")));
+      } else if (job.percentage !== null && job.percentage !== undefined) {
+        const bar = node("span", "job-bar");
+        const fill = node("span", "job-bar-fill");
+        fill.style.width = `${job.percentage}%`;
+        bar.append(fill);
+        progress.append(bar, node("span", "job-percent", `${job.percentage}%`));
+      } else {
+        progress.append(node("span", "job-percent", label("running")));
+      }
+      row.append(progress, node("span", "job-elapsed", job.elapsed));
+      const message = node("span", "job-message", job.message || "");
+      message.title = job.message || "";
+      row.append(message);
+      const controls = node("span", "job-controls");
+      if (job.hasLog) {
+        const follow = button(label("followLog"), () => post("followLog", { jobId: job.id }), "secondary");
+        follow.title = label("followLogHelp");
+        controls.append(follow);
+      }
+      controls.append(button(label("cancel"), () => post("cancelJob", { jobId: job.id }), "secondary"));
+      row.append(controls);
+    } else {
+      const result = node(job.log ? "button" : "span", `job-result ${job.log ? "link-button" : ""}`, job.result);
+      result.title = job.detail || (job.log ? label("openLog") : "");
+      if (job.log) result.addEventListener("click", () => post("openLog", { path: job.log }));
+      row.append(result, node("span", "job-elapsed", job.elapsed), node("span", "job-message", ""));
+      const controls = node("span", "job-controls");
+      if (job.hasLog) {
+        const follow = button(label("followLog"), () => post("followLog", { jobId: job.id }), "secondary");
+        follow.title = label("followLogHelp");
+        controls.append(follow);
+      }
+      row.append(controls);
+    }
+    return row;
+  }
+
+  /** Brings the job's pattern row (or its repository, for a mirror) into sight and selects it. */
+  function showJobRow(job) {
+    if (!view) return;
+    const row = job.rowKey ? view.rowByKey.get(job.rowKey) : undefined;
+    if (row) {
+      const index = Number(row.dataset.index);
+      selected = new Set([job.rowKey]);
+      anchor = index;
+      focused = index;
+      updateSelection();
+      focusRow(index);
+      return;
+    }
+    const heading = view.headingByRepo.get(job.repoId);
+    if (heading) ensureVisible(heading);
+  }
+
+  // --- Details of a row ---
 
   function detailRow(rowModel) {
     const outer = node("tr", "detail-row");
@@ -438,65 +753,6 @@
       appendCheckSummary(cell, rowModel, detail);
       outer.append(cell);
       return outer;
-    }
-
-    function appendRepositoryDetails(cell, rowModel, detail) {
-      const CLANGD_REASONS = {
-        not_entry: "入口でない（UTF-8 でないリポは mixenc の入口で読む）",
-        no_database: "DB なし",
-        other_database: "別の DB",
-        no_mirror: "写しなし",
-        clangd_not_found: "clangd が見つからない",
-        clangd_failed: "clangd が失敗した",
-        no_database_report: "clangd が DB を言わなかった"
-      };
-      const mirror = detail.mirror;
-      if (mirror?.needed) {
-        const section = node("section", "repository-detail mirror-summary");
-        section.append(node("h4", "", label("mirror")));
-        section.append(node(
-          "p",
-          "",
-          `写した ${number(mirror.mirrored)}/${number(mirror.files)}・保留 ${number(mirror.undecided)}・失敗 ${number(mirror.failed)}・推定 ${number(mirror.estimated)}・古い ${number(mirror.stale)}・写す物に無い ${number(mirror.not_listed)}・バイナリ ${number(mirror.binary)}・外した ${number(mirror.skipped)}`
-        ));
-        section.append(node("p", "muted", `${label("lastSync")}: ${detailTime(mirror.synced_at)}`));
-        const rerun = button(label("mirrorAgain"), () => operate("mirror", [rowModel]), "secondary");
-        rerun.disabled = !rowModel.canMirror;
-        section.append(rerun);
-        cell.append(section);
-      }
-      const clangd = detail.clangd;
-      if (clangd) {
-        const section = node("section", "repository-detail clangd-database-summary");
-        section.append(node("h4", "", label("clangdDatabase")));
-        const stateText = clangd.state === "correct" ? "正しい"
-          : clangd.state === "entry" ? "入口"
-            : clangd.state === "wrong" ? `違う${clangd.reason ? `・${CLANGD_REASONS[clangd.reason] ?? clangd.reason}` : ""}`
-              : "不明";
-        const grid = node("dl", "detail-grid");
-        [
-          [label("clangdDatabaseState"), stateText],
-          [label("expectedDatabase"), clangd.expected],
-          [label("loadedDatabase"), clangd.loaded],
-          [label("checkedFile"), clangd.file],
-          [label("checkedAt"), detailTime(clangd.checked_at)]
-        ].forEach(([term, value]) => grid.append(node("dt", "", term), node("dd", "", value ?? "-")));
-        if (clangd.config_errors?.length) {
-          grid.append(node("dt", "", label("clangdConfigErrors")));
-          const errors = node("dd");
-          clangd.config_errors.forEach((error) => {
-            errors.append(node("div", "code", `${error.file}:${error.line}:${error.column} ${error.message}`));
-          });
-          grid.append(errors);
-        }
-        section.append(grid);
-        cell.append(section);
-      }
-    }
-
-    function detailTime(value) {
-      const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(value ?? "");
-      return match ? `${match[2]}/${match[3]} ${match[4]}:${match[5]}` : "-";
     }
     const grid = node("dl", "detail-grid");
     [["databasePath", detail.databasePath], ["entries", detail.entries === null ? null : number(detail.entries)], ["coverage", detail.coverage ? `${number(detail.coverage[0])}/${number(detail.coverage[1])}` : null], ["staleProjects", detail.staleProjects === null ? null : number(detail.staleProjects)]]
@@ -542,6 +798,66 @@
     appendCheckSummary(cell, rowModel, detail);
     outer.append(cell);
     return outer;
+  }
+
+  const CLANGD_REASONS = {
+    not_entry: "入口でない（UTF-8 でないリポは mixenc の入口で読む）",
+    no_database: "DB なし",
+    other_database: "別の DB",
+    no_mirror: "写しなし",
+    clangd_not_found: "clangd が見つからない",
+    clangd_failed: "clangd が失敗した",
+    no_database_report: "clangd が DB を言わなかった"
+  };
+
+  function appendRepositoryDetails(cell, rowModel, detail) {
+    const mirror = detail.mirror;
+    if (mirror?.needed) {
+      const section = node("section", "repository-detail mirror-summary");
+      section.append(node("h4", "", label("mirror")));
+      section.append(node(
+        "p",
+        "",
+        `写した ${number(mirror.mirrored)}/${number(mirror.files)}・保留 ${number(mirror.undecided)}・失敗 ${number(mirror.failed)}・推定 ${number(mirror.estimated)}・古い ${number(mirror.stale)}・写す物に無い ${number(mirror.not_listed)}・バイナリ ${number(mirror.binary)}・外した ${number(mirror.skipped)}`
+      ));
+      section.append(node("p", "muted", `${label("lastSync")}: ${detailTime(mirror.synced_at)}`));
+      const rerun = button(label("mirrorAgain"), () => operate("mirror", [rowModel]), "secondary");
+      rerun.disabled = !rowModel.canMirror;
+      section.append(rerun);
+      cell.append(section);
+    }
+    const clangd = detail.clangd;
+    if (clangd) {
+      const section = node("section", "repository-detail clangd-database-summary");
+      section.append(node("h4", "", label("clangdDatabase")));
+      const stateText = clangd.state === "correct" ? "正しい"
+        : clangd.state === "entry" ? "入口"
+          : clangd.state === "wrong" ? `違う${clangd.reason ? `・${CLANGD_REASONS[clangd.reason] ?? clangd.reason}` : ""}`
+            : "不明";
+      const grid = node("dl", "detail-grid");
+      [
+        [label("clangdDatabaseState"), stateText],
+        [label("expectedDatabase"), clangd.expected],
+        [label("loadedDatabase"), clangd.loaded],
+        [label("checkedFile"), clangd.file],
+        [label("checkedAt"), detailTime(clangd.checked_at)]
+      ].forEach(([term, value]) => grid.append(node("dt", "", term), node("dd", "", value ?? "-")));
+      if (clangd.config_errors?.length) {
+        grid.append(node("dt", "", label("clangdConfigErrors")));
+        const errors = node("dd");
+        clangd.config_errors.forEach((error) => {
+          errors.append(node("div", "code", `${error.file}:${error.line}:${error.column} ${error.message}`));
+        });
+        grid.append(errors);
+      }
+      section.append(grid);
+      cell.append(section);
+    }
+  }
+
+  function detailTime(value) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(value ?? "");
+    return match ? `${match[2]}/${match[3]} ${match[4]}:${match[5]}` : "-";
   }
 
   function appendCheckSummary(cell, rowModel, detail) {
@@ -600,40 +916,77 @@
     cell.append(check);
   }
 
+  // --- Messages from the extension ---
+
+  function takeLive(message) {
+    live = {
+      error: message.error,
+      notice: message.notice,
+      loading: message.loading === true,
+      jobs: message.jobs ?? [],
+      overlay: message.overlay ?? {}
+    };
+  }
+
+  function renderScreen() {
+    if (state.screen === "management") keepPlace(".table-scroll", renderManagement);
+    else keepPlace(".screen-scroll", renderList);
+  }
+
   window.addEventListener("message", (event) => {
-    if (event.data?.type !== "state") return;
-    const previousScreen = state?.screen;
-    const previousGeneration = state?.data?.generatedAt;
-    state = event.data;
-    if (previousScreen !== state.screen) {
-      selected.clear();
-      focused = 0;
-      anchor = null;
-      detailKey = null;
-      showOrphans = false;
+    const message = event.data;
+    if (message?.type === "state") {
+      const previousScreen = state?.screen;
+      const previousWorkspace = state?.data?.model?.workspace?.file;
+      const previousGeneration = state?.data?.generatedAt;
+      state = message;
+      takeLive(message);
+      const workspace = state.data?.model?.workspace?.file;
+      if (previousScreen !== state.screen || previousWorkspace !== workspace) {
+        selected.clear();
+        focused = 0;
+        anchor = null;
+        detailKey = null;
+        showOrphans = false;
+      }
+      const generationChanged = previousGeneration !== state.data?.generatedAt;
+      if (generationChanged) checkResults.clear();
+      if (state.screen === "management" && detailKey && !state.data?.model?.rows?.some((row) => row.key === detailKey)) detailKey = null;
+      renderScreen();
+      if (state.screen === "management" && generationChanged && detailKey) {
+        const row = state.data.model.rows.find((item) => item.key === detailKey);
+        if (row) post("check", row.detail.checkRef);
+      }
+    } else if (message?.type === "live") {
+      if (!state || message.revision !== state.revision) return;
+      takeLive(message);
+      applyLive();
+    } else if (message?.type === "operationDone") {
+      pending.clear();
+      // A switch that failed leaves the table as it was: redraw its cells from the model.
+      if (view) {
+        for (const [key, row] of view.rowByKey) {
+          const cell = row.children[2];
+          if (cell && cell.dataset.signature === "") {
+            const rowModel = view.rows[view.rowIndex.get(key)];
+            fillCell(cell, rowModel, 2, rowModel.cells[2]);
+          }
+        }
+        updateSelection();
+      }
+    } else if (message?.type === "checkResult") {
+      const key = message.unitPath && message.patternProfile
+        ? `${message.repoId}\0${message.unitPath}\0${message.patternProfile}`
+        : `${message.repoId}\0unassigned`;
+      checkResults.set(key, {
+        groups: message.groups ?? [],
+        gapsTotal: message.gapsTotal ?? 0,
+        checked: message.checked ?? "",
+        unchecked: message.unchecked ?? "",
+        unassignedGroups: message.unassignedGroups ?? []
+      });
+      if (key === detailKey) redrawDetail();
     }
-    const generationChanged = previousGeneration !== state.data?.generatedAt;
-    if (generationChanged) checkResults.clear();
-    if (state.screen === "management") {
-      renderManagement();
-      const row = state.data?.model?.rows?.find((item) => item.key === detailKey);
-      if (generationChanged && detailKey && row) post("check", row.detail.checkRef);
-    }
-    else renderList();
-  });
-  window.addEventListener("message", (event) => {
-    if (event.data?.type !== "checkResult") return;
-    const key = event.data.unitPath && event.data.patternProfile
-      ? `${event.data.repoId}\0${event.data.unitPath}\0${event.data.patternProfile}`
-      : `${event.data.repoId}\0unassigned`;
-    checkResults.set(key, {
-      groups: event.data.groups ?? [],
-      gapsTotal: event.data.gapsTotal ?? 0,
-      checked: event.data.checked ?? "",
-      unchecked: event.data.unchecked ?? "",
-      unassignedGroups: event.data.unassignedGroups ?? []
-    });
-    if (state?.screen === "management") renderManagement();
   });
   window.addEventListener("keydown", (event) => {
     if (event.key === "F5" && state?.screen === "management") {

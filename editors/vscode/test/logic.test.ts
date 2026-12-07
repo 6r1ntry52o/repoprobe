@@ -9,6 +9,7 @@ import {
   gapKindText,
   jobBandRows,
   jobCell,
+  jobOverlay,
   japaneseOrphanReason,
   gapReasonName,
   formatSize,
@@ -17,7 +18,9 @@ import {
   patternQuickPickItems,
   parseStatus,
   previousRepos,
+  patternKey,
   repositoryForPath,
+  setActivePattern,
   statusBarText,
   workspaceList
 } from "../src/logic";
@@ -344,7 +347,12 @@ test("status bar and quick picks use active patterns, order, skipped policies, a
     created_at: "2026-12-05T22:19:00+09:00", started_at: "2026-12-05T22:19:18+09:00",
     finished_at: null, progress: { percentage: 37 }, result: null, error: null, log: null
   };
-  assert.equal(statusBarText(status, "repo-a", [running]), "$(sync~spin) 共有  索引 37%");
+  assert.equal(statusBarText(status, "repo-a", [running]), "$(sync~spin) 共有  索引 Debug|x64 37%");
+  // The running job's pattern, and how many more wait.
+  assert.equal(
+    statusBarText(status, "repo-a", [{ ...running, id: "a", state: "queued", profile: "Debug|x86" }, { ...running, id: "b" }]),
+    "$(sync~spin) 共有  索引 Debug|x64 37%  +1"
+  );
   const items = patternQuickPickItems(status, "repo-a", [running]);
   assert.deepEqual(items.map((item) => item.label), [
     "▶ XX.sln  Debug|x64",
@@ -613,4 +621,70 @@ test("previousRepos names the repositories a status shows from their previous re
   second.previous = { reason: "reading", read_at: null };
   const name = (path: string): string => path.split(/[\\/]/).filter(Boolean).pop() ?? "";
   assert.deepEqual(previousRepos(copy), { job: [name(first.path)], reading: [name(second.path)] });
+});
+
+const runningIndex = {
+  format_version: 1, id: "job-1", kind: "index" as const, repo: "repo-a",
+  unit: "XX.sln", profile: "Debug|x86", state: "running" as const,
+  created_at: "2026-12-05T22:19:00+09:00", started_at: "2026-12-05T22:19:18+09:00",
+  finished_at: null, progress: { percentage: 45, message: "indexing 12/30" }, result: null, error: null, log: "C:\\job-1.log"
+};
+
+test("the job overlay names the cells a running job changes and leaves the model without jobs alone", () => {
+  const base = managementModel(status, "C:\\src\\ws\\一番.code-workspace", undefined, []);
+  const key = patternKey("repo-a", "XX.sln", "Debug|x86");
+  const row = base.rows.find((item) => item.key === key)!;
+  const indexCell = row.cells[9];
+  const overlay = jobOverlay(base.rows, [runningIndex], Date.parse("2026-12-05T22:20:00+09:00"));
+  assert.deepEqual(Object.keys(overlay), [key]);
+  assert.equal(overlay[key]?.cells[9]?.text, "… 45%");
+  assert.equal(overlay[key]?.cells[9]?.jobId, "job-1");
+  assert.deepEqual(overlay[key]?.kinds, ["index"]);
+  assert.equal(overlay[key]?.running, true);
+  assert.deepEqual(row.cells[9], indexCell, "the base model keeps its cells");
+  // managementModel with the jobs still lays them over its cells (the status bar, older callers).
+  const withJobs = managementModel(status, "C:\\src\\ws\\一番.code-workspace", undefined, [runningIndex]);
+  assert.equal(withJobs.rows.find((item) => item.key === key)?.cells[9]?.text.startsWith("… "), true);
+  // A queued job is not running; a mirror job goes on the representative row.
+  const mirror = { ...runningIndex, id: "job-2", kind: "mirror" as const, unit: "", profile: "", state: "queued" as const };
+  const both = jobOverlay(base.rows, [mirror]);
+  const representative = base.rows.find((item) => item.repoId === "repo-a" && item.representative)!;
+  assert.equal(both[representative.key]?.cells[12]?.text, "… 待ち");
+  assert.equal(both[representative.key]?.running, false);
+  assert.deepEqual(jobOverlay(base.rows, [{ ...runningIndex, state: "succeeded" as const }]), {});
+});
+
+test("job band rows say which repository, unit and pattern a job works on", () => {
+  const rows = jobBandRows(status, [{ ...runningIndex, unit: "src/sub/XX.sln" }], Date.parse("2026-12-05T22:20:00+09:00"));
+  assert.equal(rows[0]?.repoName, "共有");
+  assert.equal(rows[0]?.unitName, "XX.sln");
+  assert.equal(rows[0]?.profile, "Debug|x86");
+  assert.equal(rows[0]?.rowKey, patternKey("repo-a", "src/sub/XX.sln", "Debug|x86"));
+  assert.equal(rows[0]?.percentage, 45);
+  assert.equal(rows[0]?.message, "indexing 12/30");
+  assert.equal(rows[0]?.hasLog, true);
+  const done = jobBandRows(status, [{ ...runningIndex, state: "succeeded" as const, finished_at: "2026-12-05T22:19:50+09:00", log: null }]);
+  assert.equal(done[0]?.message, "");
+  assert.equal(done[0]?.hasLog, false);
+  assert.equal(jobBandRows(status, [{ ...runningIndex, kind: "mirror" as const, unit: "", profile: "" }])[0]?.rowKey, null);
+  // A build names the log its lazymsbuild writes.
+  assert.equal(jobBandRows(status, [{ ...runningIndex, kind: "build" as const, log: null, live_log: "C:\\lazy\\run.log" }])[0]?.hasLog, true);
+});
+
+test("setActivePattern moves the ▶ within the repository at once", () => {
+  const copy = structuredClone(status);
+  assert.equal(setActivePattern(copy, "repo-a", "XX.sln", "Debug|x86"), true);
+  const actives = copy.repos[0]!.units.flatMap((unit) => unit.patterns.filter((pattern) => pattern.active).map((pattern) => `${unit.path} ${pattern.profile}`));
+  assert.deepEqual(actives, ["XX.sln Debug|x86"]);
+  const model = managementModel(copy, "C:\\src\\ws\\一番.code-workspace");
+  assert.equal(model.rows.find((row) => row.active)?.key, patternKey("repo-a", "XX.sln", "Debug|x86"));
+  assert.equal(setActivePattern(copy, "repo-a", "XX.sln", "Nope|x64"), false);
+  assert.equal(setActivePattern(copy, "no-such-repo", "XX.sln", "Debug|x64"), false);
+});
+
+test("previousRepos names the job a repository waits for", () => {
+  const copy = structuredClone(status);
+  copy.repos[0]!.previous = { reason: "job", read_at: null };
+  assert.deepEqual(previousRepos(copy, [runningIndex]).job, ["共有（索引 Debug|x86）"]);
+  assert.deepEqual(previousRepos(copy, []).job, ["共有"]);
 });

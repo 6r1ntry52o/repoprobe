@@ -142,7 +142,12 @@ its JSON anywhere else. See [`docs/ai-agent.md`](docs/ai-agent.md).
 
 `editors/vscode` contains the repoprobe ledger extension. It shows registered
 workspaces, this window's repositories and the active lazymsbuild pattern, and the per-pattern
-database/index state, and can start builds and checks. **Make This Workspace Analysable**
+database/index state, and can start builds and checks. The screen draws the status in hand at
+once and reads a new one in the background (when it is older than 30 seconds, after a switch,
+when jobs end, or on **Refresh**); its header row and left columns stay in sight. The jobs band
+names each job's repository, unit and pattern with its progress; **Follow log** (or the command
+**Follow Job Log**) shows a job's log in a terminal as it is written — for a build, the log
+lazymsbuild writes. **Make This Workspace Analysable**
 runs `repoprobe prepare` for the window's `.code-workspace`. For AI agents it contributes the
 language model tools `repoprobe_prepare`, `repoprobe_status` and `repoprobe_check`, and puts the
 bundled tools on the `PATH` of VS Code's terminals. The packaged Windows extension is

@@ -16,7 +16,10 @@
 }
 
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 280px; }
+/* The screen is one column as tall as the window: the toolbar and the jobs band stay, and only
+   the table scrolls, inside its own box, so its header row and left columns stay in sight. */
+html, body { height: 100%; }
+body { margin: 0; min-width: 280px; overflow: hidden; background: var(--vscode-editor-background); }
 button, input { font: inherit; }
 button {
   border: 1px solid var(--vscode-button-border, transparent);
@@ -41,6 +44,7 @@ button.danger {
   background: transparent;
   border-color: var(--vscode-inputValidation-errorBorder);
 }
+button:disabled { cursor: default; opacity: .5; }
 .link-button {
   padding: 0;
   border: 0;
@@ -55,23 +59,24 @@ button.danger {
   text-decoration: underline;
 }
 
-#app { padding: var(--space-5); }
+#app { display: flex; flex-direction: column; height: 100vh; }
 .toolbar {
-  position: sticky;
-  z-index: 20;
-  top: 0;
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--space-3);
   min-height: 42px;
-  margin: calc(-1 * var(--space-5)) calc(-1 * var(--space-5)) var(--space-4);
+  margin: 0 0 var(--space-3);
   padding: var(--space-2) var(--space-5);
   border-bottom: 1px solid var(--vscode-panel-border);
   background: var(--vscode-editor-background);
 }
 .toolbar h1 { flex: 0 0 auto; margin: 0; font-size: 1.25em; font-weight: 600; }
-.toolbar-actions { display: flex; gap: var(--space-2); margin-left: auto; }
-.management-context { overflow: hidden; color: var(--vscode-descriptionForeground); text-overflow: ellipsis; white-space: nowrap; }
+.toolbar-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-left: auto; }
+.loading-indicator { align-self: center; color: var(--vscode-descriptionForeground); white-space: nowrap; }
+.loading-indicator:empty { display: none; }
+.notices { flex: none; padding: 0 var(--space-5); }
+.notices:empty { display: none; }
 .notice, .empty {
   margin: 0 0 var(--space-3);
   padding: var(--space-3);
@@ -86,27 +91,15 @@ button.danger {
 .empty { color: var(--vscode-descriptionForeground); text-align: center; }
 .muted { color: var(--vscode-descriptionForeground); }
 
-.workspace-list { display: grid; gap: 1px; background: var(--vscode-panel-border); border: 1px solid var(--vscode-panel-border); }
-.workspace-row {
-  display: grid;
-  grid-template-columns: minmax(180px, 1fr) auto;
-  gap: var(--space-4);
-  align-items: center;
-  padding: var(--space-3) var(--space-4);
-  background: var(--vscode-editor-background);
-  cursor: pointer;
-}
-.workspace-row:hover, .workspace-row:focus, .workspace-row.selected {
-  background: var(--vscode-list-hoverBackground);
-}
-.workspace-row.selected { box-shadow: inset 3px 0 var(--vscode-focusBorder); }
-.workspace-row.is-current { border-left: 3px solid var(--vscode-progressBar-background); padding-left: calc(var(--space-4) - 3px); }
-.workspace-table, .orphan-table { width: 100%; border-collapse: collapse; table-layout: auto; }
+/* The workspace list */
+.screen-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0 var(--space-5) var(--space-5); }
+.workspace-table, .orphan-table { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: auto; }
 .workspace-table th, .workspace-table td, .orphan-table th, .orphan-table td {
   padding: 7px 9px;
   border-bottom: 1px solid var(--vscode-panel-border);
   text-align: left;
 }
+.workspace-table th, .orphan-table th { position: sticky; z-index: 2; top: 0; background: var(--vscode-editor-background); }
 .workspace-table tr.selected, .workspace-table tbody tr:hover { background: var(--vscode-list-hoverBackground); }
 .workspace-marker { width: 1.5rem; color: var(--vscode-progressBar-background); }
 .number, .numeric, .time {
@@ -118,21 +111,6 @@ button.danger {
 /* Headers keep the UI font; only the values are monospaced. */
 th.number, th.numeric, th.time { font-family: inherit; }
 .path-cell { max-width: 34rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.workspace-identity, .orphan-copy { display: flex; min-width: 0; flex-direction: column; gap: var(--space-1); }
-.workspace-heading, .repository-heading { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
-.workspace-heading strong, .repository-heading strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.counts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); color: var(--vscode-descriptionForeground); }
-.count, .marker {
-  padding: 1px 6px;
-  border-radius: 9px;
-  background: var(--vscode-badge-background);
-  color: var(--vscode-badge-foreground);
-}
-.marker { font-size: .85em; }
-.status { display: inline-block; padding: 1px 5px; border-radius: 2px; }
-.status-ok, .status-good, .status-ready { color: var(--vscode-testing-iconPassed); background: color-mix(in srgb, currentColor 12%, transparent); }
-.status-warning, .status-warn, .status-skipped { color: var(--vscode-editorWarning-foreground); }
-.status-error, .status-bad, .status-failed { color: var(--vscode-errorForeground); }
 .orphan-summary {
   display: flex;
   align-items: center;
@@ -142,28 +120,22 @@ th.number, th.numeric, th.time { font-family: inherit; }
   padding: var(--space-3) var(--space-4);
   border: 1px solid var(--vscode-panel-border);
 }
+.orphans-panel { margin-top: var(--space-5); }
 
-.management-heading, .section-heading {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-3);
-  min-width: 0;
-  margin-bottom: var(--space-3);
+/* The management screen */
+.filter-bar { display: flex; flex: none; flex-wrap: wrap; gap: var(--space-3); align-items: center; margin-bottom: var(--space-3); padding: 0 var(--space-5); }
+.filter-option { display: inline-flex; gap: var(--space-1); align-items: center; }
+.summary { margin-right: var(--space-2); font-weight: 600; }
+.table-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  /* Its size comes from the window, not the table: changes around it (the jobs band, notices)
+     do not lay the table out again. */
+  contain: strict;
+  margin: 0 var(--space-5) var(--space-3);
+  border: 1px solid var(--vscode-panel-border);
 }
-.management-heading h2, .section-heading h2 { margin: 0; font-size: 1.1em; }
-.management-heading .path-copy { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.filter-bar { display: flex; gap: var(--space-3); align-items: center; margin-bottom: var(--space-3); }
-.filter-search {
-  min-width: 180px;
-  padding: 5px 7px;
-  border: 1px solid var(--vscode-input-border, transparent);
-  color: var(--vscode-input-foreground);
-  background: var(--vscode-input-background);
-}
-.filter-buttons { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-.filter { border-color: transparent; color: var(--vscode-foreground); background: transparent; }
-.filter:hover, .filter.active { border-color: var(--vscode-focusBorder); background: var(--vscode-list-hoverBackground); }
-.table-scroll { width: 100%; overflow: auto; border: 1px solid var(--vscode-panel-border); }
 .repository-table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; }
 .repository-table th, .repository-table td {
   max-width: 28rem;
@@ -174,6 +146,7 @@ th.number, th.numeric, th.time { font-family: inherit; }
   vertical-align: middle;
   overflow-wrap: anywhere;
 }
+/* The header row stays at the top of the table's box; the four left columns stay at its left. */
 .repository-table th {
   position: sticky;
   z-index: 12;
@@ -182,31 +155,44 @@ th.number, th.numeric, th.time { font-family: inherit; }
   background: var(--vscode-sideBar-background);
   font-weight: 600;
 }
-.repository-table tbody tr { background: var(--vscode-editor-background); }
-.repository-table tbody tr:not(.detail-row):hover { background: var(--vscode-list-hoverBackground); }
-.repository-table tbody tr.selected { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
-.repository-table tbody tr.active-row td:first-child { box-shadow: inset 3px 0 var(--vscode-progressBar-background); }
-.repository-table tbody tr.is-blank { opacity: .72; }
-.repository-table tbody tr.is-blank td:not(.fixed-column) { color: var(--vscode-descriptionForeground); }
 .repository-table .fixed-column {
   position: sticky;
   z-index: 3;
   background: var(--vscode-editor-background);
 }
 .repository-table th.fixed-column { z-index: 14; background: var(--vscode-sideBar-background); }
-.more-columns { float: right; margin-left: var(--space-2); color: var(--vscode-descriptionForeground); }
-.repository-table .fixed-column[style*="--fixed-index: 0"] { left: 0; width: var(--fixed-one); min-width: var(--fixed-one); }
-.repository-table .fixed-column[style*="--fixed-index: 1"] { left: var(--fixed-one); width: var(--fixed-two); min-width: var(--fixed-two); }
-.repository-table .fixed-column[style*="--fixed-index: 2"] { left: calc(var(--fixed-one) + var(--fixed-two)); width: var(--fixed-three); min-width: var(--fixed-three); }
-.repository-table .fixed-column[style*="--fixed-index: 3"] {
+.repository-table .fixed-0 { left: 0; width: var(--fixed-one); min-width: var(--fixed-one); }
+.repository-table .fixed-1 { left: var(--fixed-one); width: var(--fixed-two); min-width: var(--fixed-two); }
+.repository-table .fixed-2 { left: calc(var(--fixed-one) + var(--fixed-two)); width: var(--fixed-three); min-width: var(--fixed-three); }
+.repository-table .fixed-3 {
   left: calc(var(--fixed-one) + var(--fixed-two) + var(--fixed-three));
   width: var(--fixed-four);
   min-width: var(--fixed-four);
   box-shadow: 3px 0 5px -4px var(--vscode-panel-border);
 }
-.repository-identity { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
-.repository-description { color: var(--vscode-descriptionForeground); font-size: .9em; }
-.active-dot { color: var(--vscode-progressBar-background); }
+.more-columns { float: right; margin-left: var(--space-2); color: var(--vscode-descriptionForeground); }
+.repository-table tbody tr { background: var(--vscode-editor-background); }
+.repository-table tbody tr:not(.detail-row):not(.repo-heading-row):hover { background: var(--vscode-list-hoverBackground); }
+.repository-table tbody tr.selected { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
+.repository-table tbody tr.selected td.fixed-column { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
+.repository-table tbody tr.active-row td:first-child { box-shadow: inset 3px 0 var(--vscode-progressBar-background); }
+/* A row with a job: its left columns are tinted, a running one is marked at their edge. */
+.repository-table tbody tr.has-job td.fixed-column { background: color-mix(in srgb, var(--vscode-progressBar-background) 12%, var(--vscode-editor-background)); }
+.repository-table tbody tr.job-running td.fixed-3 { box-shadow: 3px 0 5px -4px var(--vscode-panel-border), inset -3px 0 var(--vscode-progressBar-background); }
+.repository-table tbody tr.is-pending { opacity: .75; }
+/* A running job's cell: a box of fixed size whose text changes every second without laying the
+   table out again (size and layout containment make it a relayout boundary). */
+.job-link {
+  display: inline-block;
+  width: 7.5em;
+  height: 1.4em;
+  overflow: hidden;
+  color: var(--vscode-progressBar-background);
+  line-height: 1.4em;
+  white-space: nowrap;
+  contain: strict;
+  vertical-align: middle;
+}
 .detail-row td { padding: var(--space-3); background: var(--vscode-textBlockQuote-background); }
 .repo-heading-row td { padding: 0; background: var(--vscode-sideBar-background); }
 .repo-heading {
@@ -229,8 +215,8 @@ th.number, th.numeric, th.time { font-family: inherit; }
 .mark-none, .muted { color: var(--vscode-descriptionForeground); }
 .mark-new { color: var(--vscode-charts-purple); }
 .active-marker { color: var(--vscode-progressBar-background); }
-.filter-option { display: inline-flex; gap: var(--space-1); align-items: center; }
-.summary { margin-right: var(--space-2); font-weight: 600; }
+
+/* A row's details */
 .check-summary { display: grid; gap: var(--space-2); margin-top: var(--space-3); }
 .check-paths { margin: 0; padding-left: 1.4rem; }
 .check-paths li { padding: 2px 0; }
@@ -245,12 +231,8 @@ th.number, th.numeric, th.time { font-family: inherit; }
 .repository-detail h4 { margin: 0 0 var(--space-2); }
 .repository-detail p { margin: var(--space-1) 0; }
 .outside-line { display: flex; gap: var(--space-2); align-items: baseline; padding: 2px 0; }
-.code { font-family: var(--vscode-editor-font-family, monospace); }
-.pattern-details ul { margin: var(--space-2) 0 0; padding: 0; list-style: none; }
-.pattern-details li { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-2); padding: 3px 0; }
-code { font-family: var(--vscode-editor-font-family, monospace); }
+.code, code { font-family: var(--vscode-editor-font-family, monospace); }
 
-.orphans-panel { margin-top: var(--space-5); }
 .context-menu {
   position: fixed;
   z-index: 100;
@@ -263,38 +245,56 @@ code { font-family: var(--vscode-editor-font-family, monospace); }
 }
 .context-menu button { border-color: transparent; text-align: left; background: transparent; color: var(--vscode-foreground); }
 .context-menu button:hover:not(:disabled) { background: var(--vscode-list-hoverBackground); }
-button:disabled { cursor: default; opacity: .5; }
+
+/* The jobs band: one job per line — kind, repository・unit・pattern (never cut off), progress,
+   time, the latest line of its log, and its buttons. */
 .jobs-band {
-  position: sticky;
-  bottom: 0;
-  z-index: 30;
-  margin: var(--space-4) calc(-1 * var(--space-5)) calc(-1 * var(--space-5));
-  padding: var(--space-3) var(--space-5);
+  flex: none;
+  max-height: 35vh;
+  overflow: auto;
+  padding: var(--space-2) var(--space-5) var(--space-3);
   border-top: 1px solid var(--vscode-panel-border);
   background: var(--vscode-sideBar-background);
 }
+.jobs-band[hidden] { display: none; }
 .jobs-band h2 { margin: 0 0 var(--space-2); font-size: 1em; }
-.job-row { display: flex; align-items: center; gap: var(--space-3); padding: 3px 0; }
-.job-summary { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.job-result { color: var(--vscode-progressBar-background); white-space: nowrap; }
+.job-list {
+  display: grid;
+  grid-template-columns: max-content max-content 11rem max-content minmax(0, 1fr) max-content;
+  column-gap: var(--space-3);
+  row-gap: 3px;
+  align-items: center;
+}
+.job-row { display: contents; }
+.job-kind { padding: 1px 6px; border: 1px solid var(--vscode-panel-border); border-radius: 2px; text-align: center; white-space: nowrap; }
+.job-running .job-kind { border-color: var(--vscode-progressBar-background); color: var(--vscode-progressBar-background); }
+.job-target { display: inline-flex; gap: var(--space-2); align-items: baseline; color: var(--vscode-foreground); white-space: nowrap; overflow-wrap: normal; }
+.job-target:hover { color: var(--vscode-textLink-activeForeground); }
+.job-unit { color: var(--vscode-descriptionForeground); }
+.job-profile { font-family: var(--vscode-editor-font-family, monospace); font-weight: 600; }
+.job-progress { display: inline-flex; gap: var(--space-2); align-items: center; white-space: nowrap; }
+.job-bar { position: relative; flex: 1 1 auto; height: 4px; min-width: 5rem; background: var(--vscode-panel-border); }
+.job-bar-fill { position: absolute; top: 0; bottom: 0; left: 0; background: var(--vscode-progressBar-background); }
+.job-percent, .job-elapsed { font-family: var(--vscode-editor-font-family, monospace); white-space: nowrap; }
+.job-message {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--vscode-descriptionForeground);
+  font-family: var(--vscode-editor-font-family, monospace);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.job-controls { display: inline-flex; gap: var(--space-2); justify-content: flex-end; }
+.job-controls button { padding: 2px 8px; }
+.job-result { white-space: nowrap; }
 .job-succeeded .job-result { color: var(--vscode-testing-iconPassed); }
 .job-failed .job-result, .job-cancelled .job-result { color: var(--vscode-errorForeground); }
-.orphan-list { display: grid; border: 1px solid var(--vscode-panel-border); }
-.orphan-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  padding: var(--space-3);
-  border-bottom: 1px solid var(--vscode-panel-border);
-}
-.orphan-row:last-child { border-bottom: 0; }
-.orphan-actions { display: flex; align-items: center; flex: 0 0 auto; gap: var(--space-3); }
 
 @media (max-width: 560px) {
-  #app { padding: var(--space-3); }
-  .toolbar { margin: calc(-1 * var(--space-3)) calc(-1 * var(--space-3)) var(--space-3); padding: var(--space-2) var(--space-3); flex-wrap: wrap; }
-  .workspace-row { grid-template-columns: 1fr; }
-  .counts { justify-content: flex-start; }
-  .filter-bar, .orphan-row { align-items: stretch; flex-direction: column; }
+  .toolbar { padding: var(--space-2) var(--space-3); flex-wrap: wrap; }
+  .notices, .filter-bar, .screen-scroll, .jobs-band { padding-left: var(--space-3); padding-right: var(--space-3); }
+  .table-scroll { margin-left: var(--space-3); margin-right: var(--space-3); }
+  .filter-bar { align-items: stretch; flex-direction: column; }
+  .job-list { grid-template-columns: max-content minmax(0, 1fr); }
+  .job-progress, .job-elapsed, .job-message, .job-controls { grid-column: 2; }
 }

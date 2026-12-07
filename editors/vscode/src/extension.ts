@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
-import { delimiter } from "node:path";
+import { mkdirSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import * as vscode from "vscode";
 import {
   CheckInput,
@@ -25,17 +26,23 @@ import {
   gapKindDefinitions,
   gapKindName,
   gapReasonName,
+  isActiveJob,
   jobBandRows,
+  jobKindName,
+  jobOverlay,
   japaneseOrphanReason,
+  ManagementModel,
   managementModel,
   parseStatus,
   patternQuickPickItems,
   previousRepos,
   repositoryForPath,
+  setActivePattern,
   statusBarText,
   uncheckedText,
   workspaceList
 } from "./logic";
+import { FollowedJob, LogFollower } from "./logview";
 import { ProcessResult, runProcess } from "./run";
 import { bundledBin, cliEnvironment, resolveCli } from "./toolchain";
 
@@ -45,7 +52,6 @@ let statusError: string | undefined;
 let currentPanel: vscode.WebviewPanel | undefined;
 let screen: "list" | "management" = "list";
 let selectedWorkspace: string | undefined;
-let refreshInFlight: Promise<Status> | undefined;
 let lastFilters: ManagementFilters = { targetOnly: false, showHidden: false };
 let extensionContext: vscode.ExtensionContext;
 let registrationOfferStarted = false;
@@ -74,7 +80,15 @@ interface WebviewAction {
   jobId?: string;
 }
 
+let cachedStrings: WebviewStrings | undefined;
+
+/** The screen's words: the same for the whole session, so made once. */
 function strings(): WebviewStrings {
+  cachedStrings ??= makeStrings();
+  return cachedStrings;
+}
+
+function makeStrings(): WebviewStrings {
   return {
     workspaces: vscode.l10n.t("Workspaces"),
     currentRepository: vscode.l10n.t("This Window's Repositories"),
@@ -153,7 +167,13 @@ function strings(): WebviewStrings {
     openLog: vscode.l10n.t("Open log"),
     lastBuild: vscode.l10n.t("Last build"),
     check: vscode.l10n.t("Check"),
-    checking: vscode.l10n.t("Checking…")
+    checking: vscode.l10n.t("Checking…"),
+    followLog: vscode.l10n.t("Follow log"),
+    followLogHelp: vscode.l10n.t("Show the log in a terminal as it is written"),
+    showRow: vscode.l10n.t("Show this pattern's row"),
+    switching: vscode.l10n.t("Switching…"),
+    running: vscode.l10n.t("Running"),
+    waiting: vscode.l10n.t("Waiting")
   };
 }
 
@@ -321,6 +341,7 @@ async function afterPrepare(report: PrepareReport | undefined): Promise<void> {
       }
     }
   }
+  invalidateStatus();
   await refreshAll();
 }
 
@@ -418,7 +439,7 @@ function exposeBundledTools(context: vscode.ExtensionContext): void {
 }
 
 function activeJobList(): Job[] {
-  return jobs.filter((job) => job.state === "queued" || job.state === "running");
+  return jobs.filter(isActiveJob);
 }
 
 function mergeJobs(incoming: Job[]): void {
@@ -440,14 +461,20 @@ async function updateStatusBar(): Promise<void> {
   const active = match.repo.units.flatMap((unit) => unit.patterns.map((pattern) => ({ unit, pattern }))).find(({ pattern }) => pattern.active);
   const db = active?.pattern.db;
   const index = active?.pattern.index;
+  // Every job of the repository with its pattern: which configuration is being indexed or built.
+  const running = activeJobList().filter((job) => job.repo === match.repo.id).map((job) =>
+    `${job.state === "running" ? "…" : "待ち"} ${jobKindName(job.kind)}: ${job.unit ? `${job.unit} ` : ""}${job.profile}${job.progress?.message ? `\n    ${job.progress.message}` : ""}`
+  );
   statusBar.tooltip = [
-    active ? `${active.unit.path} ${active.pattern.profile}` : "",
+    active ? `▶ ${active.unit.path} ${active.pattern.profile}` : "",
     `DB: ${db ? `${formatTime(db.at)}・${db.entries} 項目` : "無し"}`,
-    `索引: ${index ? `${index.state === "stale" ? "古い" : "済"}・${index.files} ファイル` : "無し"}`
+    `索引: ${index ? `${index.state === "stale" ? "古い" : "済"}・${index.files} ファイル` : "無し"}`,
+    ...running
   ].filter(Boolean).join("\n");
   statusBar.show();
 }
 
+/** While jobs run (or a log is followed), their state is read every second. */
 function scheduleJobPolling(): void {
   if (jobPollTimer || jobPollInFlight || activeJobList().length === 0) return;
   jobPollTimer = setTimeout(() => {
@@ -459,25 +486,165 @@ function scheduleJobPolling(): void {
   }, 1000);
 }
 
+/**
+ * Reads the jobs (a quarter of a second, not a status). The screen gets only the jobs and the cells
+ * they change; when the last job ends, the status is read again for what the jobs made.
+ */
 async function pollJobs(): Promise<void> {
+  const before = activeJobList().length;
   try {
     const parsed: unknown = JSON.parse(await runCli(["jobs", "--json"]));
     if (!Array.isArray(parsed)) throw new Error("jobs response must be an array");
     jobs = parsed as Job[];
-    await updateStatusBar();
-    await postPanelState();
   } catch (error) {
     statusError = error instanceof Error ? error.message : String(error);
     await postPanelState();
     return;
   }
-  if (activeJobList().length === 0) await refreshAll();
+  await updateStatusBar();
+  await postPanelState();
+  // A job that ended since the status was read (also one started elsewhere that ran between polls).
+  const endedSinceRead = jobs.some((job) => !isActiveJob(job) && job.finished_at !== null &&
+    Date.parse(job.finished_at) > statusReadAt);
+  if (activeJobList().length === 0 && (before > 0 || endedSinceRead)) {
+    invalidateStatus();
+    await refreshAll();
+  }
+  scheduleJobPolling();
 }
 
-async function restartClangd(): Promise<void> {
-  if ((await vscode.commands.getCommands(true)).includes("clangd.restart")) {
-    await vscode.commands.executeCommand("clangd.restart");
+/** Restarting clangd does not hold the screen: the switch shows at once. */
+function restartClangd(): void {
+  void (async () => {
+    try {
+      if ((await vscode.commands.getCommands(true)).includes("clangd.restart")) {
+        await vscode.commands.executeCommand("clangd.restart");
+      }
+    } catch {
+      // clangd may not be running in this window; it reads the settings when it starts.
+    }
+  })();
+}
+
+let jobsWatcher: vscode.FileSystemWatcher | undefined;
+let jobsWatcherRoot: string | undefined;
+let jobsWatchTimer: ReturnType<typeof setTimeout> | undefined;
+
+/**
+ * Jobs that something else starts (fix when a workspace opens, git hooks, an agent through the
+ * MCP server or the CLI) show without waiting for the next status: a job file that changes while
+ * no job is known to run reads the jobs once.
+ */
+function watchJobs(root: string): void {
+  if (jobsWatcherRoot === root) return;
+  jobsWatcher?.dispose();
+  jobsWatcher = undefined;
+  jobsWatcherRoot = root;
+  // The folder exists once a first job ran; a watcher on a missing folder never sees it appear.
+  const folder = join(root, "run", "jobs");
+  try {
+    mkdirSync(folder, { recursive: true });
+  } catch {
+    return;
   }
+  jobsWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(folder), "*.json"));
+  const changed = (): void => {
+    if (jobsWatchTimer || jobPollTimer || jobPollInFlight) return;
+    jobsWatchTimer = setTimeout(() => {
+      jobsWatchTimer = undefined;
+      if (!jobPollTimer && !jobPollInFlight) {
+        jobPollInFlight = pollJobs().finally(() => {
+          jobPollInFlight = undefined;
+          scheduleJobPolling();
+        });
+      }
+    }, 300);
+  };
+  jobsWatcher.onDidCreate(changed);
+  jobsWatcher.onDidChange(changed);
+  extensionContext.subscriptions.push(jobsWatcher);
+}
+
+// --- Following a job's log ---
+
+const followers = new Map<string, vscode.Terminal>();
+
+/** The log of a job that ended: a database or build's lazymsbuild log, else the job's own. */
+function finishedLog(job: Job): string | undefined {
+  const lazyLog = typeof job.result?.log === "string" ? job.result.log : undefined;
+  return job.kind === "build" || job.kind === "db" ? job.live_log ?? lazyLog ?? job.log ?? undefined : job.log ?? undefined;
+}
+
+function followedJob(id: string): FollowedJob {
+  const job = jobs.find((item) => item.id === id);
+  if (!job) return { path: undefined, done: true, outcome: vscode.l10n.t("The job is no longer listed.") };
+  const done = !isActiveJob(job);
+  // A running database or build writes its log through lazymsbuild: the job names it once the run
+  // starts (live_log). The job's own log gets lazymsbuild's output only at the end.
+  const path = done ? finishedLog(job)
+    : job.kind === "build" || job.kind === "db" ? job.live_log ?? undefined : job.log ?? undefined;
+  const outcome = job.state === "succeeded" ? "✓ 成功"
+    : job.state === "cancelled" ? "✕ 中止"
+      : job.state === "failed" ? `✕ 失敗${job.error ? `: ${job.error.split(/\r?\n/, 1)[0]}` : ""}` : undefined;
+  return { path, done, outcome };
+}
+
+/** Opens (or shows again) a terminal that follows the job's log as it is written. */
+function followJobLog(id: string): void {
+  const open = followers.get(id);
+  if (open) {
+    open.show(true);
+    return;
+  }
+  const job = jobs.find((item) => item.id === id);
+  if (!job) return;
+  const repoName = status?.repos.find((repo) => repo.id === job.repo)?.path.split(/[\\/]/).filter(Boolean).pop() ?? job.repo;
+  const name = `${jobKindName(job.kind)} ${repoName}${job.profile ? ` ${job.profile}` : ""}`;
+  const terminal = vscode.window.createTerminal({
+    name,
+    iconPath: new vscode.ThemeIcon("output"),
+    pty: new LogFollower(() => followedJob(id), () => { followers.delete(id); })
+  });
+  followers.set(id, terminal);
+  terminal.show(true);
+  scheduleJobPolling();
+}
+
+/** The command: follows the given job's log, or asks which job's. */
+async function followJobLogCommand(id?: unknown): Promise<void> {
+  if (typeof id !== "string" || !id) {
+    await chooseJobToFollow();
+    return;
+  }
+  if (!jobs.some((job) => job.id === id)) {
+    try {
+      jobs = JSON.parse(await runCli(["jobs", "--json"])) as Job[];
+    } catch (error) {
+      await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
+      return;
+    }
+  }
+  followJobLog(id);
+}
+
+async function chooseJobToFollow(): Promise<void> {
+  try {
+    jobs = JSON.parse(await runCli(["jobs", "--json"])) as Job[];
+  } catch (error) {
+    await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
+    return;
+  }
+  const items = [...jobs].reverse().map((job) => ({
+    label: `${jobKindName(job.kind)}  ${job.unit ? `${job.unit} ` : ""}${job.profile}`,
+    description: `${status?.repos.find((repo) => repo.id === job.repo)?.path ?? job.repo}・${job.state === "running" ? "実行中" : job.state === "queued" ? "待ち" : job.state === "succeeded" ? "✓" : "✕"}`,
+    id: job.id
+  }));
+  if (items.length === 0) {
+    await vscode.window.showInformationMessage(vscode.l10n.t("No jobs ran recently."));
+    return;
+  }
+  const selected = await vscode.window.showQuickPick(items, { title: vscode.l10n.t("Follow a job's log") });
+  if (selected) followJobLog(selected.id);
 }
 
 function parseJob(text: string): Job {
@@ -488,22 +655,65 @@ function parseJob(text: string): Job {
 
 /** A first status of a large workspace reads every repository: it may take minutes. */
 const STATUS_TIMEOUT_MS = 300_000;
-let statusGeneration = 0;
-let statusLoadingSince: number | undefined;
+/**
+ * Opening the screen, going back, or showing a view reads the status again only when the one in
+ * hand is older than this (a status takes seconds; at work tens of seconds): the screen draws the
+ * one in hand at once. The refresh button, a switch, a job's end and registering always read again.
+ */
+const STATUS_FRESH_MS = 30_000;
+
+interface StatusRun {
+  id: number;
+  /** `statusEpoch` when it started: it shows every change made before. */
+  epoch: number;
+  startedAt: number;
+  promise: Promise<Status>;
+}
+
+/** When the read of `status` started (what happened after it may be missing from it). */
+let statusReadAt = 0;
+/** Bumped by every change a status must show (a switch, the end of jobs, registering, refresh). */
+let statusEpoch = 0;
+let statusRun: StatusRun | undefined;
+let queuedStatus: Promise<Status> | undefined;
+let statusRunCount = 0;
+let appliedStatusRun = 0;
+/** Bumped whenever what the screen draws from the status changes. */
+let statusRevision = 0;
 let loadingTimer: ReturnType<typeof setInterval> | undefined;
+/** Switches the status may not show yet (it was being read before them), by repository. */
+const pendingSwitches = new Map<string, { unit: string; profile: string; epoch: number }>();
+
+/** A status read from now on must be a new one (one being read may predate the change). */
+function invalidateStatus(): void {
+  statusEpoch += 1;
+}
+
+function statusLoading(): boolean {
+  return statusRun !== undefined;
+}
 
 /**
- * Reads `repoprobe status`. A load in progress is shared, unless `force` (registering, the refresh
- * button) asks for a new one or it has run past its timeout; only the newest load's result counts.
+ * Reads `repoprobe status`. One read runs at a time. A read in progress serves every caller when it
+ * started after the last change; otherwise one more read follows it and serves them (so a switch
+ * never shows a status that was being read before it, and two reads never compete).
  */
-async function loadStatus(force = false): Promise<Status> {
-  const recent = statusLoadingSince !== undefined && Date.now() - statusLoadingSince < STATUS_TIMEOUT_MS + 5_000;
-  if (refreshInFlight && recent && !force) return refreshInFlight;
-  const generation = ++statusGeneration;
-  statusError = undefined;
-  statusLoadingSince = Date.now();
-  showLoading();
-  const run = (async () => {
+function loadStatus(): Promise<Status> {
+  if (statusRun && Date.now() - statusRun.startedAt > STATUS_TIMEOUT_MS + 5_000) statusRun = undefined;
+  if (!statusRun) return startStatusRun();
+  if (statusRun.epoch === statusEpoch) return statusRun.promise;
+  queuedStatus ??= statusRun.promise.then(() => undefined, () => undefined).then(() => {
+    queuedStatus = undefined;
+    return loadStatus();
+  });
+  return queuedStatus;
+}
+
+function startStatusRun(): Promise<Status> {
+  const id = ++statusRunCount;
+  const epoch = statusEpoch;
+  const startedAt = Date.now();
+  const promise = (async () => {
     const text = await runCli(["status", "--json"], STATUS_TIMEOUT_MS);
     try {
       return parseStatus(text);
@@ -511,29 +721,43 @@ async function loadStatus(force = false): Promise<Status> {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`${vscode.l10n.t("Could not read the JSON response.")}\n${message}`);
     }
-  })();
-  refreshInFlight = run;
-  try {
-    const loaded = await run;
-    if (generation === statusGeneration) {
-      status = loaded;
-      jobs = loaded.jobs ?? jobs;
-      scheduleJobPolling();
-      schedulePreviousReload();
+  })().then((loaded) => {
+    if (statusRun?.id === id) statusRun = undefined;
+    if (id > appliedStatusRun) {
+      appliedStatusRun = id;
+      applyStatus(loaded, epoch, startedAt);
     }
     return loaded;
-  } catch (error) {
-    if (generation === statusGeneration) {
-      status = undefined;
-      statusError = error instanceof Error ? error.message : String(error);
-    }
+  }, (error: unknown) => {
+    if (statusRun?.id === id) statusRun = undefined;
+    // The status in hand stays on the screen; the error shows above it.
+    if (id > appliedStatusRun) statusError = error instanceof Error ? error.message : String(error);
     throw error;
-  } finally {
-    if (generation === statusGeneration) {
-      refreshInFlight = undefined;
-      statusLoadingSince = undefined;
-    }
+  });
+  statusRun = { id, epoch, startedAt, promise };
+  showLoading();
+  void postPanelState();
+  return promise;
+}
+
+function applyStatus(loaded: Status, epoch: number, startedAt: number): void {
+  for (const [repoId, pending] of pendingSwitches) {
+    if (epoch >= pending.epoch) pendingSwitches.delete(repoId);
+    else setActivePattern(loaded, repoId, pending.unit, pending.profile);
   }
+  status = loaded;
+  statusReadAt = startedAt;
+  statusError = undefined;
+  statusRevision += 1;
+  jobs = loaded.jobs ?? jobs;
+  watchJobs(loaded.root);
+  scheduleJobPolling();
+  schedulePreviousReload();
+}
+
+/** Reads the status again when the one in hand is old (or there is none), without holding anything. */
+function refreshIfStale(): void {
+  if (!status || Date.now() - statusReadAt > STATUS_FRESH_MS) void refreshAll();
 }
 
 let previousReloadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -556,7 +780,7 @@ function schedulePreviousReload(): void {
 
 function previousNotice(): string | undefined {
   if (!status) return undefined;
-  const { job, reading } = previousRepos(status);
+  const { job, reading } = previousRepos(status, jobs);
   const parts: string[] = [];
   if (reading.length > 0) parts.push(vscode.l10n.t("Showing the previous result of {0}: reading it again in the background.", reading.join(", ")));
   if (job.length > 0) parts.push(vscode.l10n.t("Showing the result before the job of {0}: read again when the job ends.", job.join(", ")));
@@ -565,11 +789,12 @@ function previousNotice(): string | undefined {
 
 /** While the first status loads, the views say so (with the seconds so far) instead of "No status". */
 function showLoading(): void {
+  if (status) return;
   workspacesProvider.refresh();
   currentProvider.refresh();
   if (loadingTimer) return;
   loadingTimer = setInterval(() => {
-    if (statusLoadingSince === undefined) {
+    if (!statusRun || status) {
       clearInterval(loadingTimer);
       loadingTimer = undefined;
     }
@@ -580,8 +805,8 @@ function showLoading(): void {
 
 function noStatusText(): string {
   if (statusError) return statusError;
-  if (statusLoadingSince !== undefined) {
-    return vscode.l10n.t("Reading the status… ({0} s)", Math.round((Date.now() - statusLoadingSince) / 1000));
+  if (statusRun) {
+    return vscode.l10n.t("Reading the status… ({0} s)", Math.round((Date.now() - statusRun.startedAt) / 1000));
   }
   return vscode.l10n.t("No status");
 }
@@ -652,20 +877,42 @@ class TreeItem extends vscode.TreeItem {
 const workspacesProvider = new WorkspacesProvider();
 const currentProvider = new CurrentProvider();
 
-async function loadAndIgnoreError(force = false): Promise<void> {
+async function loadAndIgnoreError(): Promise<void> {
   try {
-    await loadStatus(force);
+    await loadStatus();
   } catch {
     // The error is retained by loadStatus and rendered in the tree or panel.
   }
 }
 
-async function refreshAll(force = false): Promise<void> {
-  await loadAndIgnoreError(force);
+/** Reads the status (a change asks for a new one with `invalidateStatus` first) and redraws everything. */
+async function refreshAll(): Promise<void> {
+  await loadAndIgnoreError();
+  redrawAll();
+}
+
+function redrawAll(): void {
   workspacesProvider.refresh();
   currentProvider.refresh();
-  await updateStatusBar();
-  await postPanelState();
+  void updateStatusBar();
+  void postPanelState();
+}
+
+/** The management model of the status in hand, made once per status, workspace and filters. */
+let modelCache: { key: string; model: ManagementModel | undefined; error: string | undefined } | undefined;
+
+function currentModel(): ManagementModel | undefined {
+  if (!status || screen !== "management" || !selectedWorkspace) return undefined;
+  const key = `${statusRevision}\0${selectedWorkspace}\0${lastFilters.targetOnly}\0${lastFilters.showHidden}`;
+  if (modelCache?.key !== key) {
+    try {
+      // Without jobs: the screen lays the running jobs over it (jobOverlay) at every poll.
+      modelCache = { key, model: managementModel(status, selectedWorkspace, lastFilters, []), error: undefined };
+    } catch (error) {
+      modelCache = { key, model: undefined, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  return modelCache.model;
 }
 
 function panelData(): Record<string, unknown> {
@@ -679,14 +926,6 @@ function panelData(): Record<string, unknown> {
   }
   const workspaceRows = workspaceList(status, currentWorkspaceFile());
   const orphanTotal = formatSize(status.orphans.reduce((total, orphan) => total + orphan.size, 0));
-  let model;
-  if (screen === "management" && selectedWorkspace) {
-    try {
-      model = managementModel(status, selectedWorkspace, lastFilters, jobs);
-    } catch (error) {
-      statusError = error instanceof Error ? error.message : String(error);
-    }
-  }
   return {
     generatedAt: status.generated_at,
     workspaceRows,
@@ -696,22 +935,50 @@ function panelData(): Record<string, unknown> {
       sizeText: formatSize(orphan.size)
     })),
     orphanTotal,
-    model,
-    jobs: jobBandRows(status, jobs)
+    model: currentModel()
   };
 }
 
+/** What changes with the jobs and the reading alone: sent every poll without the model. */
+function panelLive(): Record<string, unknown> {
+  const model = currentModel();
+  return {
+    error: statusError ?? modelCache?.error,
+    notice: previousNotice(),
+    loading: statusLoading(),
+    jobs: status ? jobBandRows(status, jobs) : [],
+    overlay: model ? jobOverlay(model.rows, jobs) : {}
+  };
+}
+
+/** The revision of the screen's base data: the screen redraws whole only when it changes. */
+let postedRevision: string | undefined;
+
+function panelRevision(): string {
+  return [statusRevision, screen, selectedWorkspace ?? "", lastFilters.targetOnly, lastFilters.showHidden, currentWorkspaceFile() ?? ""].join("\0");
+}
+
+/**
+ * Sends the screen what changed: the whole state when the status, the screen or the filters
+ * changed, otherwise only the jobs, the cells they change and the notices (every second while jobs
+ * run), which the screen applies without redrawing the table.
+ */
 async function postPanelState(): Promise<void> {
   if (!currentPanel) return;
-  await currentPanel.webview.postMessage({
-    type: "state",
-    screen,
-    strings: strings(),
-    data: panelData(),
-    error: statusError,
-    notice: previousNotice(),
-    loading: refreshInFlight !== undefined
-  });
+  const revision = panelRevision();
+  if (revision !== postedRevision) {
+    postedRevision = revision;
+    await currentPanel.webview.postMessage({
+      type: "state",
+      screen,
+      revision,
+      strings: strings(),
+      data: panelData(),
+      ...panelLive()
+    });
+  } else {
+    await currentPanel.webview.postMessage({ type: "live", revision, ...panelLive() });
+  }
 }
 
 async function openPanel(nextScreen: "list" | "management", workspaceFile?: string): Promise<void> {
@@ -724,13 +991,19 @@ async function openPanel(nextScreen: "list" | "management", workspaceFile?: stri
       vscode.ViewColumn.One,
       { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(extensionContext.extensionUri, "media")], retainContextWhenHidden: true }
     );
+    postedRevision = undefined;
     currentPanel.webview.html = webviewHtml(currentPanel.webview);
     currentPanel.webview.onDidReceiveMessage(handleWebviewMessage);
-    currentPanel.onDidDispose(() => { currentPanel = undefined; });
+    currentPanel.onDidDispose(() => {
+      currentPanel = undefined;
+      postedRevision = undefined;
+    });
   } else {
     currentPanel.reveal(vscode.ViewColumn.One);
   }
-  await refreshAll();
+  // The status in hand at once; a new one only when it is old.
+  await postPanelState();
+  refreshIfStale();
 }
 
 function webviewHtml(webview: vscode.Webview): string {
@@ -743,9 +1016,11 @@ function webviewHtml(webview: vscode.Webview): string {
 async function handleWebviewMessage(message: WebviewAction): Promise<void> {
   switch (message.type) {
     case "ready":
+      postedRevision = undefined;
       await postPanelState();
       break;
     case "refresh":
+      invalidateStatus();
       await refreshAll();
       break;
     case "register":
@@ -769,11 +1044,19 @@ async function handleWebviewMessage(message: WebviewAction): Promise<void> {
       break;
     case "operation":
       if (message.operation && message.rows) {
-        await runPatternOperation(message.operation, message.rows);
+        try {
+          await runPatternOperation(message.operation, message.rows);
+        } finally {
+          // The screen marked the rows as in progress; this clears the marks whatever happened.
+          await currentPanel?.webview.postMessage({ type: "operationDone", operation: message.operation });
+        }
       }
       break;
     case "cancelJob":
       if (message.jobId) await cancelJob(message.jobId);
+      break;
+    case "followLog":
+      if (message.jobId) followJobLog(message.jobId);
       break;
     case "openLog":
       if (message.path) await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(message.path));
@@ -984,13 +1267,21 @@ async function runPatternOperation(operation: "switch" | JobKind, rows: PatternR
           void vscode.window.showInformationMessage(result.message);
         }
         if (Array.isArray(result.jobs)) mergeJobs(result.jobs);
+        // The ▶ moves now; the status read next (seconds, at work tens of seconds) confirms it.
+        invalidateStatus();
+        pendingSwitches.set(row.repoId, { unit: row.unitPath, profile: row.patternProfile, epoch: statusEpoch });
+        if (status && setActivePattern(status, row.repoId, row.unitPath, row.patternProfile)) statusRevision += 1;
       } else {
         mergeJobs([parseJob(output)]);
       }
     }
-    if (operation === "switch") await restartClangd();
-    await refreshAll();
+    redrawAll();
     scheduleJobPolling();
+    if (operation === "switch") {
+      restartClangd();
+      void refreshAll();
+    }
+    // A queued job changes the status only when it ends: the jobs poll reads it again then.
   } catch (error) {
     await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
   }
@@ -1015,7 +1306,8 @@ async function registerWorkspace(): Promise<void> {
   if (!selected?.[0]) return;
   try {
     await runCli(["workspace", "add", selected[0].fsPath]);
-    await refreshAll(true);
+    invalidateStatus();
+    await refreshAll();
   } catch (error) {
     await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
   }
@@ -1030,6 +1322,7 @@ async function deleteOrphan(id: string, size: number): Promise<void> {
   if (!choice) return;
   try {
     await runCli(["orphans", "--delete", id]);
+    invalidateStatus();
     await refreshAll();
   } catch (error) {
     await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
@@ -1163,7 +1456,8 @@ async function installForAgents(): Promise<void> {
 function startAutoFix(file: string): void {
   if (!vscode.workspace.getConfiguration(ROOT).get<boolean>("autoFix", true)) return;
   void runCli(["fix", "--workspace", file, "--trigger", "open", "--detach"])
-    .then(() => { setTimeout(() => { void refreshAll(); }, 3_000); })
+    // Its jobs show through the jobs watcher; reading them once covers a watcher that misses it.
+    .then(() => { setTimeout(() => { void pollJobs(); }, 1_000); })
     .catch((error: unknown) => {
       output().appendLine(`repoprobe fix: ${error instanceof Error ? error.message : String(error)}`);
     });
@@ -1194,7 +1488,8 @@ async function suggestRegisterCurrent(): Promise<void> {
   if (choice === registerLabel) {
     try {
       await runCli(["workspace", "add", file]);
-      await refreshAll(true);
+      invalidateStatus();
+      await refreshAll();
     } catch (error) {
       await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
     }
@@ -1210,8 +1505,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     workspaceView,
     currentView,
-    workspaceView.onDidChangeVisibility((event) => { if (event.visible) void refreshAll(); }),
-    currentView.onDidChangeVisibility((event) => { if (event.visible) void refreshAll(); }),
+    workspaceView.onDidChangeVisibility((event) => { if (event.visible) refreshIfStale(); }),
+    currentView.onDidChangeVisibility((event) => { if (event.visible) refreshIfStale(); }),
     vscode.commands.registerCommand(`${ROOT}.openWorkspaces`, () => openPanel("list")),
     vscode.commands.registerCommand(`${ROOT}.openWorkspace`, (file: string) => openPanel("management", file)),
     vscode.commands.registerCommand(`${ROOT}.openCurrent`, async () => {
@@ -1223,16 +1518,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     }),
     vscode.commands.registerCommand(`${ROOT}.registerWorkspace`, registerWorkspace),
-    vscode.commands.registerCommand(`${ROOT}.refresh`, () => refreshAll(true)),
+    vscode.commands.registerCommand(`${ROOT}.refresh`, () => {
+      invalidateStatus();
+      return refreshAll();
+    }),
     vscode.commands.registerCommand(`${ROOT}.switchPattern`, switchPattern),
     vscode.commands.registerCommand(`${ROOT}.build`, () => operateCurrentPattern("build")),
     vscode.commands.registerCommand(`${ROOT}.makeDatabase`, () => operateCurrentPattern("db")),
     vscode.commands.registerCommand(`${ROOT}.makeIndex`, () => operateCurrentPattern("index")),
     vscode.commands.registerCommand(`${ROOT}.cancelJob`, chooseJobToCancel),
+    vscode.commands.registerCommand(`${ROOT}.followJobLog`, followJobLogCommand),
     vscode.commands.registerCommand(`${ROOT}.prepareWorkspace`, prepareWorkspace),
     vscode.commands.registerCommand(`${ROOT}.installForAgents`, installForAgents),
     vscode.window.onDidChangeActiveTextEditor(() => { void updateStatusBar(); }),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => { void refreshAll(); }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      invalidateStatus();
+      void refreshAll();
+    }),
     statusBar
   );
   exposeBundledTools(context);
@@ -1244,6 +1546,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 export function deactivate(): void {
   if (jobPollTimer) clearTimeout(jobPollTimer);
+  if (jobsWatchTimer) clearTimeout(jobsWatchTimer);
+  if (previousReloadTimer) clearTimeout(previousReloadTimer);
   currentPanel?.dispose();
   prepareOutput?.dispose();
 }

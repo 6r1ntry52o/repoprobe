@@ -71,6 +71,10 @@ $Arguments = @($args)
 if ($Arguments -contains '--version') {{ Write-Output 'fake lazymsbuild 1'; exit 0 }}
 if ($Arguments -contains 'status') {{ Write-Output '{status}'; exit 0 }}
 if ($Arguments -contains 'path') {{
+  if ($env:REPOPROBE_FAKE_STATE) {{
+    @{{solution={solution}; profile='Debug|x64'; state=$env:REPOPROBE_FAKE_STATE}} | ConvertTo-Json -Compress
+    exit 0
+  }}
   Write-Output '{{"solution":{solution},"profile":"Debug|x64","state":"{{}}"}}'
   exit 0
 }}
@@ -89,6 +93,12 @@ if ($Arguments -contains 'switch') {{
 if (-not ($Arguments -contains 'sync') -and -not ($Arguments -contains 'build')) {{ Write-Error 'unexpected fake lazymsbuild command'; exit 1 }}
 if ($env:REPOPROBE_FAKE_OLD -eq '1') {{ Write-Error 'unknown argument --keep-active'; exit 2 }}
 $PID | Out-File -Encoding ascii $env:REPOPROBE_FAKE_PID
+if ($env:REPOPROBE_FAKE_STATE) {{
+  $parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
+  $log = Join-Path $env:REPOPROBE_FAKE_STATE 'run.log'
+  [IO.File]::WriteAllText($log, "building step 1`r`n")
+  [IO.File]::WriteAllText((Join-Path $env:REPOPROBE_FAKE_STATE 'status.json'), (@{{pid=[int]$parent; log=$log}} | ConvertTo-Json -Compress))
+}}
 if ($env:REPOPROBE_FAKE_FAST -eq '1') {{ Start-Sleep -Milliseconds 100 }} else {{ Start-Sleep -Milliseconds 5000 }}
 if ($env:REPOPROBE_FAKE_FAIL -eq '1') {{ Write-Error 'fake failure'; exit 1 }}
 if ($env:REPOPROBE_FAKE_PUBLISH_REFUSAL -eq '1') {{
@@ -237,8 +247,14 @@ fn process_alive(pid: u32) -> bool {
     true
 }
 
+/// The tests whose fake looks up its parent process (WMI, slow to start) run alone (`write`); the
+/// tests with a time bound (a queueing parent within 2 seconds, a child within 5) share the rest
+/// (`read`): WMI starting in parallel can hold them past their bounds.
+static TIMING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[test]
 fn detached_worker_finishes_after_queueing_parent_exits() {
+    let _timing = TIMING.read().unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
     let started = Instant::now();
     let queued =
@@ -257,6 +273,7 @@ fn detached_worker_finishes_after_queueing_parent_exits() {
 
 #[test]
 fn cancel_kills_a_running_fake_child_tree() {
+    let _timing = TIMING.read().unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
     let builds_path = fixture.home.join("repos/repo/builds.json");
     let original_builds = br#"{"format_version":1,"builds":{"old":{"state":"failed","at":"earlier","errors":1,"warnings":0,"error":"old","log":"old.log","job_log":"old-job.log","job":"old-job","binlog":null}}}"#.as_slice();
@@ -482,6 +499,7 @@ fn per_configuration_prepare_queues_when_publish_is_refused() {
 
 #[test]
 fn queue_uses_warm_lazymsbuild_cache_without_status() {
+    let _timing = TIMING.read().unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
     fixture.warm_lazy_cache();
     let queued =
@@ -601,5 +619,75 @@ throw "unexpected mixenc command"
             .as_str()
             .unwrap()
             .ends_with(r"repos\repo\mirror")
+    );
+}
+
+#[test]
+fn a_running_build_names_the_log_lazymsbuild_is_writing() {
+    let _alone = TIMING.write().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let state = fixture.home.join("lazy-state");
+    fs::create_dir_all(&state).unwrap();
+    let queued = successful(
+        fixture
+            .command()
+            .env("REPOPROBE_FAKE_STATE", &state)
+            .args(["build", "repo", "Demo.sln", "Debug|x64", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let id = queued["id"].as_str().unwrap();
+    assert!(
+        queued.get("live_log").is_none(),
+        "a queued job has no live log yet"
+    );
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let running = loop {
+        let jobs = successful(fixture.output(&["jobs", "--all", "--json"]));
+        let job = jobs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["id"] == id)
+            .cloned()
+            .unwrap();
+        if job["live_log"].is_string() && job["progress"]["message"] == "building step 1" {
+            break job;
+        }
+        assert!(Instant::now() < deadline, "no live log: {job}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(running["state"], "running");
+    assert_eq!(
+        running["live_log"].as_str().unwrap().to_lowercase(),
+        state.join("run.log").display().to_string().to_lowercase()
+    );
+    successful(fixture.output(&["cancel", id, "--json"]));
+    wait_for_job(&fixture, id, "cancelled");
+}
+
+#[test]
+fn an_ended_build_keeps_the_log_lazymsbuild_wrote() {
+    let _alone = TIMING.write().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let state = fixture.home.join("lazy-state");
+    fs::create_dir_all(&state).unwrap();
+    let queued = successful(
+        fixture
+            .command()
+            .env("REPOPROBE_FAKE_STATE", &state)
+            .env("REPOPROBE_FAKE_JSON_FAILED", "1")
+            .args(["build", "repo", "Demo.sln", "Debug|x64", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let failed = wait_for_job(&fixture, queued["id"].as_str().unwrap(), "failed");
+    assert_eq!(
+        failed["live_log"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase(),
+        state.join("run.log").display().to_string().to_lowercase(),
+        "{failed}"
     );
 }

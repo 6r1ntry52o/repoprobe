@@ -55,22 +55,20 @@ setTimeout(() => { ${afterRender || ""} }, 50);</script>
 fs.mkdirSync(outDir, { recursive: true });
 const orphans = status.orphans.map((orphan) => ({ ...orphan, sizeText: logic.formatSize(orphan.size) }));
 const orphanTotal = logic.formatSize(status.orphans.reduce((total, orphan) => total + orphan.size, 0));
-const common = { type: "state", strings, error: undefined, loading: false };
 const jobs = status.jobs ?? [];
+// The extension's state message: the model without jobs, and the jobs laid over it (jobOverlay).
+const common = { type: "state", revision: "1", strings, error: undefined, notice: undefined, loading: false };
 page("list.html", {
-  ...common, screen: "list",
+  ...common, screen: "list", jobs: [], overlay: {},
   data: { workspaceRows: logic.workspaceList(status, workspaceFile), orphans, orphanTotal, model: undefined }
 }, `document.querySelector(".orphan-summary button")?.click();`);
 for (const [name, filters] of [["manage.html", { targetOnly: false, showHidden: false }], ["manage-hidden.html", { targetOnly: false, showHidden: true }]]) {
+  const model = logic.managementModel(status, workspaceFile, filters, []);
   page(name, {
     ...common, screen: "management",
-    data: {
-      workspaceRows: [],
-      orphans,
-      orphanTotal,
-      model: logic.managementModel(status, workspaceFile, filters, jobs),
-      jobs: logic.jobBandRows(status, jobs)
-    }
+    jobs: logic.jobBandRows(status, jobs),
+    overlay: logic.jobOverlay(model.rows, jobs),
+    data: { workspaceRows: [], orphans, orphanTotal, model }
   });
 }
 console.log("strings", Object.keys(strings).length, "->", outDir);

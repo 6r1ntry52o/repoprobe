@@ -21,5 +21,6 @@
   "tool.status.userDescription": "各リポを clangd で解析できるかを、何も動かさずに返す",
   "tool.check.displayName": "repoprobe: 漏れ",
   "tool.check.userDescription": "clangd の答えが欠けうるファイルを種類ごとに返す",
-  "command.installForAgents": "エージェントと git に入れる（MCP・スキル・フック）"
+  "command.installForAgents": "エージェントと git に入れる（MCP・スキル・フック）",
+  "command.followJobLog": "仕事のログを追う"
 }

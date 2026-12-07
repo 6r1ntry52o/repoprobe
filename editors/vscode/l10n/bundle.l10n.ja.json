@@ -109,5 +109,14 @@
   "repoprobe did not finish within {0} seconds.": "repoprobe が {0} 秒以内に終わりませんでした。",
   "Reading the status… ({0} s)": "状態を読んでいます…（{0} 秒）",
   "Showing the previous result of {0}: reading it again in the background.": "{0} は前回の結果を表示しています（裏で読み直し中・数秒ごとに更新）。",
-  "Showing the result before the job of {0}: read again when the job ends.": "{0} は仕事の前の結果を表示しています（仕事が終わると読み直します）。"
+  "Showing the result before the job of {0}: read again when the job ends.": "{0} は仕事の前の結果を表示しています（仕事が終わると読み直します）。",
+  "Follow log": "ログを追う",
+  "Show the log in a terminal as it is written": "書かれる端からログを端末に出す",
+  "Show this pattern's row": "このパターンの行を表で見る",
+  "Switching…": "切り替え中…",
+  "Running": "実行中",
+  "Waiting": "待ち",
+  "The job is no longer listed.": "仕事が一覧から消えた（終わってから時間がたった）",
+  "No jobs ran recently.": "最近の仕事はありません。",
+  "Follow a job's log": "ログを追う仕事を選ぶ"
 }

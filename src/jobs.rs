@@ -230,6 +230,7 @@ fn queue_resolved(
         result: None,
         error: None,
         log: display_path(&log),
+        live_log: None,
         follow_up: false,
     };
     save_job(root, &job)?;
@@ -1948,7 +1949,7 @@ fn mixenc_problem_counts(value: &Value) -> (u64, u64, u64, u64) {
 }
 
 fn execute_lazy_job(root: &Path, job: &Job) -> Result<Value> {
-    let mut job = job.clone();
+    let job = job.clone();
     let executable = lazymsbuild_executable();
     let operation = match job.kind {
         JobKind::Db => "sync",
@@ -1979,6 +1980,8 @@ fn execute_lazy_job(root: &Path, job: &Job) -> Result<Value> {
     let (status, stdout, stderr) = run_child(root, &job, &mut command, true)?;
     append_log(root, &job.id, &String::from_utf8_lossy(&stdout))?;
     append_log(root, &job.id, &String::from_utf8_lossy(&stderr))?;
+    // The run wrote the job (its live log, its progress): what is saved below builds on that.
+    let mut job = read_job(root, &job.id).unwrap_or(job);
     let json: Value = serde_json::from_slice(&stdout)
         .or_else(|_| json_from_embedded(&stdout))
         .unwrap_or_else(|_| json!({}));
@@ -2105,6 +2108,9 @@ fn run_child(
         let _ = stderr_tx.send(out);
     });
     let mut progress_at = Instant::now() - Duration::from_secs(2);
+    // Until the run's log is found, look for it often (a screen follows it from then on); then
+    // every 2 seconds for the progress line.
+    let mut live_log_found = false;
     let mut outputs = [None, None];
     loop {
         if cancel_requested(root, &job.id) {
@@ -2112,14 +2118,27 @@ fn run_child(
             let _ = child.wait();
             bail!("cancelled");
         }
-        if lazy_progress && progress_at.elapsed() >= Duration::from_secs(2) {
+        let every = if live_log_found {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(250)
+        };
+        if lazy_progress && progress_at.elapsed() >= every {
             progress_at = Instant::now();
-            let mut refreshed = read_job(root, &job.id)?;
-            if let Some(line) = lazy_paths
+            if let Some(log) = lazy_paths
                 .as_ref()
-                .and_then(|paths| lazy_last_log_line(paths, child.id()))
+                .and_then(|paths| lazy_run_log(paths, child.id()))
             {
-                update_job_progress(root, &mut refreshed, line)?;
+                live_log_found = true;
+                let mut refreshed = read_job(root, &job.id)?;
+                let shown = display_path(&log);
+                if refreshed.live_log.as_deref() != Some(shown.as_str()) {
+                    refreshed.live_log = Some(shown);
+                    save_job(root, &refreshed)?;
+                }
+                if let Some(line) = last_log_line(&log) {
+                    update_job_progress(root, &mut refreshed, line)?;
+                }
             }
         }
         if let Ok(status) = child.try_wait()
@@ -2161,15 +2180,15 @@ fn lazy_status_paths(repo: &str) -> Option<(PathBuf, PathBuf)> {
     Some((state_dir, status_path))
 }
 
-/// The last line of the log of the lazymsbuild run with process id `pid`; `status.json` still names
-/// the previous run's log until that run starts writing.
-fn lazy_last_log_line(paths: &(PathBuf, PathBuf), pid: u32) -> Option<String> {
+/// The log of the lazymsbuild run with process id `pid`; `status.json` still names the previous
+/// run's log until that run starts writing.
+fn lazy_run_log(paths: &(PathBuf, PathBuf), pid: u32) -> Option<PathBuf> {
     let (state_dir, status_path) = paths;
     let status: Value = read_json(status_path).ok()?;
     if status.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)) {
         return None;
     }
-    let log = status
+    status
         .get("log")
         .and_then(Value::as_str)
         .map(PathBuf::from)
@@ -2179,9 +2198,12 @@ fn lazy_last_log_line(paths: &(PathBuf, PathBuf), pid: u32) -> Option<String> {
             } else {
                 state_dir.join(log)
             }
-        })?;
-    fs::read_to_string(log)
-        .ok()?
+        })
+}
+
+/// The last non-empty line of a log that may be in the middle of being written.
+fn last_log_line(log: &Path) -> Option<String> {
+    String::from_utf8_lossy(&fs::read(log).ok()?)
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty())

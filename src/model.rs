@@ -427,6 +427,10 @@ pub struct Job {
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
     pub log: String,
+    /// The log a running database or build job's lazymsbuild writes as it goes (the job's own
+    /// `log` gets lazymsbuild's output only when it ends); the screen follows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_log: Option<String>,
     /// Run `repoprobe fix` for the pattern when the job succeeds (a database or build that a
     /// person or the screen asked for; prepare and fix run their own next steps).
     #[serde(default)]
